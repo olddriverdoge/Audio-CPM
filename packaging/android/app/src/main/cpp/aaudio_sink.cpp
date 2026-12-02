@@ -411,6 +411,19 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
     return static_cast<jint>(total * s->bytesPerFrame);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeResetPosition(
+        JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    if (!s) return;
+    // configure 复用同一条流时，framesRead 还停在旧位置；以当前计数为新 0 点，
+    // 第一帧 PCM 的 presentationTimeUs 才是真正的媒体位置。
+    int64_t read = AAudioStream_getFramesRead(s->stream);
+    s->baseFrames = read;
+    s->baseRead = read;
+    s->baseWritten = AAudioStream_getFramesWritten(s->stream);
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePositionUs(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
