@@ -179,7 +179,9 @@ public final class AaudioAudioSink implements AudioSink {
                 && Build.VERSION.SDK_INT >= 31
                 && format.sampleRate > 0 && format.channelCount > 0 && format.channelCount <= 2
                 && probe24(format.sampleRate, format.channelCount)) {
-            return AudioSink.FORMAT_HANDLED;
+            // Media3 1.5.1 的常量名是 SINK_FORMAT_SUPPORTED_DIRECTLY（旧版叫 FORMAT_HANDLED）。
+            // 只有 DIRECTLY 才会让 MediaCodecAudioRenderer 保持 24bit 解码输出。
+            return AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY;
         }
         return fallback.getFormatSupport(format);
     }
