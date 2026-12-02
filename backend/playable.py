@@ -4,8 +4,10 @@
 ExoPlayer 的标准 extractor 不含 AIFF、APE、WavPack、DSD，直接交给原生播放器
 会报 UnrecognizedInputFormatException。这里用内置 FFmpeg 一次性转成 WAV：
 
-- AIFF / APE / WV：保持源采样率、声道与位深（输出 pcm_s24le，16bit 源无损填充）；
-- DSF / DFF：按 DSD 播放惯例降到 48kHz 双声道 pcm_s24le。
+- AIFF / APE / WV：保持源采样率与声道，统一输出 pcm_s16le。16bit 是 AAudio
+  独占链路唯一在所有 ROM 上稳定的整型格式；24bit 转 float 曾在真机出现破音、
+  长文件播放中途卡死，0.5.26 起不再尝试。
+- DSF / DFF：按 DSD 播放惯例降到 48kHz 双声道 pcm_s16le。
 
 缓存按 路径+mtime+size 命中，切歌/重新播放不会重复转。调用方拿到的仍然是
 原始路径（MediaItem 的 mediaId），UI、封面、波形、标签都不受影响。
@@ -101,7 +103,8 @@ def resolve(path):
         os.makedirs(CACHE_DIR, exist_ok=True)
     except Exception as e:
         raise PlayableError('缓存目录不可写: %s' % e)
-    key = hashlib.md5(('%s|%d|%d' % (path, st.st_mtime_ns, st.st_size))
+    # key 带编码：0.5.25 的 24bit 缓存不能被复用。
+    key = hashlib.md5(('%s|%d|%d|s16' % (path, st.st_mtime_ns, st.st_size))
                       .encode('utf-8', 'ignore')).hexdigest()
     out = os.path.join(CACHE_DIR, key + '.wav')
     if os.path.isfile(out) and os.path.getsize(out) > 44:
@@ -118,7 +121,7 @@ def resolve(path):
     args = ['-y', '-v', 'error', '-i', path, '-map', '0:a:0']
     if ext in ('.dsf', '.dff'):
         args += ['-ar', '48000', '-ac', '2']
-    args += ['-c:a', 'pcm_s24le', '-f', 'wav', tmp]
+    args += ['-c:a', 'pcm_s16le', '-f', 'wav', tmp]
     ok, msg = execute(ffbin.cmd(*args), timeout=600)
     if not ok or not os.path.isfile(tmp) or os.path.getsize(tmp) <= 44:
         try:
