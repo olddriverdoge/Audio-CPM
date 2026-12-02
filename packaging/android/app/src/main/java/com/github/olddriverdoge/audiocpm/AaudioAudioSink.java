@@ -90,11 +90,31 @@ public final class AaudioAudioSink implements AudioSink {
 
     private AudioProcessingPipeline newPipeline() {
         ImmutableList.Builder<AudioProcessor> b = ImmutableList.builder();
-        for (AudioProcessor p : processors) b.add(p);
+        for (AudioProcessor p : processors) {
+            b.add(p);
+            // 24/32bit 整型 PCM 先转 float：AAudio 独占只稳定支持 I16/FLOAT，
+            // 不转的话高解析 PCM 会整首掉回共享混音（表现为“PCM 曲目没有 HiFi”）。
+            if (p instanceof SpectrumProcessor) b.add(new PcmToFloatProcessor());
+        }
         // 不把 Sonic 放进 AAudio 管线：Sonic 在部分输入上会先缓存一段数据，
         // 叠加 native blocking write 后容易出现“显示播放但没声音”。
         // 变速/变调请求直接回退 DefaultAudioSink，由它处理。
         return new AudioProcessingPipeline(b.build());
+    }
+
+    /** 播放错误后复位只读状态，避免「音频输出」面板继续显示上一首的采样率/独占标记。 */
+    public static void resetStatus() {
+        sActive = false;
+        sFallback = true;
+        sRate = 0;
+        sChannels = 0;
+        sEncoding = 0;
+        sDevice = "";
+        sExclusive = false;
+        sError = "";
+        sInputRate = 0;
+        sInputChannels = 0;
+        sInputEncoding = 0;
     }
 
     public static boolean isNativeActive() { return sActive; }
@@ -147,12 +167,24 @@ public final class AaudioAudioSink implements AudioSink {
         // 不能无脑返回 true：ExoPlayer 会据此判定“可以直通”，把 FLAC/MP3 等
         // 编码帧直接交给 AudioSink，触发 Unable to configure passthrough。
         // 这里必须沿用 DefaultAudioSink 的判断，让 MediaCodec 正常解码成 PCM。
-        return fallback.supportsFormat(format);
+        return getFormatSupport(format) != C.FORMAT_UNSUPPORTED_TYPE;
     }
 
     @Override
     public int getFormatSupport(Format format) {
-        return fallback.getFormatSupport(format);
+        int support = fallback.getFormatSupport(format);
+        if (support == C.FORMAT_HANDLED) return support;
+        // 部分 ROM 的 DefaultAudioSink 不认 24/32bit 线性 PCM（AudioTrack
+        // 只有 16bit/float），但我们的 AAudio 管线会先转 float，实际能播。
+        // 若不在这里放行，ExoPlayer 在 renderer 层就拒绝格式，根本到不了 sink。
+        if (format != null && Util.isEncodingLinearPcm(format.pcmEncoding)
+                && (format.pcmEncoding == C.ENCODING_PCM_24BIT
+                    || format.pcmEncoding == C.ENCODING_PCM_32BIT)
+                && format.sampleRate > 0 && format.channelCount > 0
+                && format.channelCount <= 2) {
+            return C.FORMAT_HANDLED;
+        }
+        return support;
     }
 
     @Override
@@ -280,8 +312,13 @@ public final class AaudioAudioSink implements AudioSink {
         if (f == null) return false;
         if (f.sampleRate <= 0 || f.channelCount <= 0) return false;
         if (f.channelCount > 2) return false;
+        // 24/32bit 由 PcmToFloatProcessor 转 float 后再交给 AAudio；只放行
+        // 能被精确表示在这条链路里的线性 PCM，避免把压缩帧误判成直通。
         return Util.isEncodingLinearPcm(f.pcmEncoding)
-                && (f.pcmEncoding == C.ENCODING_PCM_16BIT || f.pcmEncoding == C.ENCODING_PCM_FLOAT);
+                && (f.pcmEncoding == C.ENCODING_PCM_16BIT
+                    || f.pcmEncoding == C.ENCODING_PCM_24BIT
+                    || f.pcmEncoding == C.ENCODING_PCM_32BIT
+                    || f.pcmEncoding == C.ENCODING_PCM_FLOAT);
     }
 
     private static int toAaFormat(int encoding) {

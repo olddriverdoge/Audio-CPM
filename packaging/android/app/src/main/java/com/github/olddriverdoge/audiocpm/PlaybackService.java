@@ -194,6 +194,10 @@ public class PlaybackService extends MediaSessionService {
             public void onPlayerError(PlaybackException error) {
                 lastError = error.getErrorCodeName() + " / " + describe(error);
                 errorSeq++;
+                // 报错时不会走 onMediaItemTransition，频谱会停在最后一帧；
+                // 这里主动清零并复位输入格式，切到下一首时前端从 0 重新画。
+                SpectrumProcessor.resetStatus();
+                AaudioAudioSink.resetStatus();
                 Log.e(TAG, "player error " + lastError, error);
                 dumpError(error);
             }
@@ -365,8 +369,13 @@ public class PlaybackService extends MediaSessionService {
         String metaLine = "Audio-CPM · HiFi";
         try {
             MediaItem mi = p.getCurrentMediaItem();
-            if (mi != null && mi.localConfiguration != null && mi.localConfiguration.uri != null) {
-                String path = mi.localConfiguration.uri.getPath();
+            if (mi != null) {
+                // mediaId 是原文件路径；localConfiguration.uri 可能是 AIF/APE/DSD
+                // 转码后的缓存 WAV，通知栏必须用原文件去取标签。
+                String path = (mi.mediaId != null && !mi.mediaId.isEmpty())
+                        ? mi.mediaId
+                        : (mi.localConfiguration != null && mi.localConfiguration.uri != null
+                            ? mi.localConfiguration.uri.getPath() : null);
                 if (path != null) {
                     String[] tags = metadataFor(path);
                     title = tags[0].isEmpty() ? new File(path).getName() : tags[0];

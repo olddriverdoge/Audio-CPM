@@ -167,13 +167,22 @@ async def api_stream(request: Request):
         except DsdError as e:
             raise HTTPException(415, str(e))
         return FileResponse(wav, media_type='audio/wav')
-    if ext in ('.aif', '.aiff'):
-        # 纯 Python 重封装成 WAV（不重编码、不依赖 FFmpeg）
-        from ..aiff import to_wav, AiffError
+    if ext in ('.aif', '.aiff', '.ape', '.wv'):
+        # ExoPlayer 与 WebView 都没有这些容器的 extractor：FFmpeg 转 PCM WAV
+        # 后由 FileResponse 提供 Range，网页播放与 HiFi 共用同一份缓存。
+        from ..playable import resolve as playable_resolve, PlayableError
         try:
-            wav = to_wav(ref.path)
-        except AiffError as e:
-            raise HTTPException(415, f"AIFF 暂不支持: {e}")
+            wav = await run_in_threadpool(playable_resolve, ref.path)
+        except PlayableError as e:
+            if ext in ('.aif', '.aiff'):
+                # FFmpeg 不可用时退回纯 Python 的 AIFF 重封装（不重编码）。
+                from ..aiff import to_wav, AiffError
+                try:
+                    wav = await run_in_threadpool(to_wav, ref.path)
+                except AiffError as e2:
+                    raise HTTPException(415, f"AIFF 暂不支持: {e2}")
+            else:
+                raise HTTPException(415, str(e))
         return FileResponse(wav, media_type='audio/wav')
     mt = mimetypes.guess_type(ref.path)[0] or 'application/octet-stream'
     return FileResponse(ref.path, media_type=mt)

@@ -370,6 +370,17 @@ public class AudioCpmBridge {
 
     /** 本地 HiFi：交给 PlaybackService 的 ExoPlayer（通知栏/锁屏由 MediaSession 负责） */
     public static String play(String path, int startMs, int sampleRate, int bitDepth, int channels) {
+        return playResolved(path, path, startMs, sampleRate, bitDepth, channels);
+    }
+
+    /**
+     * displayPath 是用户看到的原始文件，playPath 是实际交给 ExoPlayer 的地址。
+     * AIF/APE/WV/DSD 由后端 /api/stream 转 WAV 后以 http://127.0.0.1 提供，
+     * 媒体项仍保留原路径作为 mediaId，播放条、封面、波形、标签和队列高亮
+     * 都不会变成缓存文件名或 /api/stream。
+     */
+    public static String playResolved(String displayPath, String playPath, int startMs,
+                                      int sampleRate, int bitDepth, int channels) {
         try {
             Context ctx = AudioCpmApp.get();
             if (ctx == null) { Log.w(TAG, "play: no context"); return "{\"ok\":false,\"error\":\"no context\"}"; }
@@ -377,14 +388,20 @@ public class AudioCpmBridge {
                 Log.w(TAG, "play: service unavailable");
                 return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
             }
-            final File f = new File(path);
-            if (!f.isFile()) { Log.w(TAG, "play: not a file " + path); return "{\"ok\":false,\"error\":\"file not found\"}"; }
+            final File f = new File(playPath);
+            final Uri playUri = uriFor(playPath);
+            if (playUri == null) {
+                Log.w(TAG, "play: not a file " + playPath);
+                return "{\"ok\":false,\"error\":\"file not found\"}";
+            }
+            final String display = (displayPath == null || displayPath.isEmpty())
+                    ? (f.isFile() ? f.getAbsolutePath() : playPath) : displayPath;
             sSampleRate = sampleRate;
             sBitDepth = bitDepth;
             sChannels = channels;
             Boolean ok = onMain(() -> {
                 ExoPlayer p = PlaybackService.getPlayer();
-                p.setMediaItem(MediaItem.fromUri(Uri.fromFile(f)));
+                p.setMediaItem(mediaItem(playUri, display));
                 // 先 seek 再 prepare：对已有 Sink 直接 seek 会触发 flush，
                 // 部分 AAudio 设备会阻塞；新起播场景在 prepare 前设置起点最稳。
                 if (startMs > 0) p.seekTo(startMs);
@@ -392,12 +409,34 @@ public class AudioCpmBridge {
                 p.play();
                 return true;
             }, false);
-            Log.i(TAG, "play " + path + " startMs=" + startMs + " -> " + ok);
-            return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"play failed\"}";
+            Log.i(TAG, "play " + display + " <- " + playPath + " startMs=" + startMs + " -> " + ok);
+            if (!ok) {
+                SpectrumProcessor.clear();
+                AaudioAudioSink.resetStatus();
+                return "{\"ok\":false,\"error\":\"play failed\"}";
+            }
+            return "{\"ok\":true}";
         } catch (Throwable t) {
             Log.w(TAG, "play failed", t);
+            SpectrumProcessor.clear();
+            AaudioAudioSink.resetStatus();
             return "{\"ok\":false,\"error\":\"" + esc(String.valueOf(t)) + "\"}";
         }
+    }
+
+    private static MediaItem mediaItem(Uri uri, String displayPath) {
+        return new MediaItem.Builder()
+                .setUri(uri)
+                .setMediaId(displayPath == null ? String.valueOf(uri) : displayPath)
+                .build();
+    }
+
+    /** 本地文件走 file://；AIF/APE/DSD 由后端 /api/stream 转 WAV，走 http://127.0.0.1。 */
+    private static Uri uriFor(String path) {
+        if (path == null || path.isEmpty()) return null;
+        if (path.startsWith("http://") || path.startsWith("https://")) return Uri.parse(path);
+        File f = new File(path);
+        return f.isFile() ? Uri.fromFile(f) : null;
     }
 
     /** 前端 probe 的元数据推给原生通知栏；FLAC composer 不依赖 ROM 的 retriever 支持。 */
@@ -468,9 +507,16 @@ public class AudioCpmBridge {
                 for (int i = 0; i < n; i++) {
                     try {
                         MediaItem mi = p.getMediaItemAt(i);
-                        paths[i] = (mi != null && mi.localConfiguration != null
-                                && mi.localConfiguration.uri != null)
-                                ? String.valueOf(mi.localConfiguration.uri.getPath()) : "";
+                        if (mi == null) { paths[i] = ""; continue; }
+                        // mediaId 保存的是用户看到的原文件；转码缓存路径不能泄漏到 UI。
+                        String display = mi.mediaId;
+                        if (display != null && !display.isEmpty()) {
+                            paths[i] = display;
+                        } else if (mi.localConfiguration != null && mi.localConfiguration.uri != null) {
+                            paths[i] = String.valueOf(mi.localConfiguration.uri.getPath());
+                        } else {
+                            paths[i] = "";
+                        }
                     } catch (Throwable ignored) { paths[i] = ""; }
                 }
                 return new Object[]{p.getCurrentMediaItemIndex(), paths};
@@ -510,8 +556,12 @@ public class AudioCpmBridge {
                 String path = "";
                 try {
                     MediaItem mi = p.getCurrentMediaItem();
-                    if (mi != null && mi.localConfiguration != null && mi.localConfiguration.uri != null) {
-                        path = mi.localConfiguration.uri.getPath();
+                    if (mi != null) {
+                        if (mi.mediaId != null && !mi.mediaId.isEmpty()) {
+                            path = mi.mediaId;
+                        } else if (mi.localConfiguration != null && mi.localConfiguration.uri != null) {
+                            path = mi.localConfiguration.uri.getPath();
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -569,15 +619,27 @@ public class AudioCpmBridge {
 
     /** 原生队列：交给 ExoPlayer 的 playlist，切后台也能按顺序自动下一首。 */
     public static String setQueue(String[] paths, int startIndex, int startMs) {
+        return setQueueResolved(paths, paths, startIndex, startMs);
+    }
+
+    public static String setQueueResolved(String[] displayPaths, String[] playPaths,
+                                          int startIndex, int startMs) {
         try {
             Context ctx = AudioCpmApp.get();
             if (ctx == null) return "{\"ok\":false,\"error\":\"no context\"}";
             if (!ensureService(ctx)) return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
             final List<MediaItem> items = new ArrayList<>();
-            for (String path : paths) {
-                if (path == null) continue;
-                File f = new File(path);
-                if (f.isFile()) items.add(MediaItem.fromUri(Uri.fromFile(f)));
+            if (displayPaths != null) {
+                for (int i = 0; i < displayPaths.length; i++) {
+                    String display = displayPaths[i];
+                    String play = (playPaths != null && i < playPaths.length) ? playPaths[i] : display;
+                    if (play == null) continue;
+                    Uri uri = uriFor(play);
+                    if (uri != null) {
+                        items.add(mediaItem(uri, (display == null || display.isEmpty())
+                                ? play : display));
+                    }
+                }
             }
             if (items.isEmpty()) return "{\"ok\":false,\"error\":\"queue empty\"}";
             final int idx = Math.max(0, Math.min(items.size() - 1, startIndex));
@@ -589,10 +651,16 @@ public class AudioCpmBridge {
                 return true;
             }, false);
             Log.i(TAG, "queue size=" + items.size() + " index=" + idx + " -> " + ok);
-            return ok ? "{\"ok\":true,\"size\":" + items.size() + ",\"index\":" + idx + "}"
-                    : "{\"ok\":false,\"error\":\"queue failed\"}";
+            if (!ok) {
+                SpectrumProcessor.clear();
+                AaudioAudioSink.resetStatus();
+                return "{\"ok\":false,\"error\":\"queue failed\"}";
+            }
+            return "{\"ok\":true,\"size\":" + items.size() + ",\"index\":" + idx + "}";
         } catch (Throwable t) {
             Log.w(TAG, "queue failed", t);
+            SpectrumProcessor.clear();
+            AaudioAudioSink.resetStatus();
             return "{\"ok\":false,\"error\":\"" + esc(String.valueOf(t)) + "\"}";
         }
     }

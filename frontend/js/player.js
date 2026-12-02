@@ -26,19 +26,44 @@ const Player = (() => {
   coverEl.appendChild(coverImg);
   let seeking = false;
   let hifi = false, hifiPlaying = false, hifiPos = 0, hifiDur = 0, hifiTimer = 0;
+  let hifiHardFails = 0;
   let hifiEndedPath = '';
   /* 原生 ExoPlayer 队列（浮窗里选曲用；主页面仍以当前目录为队列） */
   let remoteQueue = [], remoteIndex = 0, remoteQueueTimer = 0;
   /* 点击文件行时带了比例但时长未知：等原生返回 durationMs 后补一次 seek */
   let pendingRatio = 0;
   let reportedError = '';
+  function isSoftPlaybackError(err) {
+    return /(PARSING_CONTAINER_UNSUPPORTED|UnrecognizedInputFormat|DECODING_FAILED|DECODER_INIT_FAILED|ERROR_CODE_PARSING|IO_BAD_HTTP_STATUS|HttpDataSource|FileNotFound)/i
+      .test(String(err));
+  }
+
   function reportPlaybackError(err) {
     if (!err || err === reportedError) return;
     reportedError = err;
     // 所有 ExoPlayer/MediaSession 错误统一进日志模块，不只依赖 HiFi 轮询。
     Utils.log('err', '播放错误: ' + err, 'workbench');
-    // 本轮会话已确认 HiFi 有问题；继续让网页播放兜底，避免反复起原生播放器。
-    window.__ac2HifiBroken = true;
+    /*
+     * 只有“整个输出链路起不来”才禁用 HiFi。单个文件容器/编码不支持
+     * （AIF、损坏文件等）以前也把 __ac2HifiBroken 置 true，结果这一首
+     * 失败后整个会话都不再尝试 HiFi，频谱/声谱因为拿不到原生 PCM 一直
+     * 空白——用户看到的就是“后面播放什么都不显示”。
+     */
+    const soft = isSoftPlaybackError(err);
+    if (soft) {
+      if (!window.__ac2HifiSoftFails) window.__ac2HifiSoftFails = new Set();
+      if (cur) window.__ac2HifiSoftFails.add(cur);
+      // 单曲失败不算 HiFi 坏掉；下一次播放其它文件仍然走原生链路。
+      window.__ac2HifiBroken = false;
+      window.__ac2HifiBrokenUntil = 0;
+      return;
+    }
+    hifiHardFails++;
+    if (hifiHardFails >= 3) {
+      window.__ac2HifiBroken = true;
+      // 不再永久禁用：给一个冷却窗口，换设备/换曲目后还能恢复。
+      window.__ac2HifiBrokenUntil = Date.now() + 60 * 1000;
+    }
   }
 
   function fmt(t) {
@@ -49,7 +74,14 @@ const Player = (() => {
   const ICONS = {'play': '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,3 20,12 6,21"/></svg>', 'pause': '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>', 'stop': '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14"/></svg>', 'prev': '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="19,4 9,12 19,20"/><rect x="4" y="4" width="3" height="16"/></svg>', 'next': '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="5,4 15,12 5,20"/><rect x="17" y="4" width="3" height="16"/></svg>'};
   function setToggle(playing) { btnToggle.innerHTML = playing ? ICONS.pause : ICONS.play; }
   function hifiAvailable() {
-    if (window.__ac2HifiBroken) return false;   // 本会话已确认 HiFi 起不来，别再反复失败
+    // 冷却窗口内的硬失败才禁用；到期自动恢复，不再一个错误永久判死。
+    if (window.__ac2HifiBroken) {
+      if (Date.now() < (window.__ac2HifiBrokenUntil || 0)) return false;
+      window.__ac2HifiBroken = false;
+      window.__ac2HifiBrokenUntil = 0;
+      hifiHardFails = 0;
+      reportedError = '';
+    }
     try {
       const r = (typeof Sources !== 'undefined') ? Sources.currentRoot() : null;
       return !!(r && r.caps && r.caps.indexOf('hifi_play') >= 0);
@@ -110,10 +142,13 @@ const Player = (() => {
           try { await Api.playbackSeek(ms); } catch (_) {}
         }
         if (s.error) {
+          const soft = isSoftPlaybackError(s.error);
           reportPlaybackError(s.error);
           stopHifiPoll();
           hifi = false;
-          Utils.toast('HiFi 播放失败，已切回网页播放', 'warn');
+          // 报错后不会自动切歌：主动清掉上一首残留的谱系，避免画面停在最后一帧。
+          try { if (typeof Spectrum !== 'undefined') Spectrum.onTrackChange(); } catch (_) {}
+          Utils.toast(soft ? '该曲目格式不支持 HiFi，已回退网页播放' : 'HiFi 播放失败，已切回网页播放', 'warn');
           audio.src = '/api/stream?path=' + encodeURIComponent(cur || '');
           audio.play().catch(() => {});
           setToggle(false);
@@ -340,7 +375,8 @@ const Player = (() => {
     notifyMeta();
     applyMeta(path);
     setCover(path);
-    if (hifiAvailable() && String(path).indexOf('dav:') !== 0) {
+    const skipHifi = !!(window.__ac2HifiSoftFails && window.__ac2HifiSoftFails.has(path));
+    if (!skipHifi && hifiAvailable() && String(path).indexOf('dav:') !== 0) {
       try {
         // “点文件行 = 从点击位置起播”：时长来自波形接口缓存的 durationMs，
         // 已知则直接换算 startMs 交给原生；未知则先记比例，等 state 回 duration 再 seek。
