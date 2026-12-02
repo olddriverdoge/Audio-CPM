@@ -45,5 +45,9 @@
 ## 验证
 
 - `node --check frontend/js/player.js` 通过。
-- 云端回归：待跑。
-- CI 构建：待构建后补充 run id / commit / APK hash。
+- 云端回归：API 60/60、UI 47/47，`RESULT: PASS`（`/tmp/ac2_0530_round1.json`）。
+- CI：run `46932874957`，commit `089ba9f`，success。
+- APK：22,680,673 B，SHA256 `88c14617f5cf010a8eefe1c0f1229b6055e325b1462478b0d44b242a112d5b25`。
+- GitHub Release：`https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.30-110-debug.apk`
+- CDN：`https://aka.doubaocdn.com/s/SCvyDhgvgd`
+- 交付副本：`https://aka.doubaocdn.com/s/SJQWeV2X4r`
