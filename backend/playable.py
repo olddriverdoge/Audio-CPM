@@ -16,7 +16,6 @@ import hashlib
 import os
 import tempfile
 import time
-from urllib.parse import quote
 
 from . import ffbin
 from .config import DATA_DIR
@@ -40,17 +39,21 @@ def needs(path):
 
 
 def play_target(path):
-    """给原生 ExoPlayer 的播放地址。
+    """给原生 ExoPlayer 的本地播放路径。
 
     ExoPlayer 对 AIF/APE/WV/DSD 没有对应 extractor，直接给 file:// 会报
-    UnrecognizedInputFormatException。这里改走本机 /api/stream：后端用
-    ffmpeg 转 WAV 并缓存，Starlette FileResponse 支持 Range，seek 正常。
-    队列里的每一项都只构造 URL，不预先转码——真正播到哪首才转哪首。
+    UnrecognizedInputFormatException。这里先用 ffmpeg 转成 16bit WAV 缓存，
+    再把缓存文件的本地路径交给 ExoPlayer。
+
+    不走 /api/stream：HTTP 206 的 Content-Length 是“当前 Range 段长度”，
+    ExoPlayer 会把它当成整个文件长度，WAV 的 dataSize/seek 位置随之算错，
+    真机表现就是拖动进度条后停在 BUFFERING。本地 FileDataSource 的 length
+    是完整文件长度，seek 正常。
     """
     path = str(path or '')
     if not path or not needs(path):
         return path
-    return 'http://127.0.0.1:8765/api/stream?path=' + quote(path, safe='')
+    return resolve(path)
 
 
 def _prune():
