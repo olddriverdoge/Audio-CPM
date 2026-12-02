@@ -455,6 +455,8 @@ public class AudioCpmBridge {
     public static String seek(int ms) {
         // 清零放到主线程外（纯赋值），主线程 runnable 只留 seekTo，尽量缩短 UI 线程占用
         try { SpectrumProcessor.clear(); } catch (Throwable ignored) {}
+        // flush 后到第一帧 PCM 之前，用拖动目标做位置基准，避免进度条被旧位置拉回。
+        AaudioAudioSink.setPendingSeekMs(ms);
         return simpleVoid(() -> {
             ExoPlayer p = PlaybackService.getPlayer();
             if (p != null) p.seekTo(ms);
