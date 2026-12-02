@@ -40,6 +40,9 @@ static void setError(const std::string &s) {
 static int bytesForFormat(int fmt) {
     if (fmt == AAUDIO_FORMAT_PCM_I16) return 2;
     if (fmt == AAUDIO_FORMAT_PCM_FLOAT) return 4;
+    // AAUDIO_FORMAT_PCM_I24_PACKED / I32 从 API 31 才有；用数值避免低 NDK 头文件缺枚举。
+    if (fmt == 3) return 3;
+    if (fmt == 4) return 4;
     return 0;
 }
 
@@ -264,6 +267,25 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
             float *p = reinterpret_cast<float *>(s->scaledBuffer.data());
             int samples = frames * s->channels;
             for (int i = 0; i < samples; i++) p[i] *= s->volume;
+        } else if (s->format == 3) {
+            // I24_PACKED：小端 3 字节有符号。先符号扩展到 int32，乘完音量再裁回 3 字节。
+            uint8_t *p = s->scaledBuffer.data();
+            int samples = frames * s->channels;
+            for (int i = 0; i < samples; i++) {
+                int32_t v = static_cast<int32_t>(
+                        (static_cast<uint32_t>(p[i * 3])) |
+                        (static_cast<uint32_t>(p[i * 3 + 1]) << 8) |
+                        (static_cast<uint32_t>(p[i * 3 + 2]) << 16));
+                if (v & 0x800000) v |= ~0xFFFFFF;
+                v = static_cast<int32_t>(v * s->volume);
+                p[i * 3] = static_cast<uint8_t>(v & 0xFF);
+                p[i * 3 + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                p[i * 3 + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+            }
+        } else if (s->format == 4) {
+            int32_t *p = reinterpret_cast<int32_t *>(s->scaledBuffer.data());
+            int samples = frames * s->channels;
+            for (int i = 0; i < samples; i++) p[i] = static_cast<int32_t>(p[i] * s->volume);
         }
         src = s->scaledBuffer.data();
     }

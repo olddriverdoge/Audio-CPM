@@ -67,6 +67,9 @@ public final class AaudioAudioSink implements AudioSink {
     private static volatile int sInputRate;
     private static volatile int sInputChannels;
     private static volatile int sInputEncoding;
+    /** 24bit AAudio 探测结果缓存：key = sampleRate x channels。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> s24Probe =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -110,6 +113,7 @@ public final class AaudioAudioSink implements AudioSink {
         sInputRate = 0;
         sInputChannels = 0;
         sInputEncoding = 0;
+        s24Probe.clear();
     }
 
     public static boolean isNativeActive() { return sActive; }
@@ -167,6 +171,16 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public int getFormatSupport(Format format) {
+        // 24bit 源默认会被 MediaCodecAudioRenderer 降成 16bit 再交给 sink。
+        // 只有这里明确返回 FORMAT_HANDLED，解码器才会保持 24bit 输出。
+        // 先探测设备能否真的开 AAudio I24 流，探测失败就交回 fallback 判断，
+        // 避免“声明支持、configure 时才失败”导致整首播不出来。
+        if (format != null && format.pcmEncoding == C.ENCODING_PCM_24BIT
+                && Build.VERSION.SDK_INT >= 31
+                && format.sampleRate > 0 && format.channelCount > 0 && format.channelCount <= 2
+                && probe24(format.sampleRate, format.channelCount)) {
+            return AudioSink.FORMAT_HANDLED;
+        }
         return fallback.getFormatSupport(format);
     }
 
@@ -295,15 +309,49 @@ public final class AaudioAudioSink implements AudioSink {
         if (f == null) return false;
         if (f.sampleRate <= 0 || f.channelCount <= 0) return false;
         if (f.channelCount > 2) return false;
-        // 只接管 AAudio 能直接稳定写的格式。24/32bit 交给 DefaultAudioSink
-        // 共享混音（0.5.24 行为）；强行转 float 会在部分 ROM 上产生噪声/卡死。
-        return Util.isEncodingLinearPcm(f.pcmEncoding)
-                && (f.pcmEncoding == C.ENCODING_PCM_16BIT || f.pcmEncoding == C.ENCODING_PCM_FLOAT);
+        if (!Util.isEncodingLinearPcm(f.pcmEncoding)) return false;
+        if (f.pcmEncoding == C.ENCODING_PCM_24BIT) {
+            // AAudio 的 I24_PACKED 从 API 31 才有；低版本仍交回 DefaultAudioSink。
+            // 不再走 0.5.25 的 24bit→float 转换，那个实现在部分 ROM 上会破音/卡死。
+            return Build.VERSION.SDK_INT >= 31;
+        }
+        // 16bit / float 继续由 AAudio 直接写；32bit 暂不接管。
+        return f.pcmEncoding == C.ENCODING_PCM_16BIT || f.pcmEncoding == C.ENCODING_PCM_FLOAT;
+    }
+
+    /**
+     * 探测设备能否真正打开 24bit AAudio 流。AAudio 的 I24_PACKED 需要 API 31+，
+     * 且部分 ROM 会静默改成 FLOAT/I16；nativeOpen 里的实际格式校验会拦住这种设备。
+     */
+    private boolean probe24(int sampleRate, int channelCount) {
+        String key = sampleRate + "x" + channelCount;
+        Boolean cached = s24Probe.get(key);
+        if (cached != null) return cached;
+        synchronized (s24Probe) {
+            cached = s24Probe.get(key);
+            if (cached != null) return cached;
+            boolean ok = false;
+            try {
+                long h = nativeOpen(sampleRate, channelCount, 3, 0, 0);
+                if (h != 0) {
+                    ok = nativeGetFormat(h) == 3;
+                    nativeClose(h);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "probe 24bit failed", t);
+            }
+            // 正在播其他曲目时独占流被占用，探测失败不代表设备不支持；
+            // 这种情况不缓存，等当前流关闭后再探测。
+            if (ok || !nativeActive) s24Probe.put(key, ok);
+            Log.i(TAG, "probe 24bit " + key + " -> " + ok + " (active=" + nativeActive + ")");
+            return ok;
+        }
     }
 
     private static int toAaFormat(int encoding) {
         if (encoding == C.ENCODING_PCM_16BIT) return 1; // AAUDIO_FORMAT_PCM_I16
         if (encoding == C.ENCODING_PCM_FLOAT) return 2; // AAUDIO_FORMAT_PCM_FLOAT
+        if (encoding == C.ENCODING_PCM_24BIT) return 3; // AAUDIO_FORMAT_PCM_I24_PACKED (API 31+)
         return -1;
     }
 
@@ -451,7 +499,9 @@ public final class AaudioAudioSink implements AudioSink {
         // preferredDevice 走，所以这里用同格式开一条新流再交换。先开新的、
         // 成功了才关旧的，失败时旧流继续播，不会把正在播的歌打断。
         long oldHandle = nativeHandle;
-        int rate = sRate, ch = sChannels, fmt = (sEncoding == C.ENCODING_PCM_FLOAT) ? 2 : 1;
+        int rate = sRate, ch = sChannels;
+        int fmt = toAaFormat(sEncoding);
+        if (fmt < 0) fmt = 1;
         try {
             long nh = nativeOpen(rate, ch, fmt, id, 0);
             if (nh == 0) {

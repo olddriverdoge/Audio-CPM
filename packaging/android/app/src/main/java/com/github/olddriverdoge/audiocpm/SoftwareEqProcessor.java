@@ -175,7 +175,9 @@ public class SoftwareEqProcessor extends BaseAudioProcessor {
         channels = Math.max(1, inputFormat.channelCount);
         sampleRate = inputFormat.sampleRate;
         encoding = inputFormat.encoding;
-        bypass = (encoding != C.ENCODING_PCM_16BIT && encoding != C.ENCODING_PCM_FLOAT);
+        bypass = (encoding != C.ENCODING_PCM_16BIT
+                && encoding != C.ENCODING_PCM_24BIT
+                && encoding != C.ENCODING_PCM_FLOAT);
         z1 = new float[channels][BANDS];
         z2 = new float[channels][BANDS];
         bassZ = new float[channels];
@@ -288,7 +290,8 @@ public class SoftwareEqProcessor extends BaseAudioProcessor {
             return;
         }
         applyParams();
-        int bytesPerSample = encoding == C.ENCODING_PCM_FLOAT ? 4 : 2;
+        int bytesPerSample = encoding == C.ENCODING_PCM_FLOAT ? 4
+                : (encoding == C.ENCODING_PCM_24BIT ? 3 : 2);
         int frameSize = bytesPerSample * channels;
         int frames = inputBuffer.remaining() / frameSize;
         if (frames <= 0) return;
@@ -306,6 +309,29 @@ public class SoftwareEqProcessor extends BaseAudioProcessor {
                     float v = frame[ch];
                     if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
                     ob.put(v);
+                }
+            }
+        } else if (encoding == C.ENCODING_PCM_24BIT) {
+            // 24bit packed 小端：读 3 字节符号扩展到 int，归一化后走同一套 EQ，
+            // 输出再按 3 字节写回并硬限幅，避免 EQ/前级增益把 24bit 推爆。
+            for (int f = 0; f < frames; f++) {
+                for (int ch = 0; ch < channels; ch++) {
+                    int b0 = inputBuffer.get() & 0xFF;
+                    int b1 = inputBuffer.get() & 0xFF;
+                    int b2 = inputBuffer.get();
+                    int iv = (b2 << 16) | (b1 << 8) | b0;
+                    frame[ch] = processSample(ch, iv / 8388608f);
+                }
+                widenStereo(frame);
+                for (int ch = 0; ch < channels; ch++) {
+                    float v = frame[ch];
+                    if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
+                    int iv = Math.round(v * 8388607f);
+                    if (iv > 8388607) iv = 8388607;
+                    else if (iv < -8388608) iv = -8388608;
+                    out.put((byte) iv);
+                    out.put((byte) (iv >> 8));
+                    out.put((byte) (iv >> 16));
                 }
             }
         } else {
