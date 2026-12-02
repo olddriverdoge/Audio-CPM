@@ -59,4 +59,8 @@ PCM 数据长度（本地 5 秒单声道 44.1k 测试：`data=441000`），`File
 
 ## 构建
 
-- 待 CI 构建后补充。
+- CI run `46925001344`，commit `5f96228`，**success**。
+- APK：`Audio-CPM-0.5.29-109-dev-aifseek.apk`，22,680,009 B。
+- SHA256：`7d8d5e7a4ae54e2cfd7145316ecf02bd0c5b785a790e0a40d9e1f73351de8a8e`。
+- GitHub：`https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.29-109-debug.apk`
+- CDN：`https://aka.doubaocdn.com/s/p91q7LPSy3`
