@@ -43,4 +43,10 @@
 
 ## 构建
 
-- 待 CI 构建后补充。
+- CI run `46900370403`，提交 `56faee8`，`main_package=false`，`.dev` 测试包
+  `com.github.olddriverdoge.audiocpm.dev`，版本 0.5.26/106。
+- 产物 `Audio-CPM-0.5.26-106-dev-rollback.apk`：22,678,413 字节，
+  SHA256 `8fe3292b49a28ea11b0e9f89bb57660678be21c0fda7cc5697aec9a448626824`。
+- 仅含 `arm64-v8a`。
+- 下载：https://aka.doubaocdn.com/s/HVm6IZCWVF
+- GitHub：https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.26-106-debug.apk
