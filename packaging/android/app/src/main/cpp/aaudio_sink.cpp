@@ -182,9 +182,10 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
     // 表现就是拖动/点指定位置后整个 UI 卡死。
     bool wasPlaying = s->playing;
     s->playing = false;
-    if (wasPlaying) s->paused = false; else s->paused = true;
+    // seek 后允许 handleBuffer 的 auto-start 重新拉起流；暂停中 seek 则保持丢弃。
+    s->paused = false;
     AAudioStream_requestPause(s->stream);
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < 100; i++) {
         if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_PAUSED) break;
         usleep(2000);
     }
@@ -192,12 +193,51 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
     // 写入量比实际听到的量多一个硬件缓冲，用 written 会让进度条整体提前。
     int64_t readBeforeFlush = AAudioStream_getFramesRead(s->stream);
     s->baseFrames = readBeforeFlush;
-    AAudioStream_requestFlush(s->stream);
+
+    // requestFlush 是异步的：调用后流先进入 FLUSHING，真正到 FLUSHED 才能
+    // requestStart。之前没等状态就直接 start，部分 ROM 的 EXCLUSIVE 流会返回
+    // INVALID_STATE，之后 write 一直喂不进去，表现就是 seek 后永久 BUFFERING。
+    auto flushResult = AAudioStream_requestFlush(s->stream);
+    if (flushResult == AAUDIO_OK) {
+        for (int i = 0; i < 100; i++) {
+            auto st = AAudioStream_getState(s->stream);
+            if (st == AAUDIO_STREAM_STATE_FLUSHED
+                    || st == AAUDIO_STREAM_STATE_PAUSED
+                    || st == AAUDIO_STREAM_STATE_STOPPED) break;
+            usleep(2000);
+        }
+    } else {
+        // 部分 ROM 的 EXCLUSIVE 流不支持 requestFlush，直接 stop 清空硬件缓冲。
+        AAudioStream_requestStop(s->stream);
+        for (int i = 0; i < 100; i++) {
+            if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_STOPPED) break;
+            usleep(2000);
+        }
+    }
     int64_t readAfterFlush = AAudioStream_getFramesRead(s->stream);
     if (readAfterFlush < readBeforeFlush) s->baseFrames = 0; // 计数器被 ROM 归零
+
     if (wasPlaying) {
         auto r = AAudioStream_requestStart(s->stream);
-        if (r == AAUDIO_OK) s->playing = true;
+        if (r != AAUDIO_OK) {
+            // flush 后直接 start 失败：stop 到稳定状态再 start 一次。
+            AAudioStream_requestStop(s->stream);
+            for (int i = 0; i < 100; i++) {
+                if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_STOPPED) break;
+                usleep(2000);
+            }
+            r = AAudioStream_requestStart(s->stream);
+        }
+        if (r == AAUDIO_OK) {
+            s->playing = true;
+            s->paused = false;
+        } else {
+            // 交给上层 play()/handleBuffer 重试，不要把 s->playing 置真。
+            setError("AAudio start after flush failed: " + std::to_string(r));
+            s->paused = true;
+        }
+    } else {
+        s->paused = true;
     }
 }
 
