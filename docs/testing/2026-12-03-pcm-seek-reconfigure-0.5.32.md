@@ -45,6 +45,8 @@ PCM(WAV) 走 `WavExtractor` + `MediaCodec`，seek 后比 FLAC 更容易重新触
 ## 验证
 
 - 真实 AIF/WAV 逐样本对齐（0/5.44/30/90/150s 偏移 0）：沿用 0.5.31 的真实文件测试。
-- `node --check frontend/js/player.js`：待跑。
-- 云端回归：待跑。
-- CI 构建：待构建后补充 run id / commit / APK hash。
+- `node --check frontend/js/player.js`：通过。
+- 云端回归 `run_cloud_suite.py`：API 60/60、UI 47/47、RESULT PASS（`/tmp/ac2_0532_round1.json`）。
+- CI：run `46996902271`，commit `8676d59`，success。
+- APK：`Audio-CPM-0.5.32-112-dev-pcm-seek.apk`，22,681,081 B，SHA256 `9ed27361c932751ec5bd48c26efc4dc92502b6311703b4046d192d5947162870`。
+- 下载：`https://aka.doubaocdn.com/s/HC0Sd11jrH`
