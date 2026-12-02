@@ -70,6 +70,8 @@ public final class AaudioAudioSink implements AudioSink {
     /** 24bit AAudio 探测结果缓存：key = sampleRate x channels。 */
     private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> s24Probe =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /** seek 目标（微秒）：flush 后到第一帧 PCM 之前，位置基准先用它，避免进度条回弹。 */
+    private static volatile long sPendingSeekUs = C.TIME_UNSET;
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -118,6 +120,11 @@ public final class AaudioAudioSink implements AudioSink {
 
     public static boolean isNativeActive() { return sActive; }
     public static String lastError() { return sError; }
+
+    /** 拖动进度条时由桥层设置；flush 后到第一帧 PCM 之前用它作为显示位置。 */
+    public static void setPendingSeekMs(int ms) {
+        sPendingSeekUs = Math.max(0, ms) * 1000L;
+    }
 
     public static boolean isActive() { return sActive; }
     public static boolean isExclusive() { return sExclusive; }
@@ -195,6 +202,11 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized long getCurrentPositionUs(boolean sourceEnded) {
         if (!nativeActive) return fallback.getCurrentPositionUs(sourceEnded);
         long pos = nativePositionUs(nativeHandle);
+        // seek 后 flush 已把 startMediaTimeUs 清空，但第一帧 PCM 还没到；
+        // 这时直接返回 seek 目标，避免 ExoPlayer 用旧位置（进度条回弹）。
+        if (sPendingSeekUs != C.TIME_UNSET && startMediaTimeUs == C.TIME_UNSET) {
+            return sPendingSeekUs + Math.max(0, pos);
+        }
         if (pos < 0 || startMediaTimeUs == C.TIME_UNSET) return CURRENT_POSITION_NOT_SET;
         // AAudio 的 framesRead 是“本次 open/seek 后已经播掉的相对帧”，
         // 必须叠加这一段的起始媒体时间；否则 seek 到 1:30 后进度会从 0 重新走。
@@ -212,6 +224,7 @@ public final class AaudioAudioSink implements AudioSink {
         sDevice = "";
         sError = "";
         startMediaTimeUs = C.TIME_UNSET;
+        sPendingSeekUs = C.TIME_UNSET;
         sInputRate = inputFormat == null ? 0 : inputFormat.sampleRate;
         sInputChannels = inputFormat == null ? 0 : inputFormat.channelCount;
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
@@ -379,6 +392,7 @@ public final class AaudioAudioSink implements AudioSink {
         if (!nativeActive) return fallback.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount);
         if (startMediaTimeUs == C.TIME_UNSET && presentationTimeUs != C.TIME_UNSET) {
             startMediaTimeUs = Math.max(0, presentationTimeUs);
+            sPendingSeekUs = C.TIME_UNSET;
         }
         try {
             int guard = 0;
@@ -589,6 +603,7 @@ public final class AaudioAudioSink implements AudioSink {
         }
         sActive = false;
         startMediaTimeUs = C.TIME_UNSET;
+        sPendingSeekUs = C.TIME_UNSET;
         try { pipeline.reset(); } catch (Throwable ignored) {}
         pipeline = newPipeline();
         ended = false;
