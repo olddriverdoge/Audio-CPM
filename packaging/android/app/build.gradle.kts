@@ -4,19 +4,14 @@ plugins {
 }
 
 /*
- * 包名策略：只有 main / 发布 tag 使用主干包名，其他分支统一加 .dev。
- * 这样 feature / 测试分支的 APK 可以与正式版同时安装，不会覆盖正式版数据。
+ * 包名策略：只有发布 tag 或显式 AC2_FORCE_STABLE_PACKAGE=true 使用主干包名，
+ * 其余（含 main 的普通提交构建）统一加 .dev。未发布正式 Release 前不得占用
+ * 稳定包名，否则测试包会覆盖正式版数据。
  */
-val buildRefName: String = System.getenv("GITHUB_REF_NAME")?.takeIf { it.isNotBlank() } ?: runCatching {
-    val head = rootProject.file("../../.git/HEAD")
-    if (!head.exists()) return@runCatching "main"
-    val raw = head.readText().trim()
-    if (raw.startsWith("ref: refs/heads/")) raw.removePrefix("ref: refs/heads/") else "detached"
-}.getOrDefault("main")
 val buildRefType: String = System.getenv("GITHUB_REF_TYPE") ?: "branch"
 val forceStablePackage: Boolean = (System.getenv("AC2_FORCE_STABLE_PACKAGE") ?: "false")
     .lowercase() in setOf("1", "true", "yes")
-val stablePackage: Boolean = forceStablePackage || buildRefType == "tag" || buildRefName == "main"
+val stablePackage: Boolean = forceStablePackage || buildRefType == "tag"
 val packageSuffix: String = if (stablePackage) "" else ".dev"
 
 /*
