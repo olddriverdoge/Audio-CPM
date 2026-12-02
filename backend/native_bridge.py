@@ -59,6 +59,12 @@ def register() -> bool:
             return json.loads(getattr(Bridge, method)(*args))
         _playback = {
             'play': lambda p, s, sr, bd, ch: _call('play', str(p), int(s or 0), int(sr or 0), int(bd or 0), int(ch or 0)),
+            # 显示路径（原文件）与实际播放路径（AIF/APE/DSD 转出的 WAV 缓存）分开，
+            # 这样 MediaItem.mediaId 仍指向原文件，UI/封面/标签不受转码影响。
+            'play_resolved': lambda d, p, s, sr, bd, ch: _call(
+                'playResolved', str(d), str(p), int(s or 0), int(sr or 0), int(bd or 0), int(ch or 0)),
+            'queue_resolved': lambda dpaths, ppaths, idx, ms: _call(
+                'setQueueResolved', list(dpaths), list(ppaths), int(idx or 0), int(ms or 0)),
             'pause': lambda: _call('pause'),
             'resume': lambda: _call('resume'),
             'seek': lambda ms: _call('seek', int(ms or 0)),
@@ -111,11 +117,23 @@ def has_all_files():
         return None
 
 
+def _playable(path):
+    """AIF/APE/WV/DSD 改成 /api/stream 的 HTTP 地址，由后端转 WAV 并支持 Range。"""
+    from . import playable
+    return playable.play_target(path)
+
+
 def playback_open(path, start_ms=0, sample_rate=0, bit_depth=0, channels=0):
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        return _playback['play'](path, start_ms, sample_rate, bit_depth, channels)
+        try:
+            actual = _playable(path)
+        except Exception as e:
+            return {'ok': False, 'error': '无法播放该格式：%s' % str(e)[:200]}
+        if 'play_resolved' in _playback:
+            return _playback['play_resolved'](path, actual, start_ms, sample_rate, bit_depth, channels)
+        return _playback['play'](actual, start_ms, sample_rate, bit_depth, channels)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
@@ -124,7 +142,17 @@ def playback_queue(paths, index=0, start_ms=0):
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        return _playback['queue'](paths, index, start_ms)
+        display = [str(p) for p in (paths or [])]
+        actual = []
+        for p in display:
+            try:
+                actual.append(_playable(p))
+            except Exception as e:
+                return {'ok': False, 'error': '无法播放 %s：%s'
+                        % (os.path.basename(p), str(e)[:160])}
+        if 'queue_resolved' in _playback:
+            return _playback['queue_resolved'](display, actual, index, start_ms)
+        return _playback['queue'](actual, index, start_ms)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 

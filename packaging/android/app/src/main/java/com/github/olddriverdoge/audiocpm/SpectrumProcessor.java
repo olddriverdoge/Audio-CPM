@@ -56,6 +56,19 @@ public class SpectrumProcessor extends BaseAudioProcessor {
         bump();
     }
 
+    /**
+     * 播放器报错后复位输入格式。只清数据不够：format 仍显示上一首的
+     * sampleRate/configured，前端会以为还在正常出帧。错误后必须回到
+     * “未配置”，下一次成功 configure 再重新上报。
+     */
+    public static void resetStatus() {
+        configured = false;
+        sampleRate = 0;
+        channels = 2;
+        encoding = C.ENCODING_PCM_16BIT;
+        clear();
+    }
+
     private final float[] window = new float[FFT_N];
     private final float[] re = new float[FFT_N];
     private final float[] im = new float[FFT_N];
