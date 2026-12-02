@@ -87,4 +87,15 @@ UnrecognizedInputFormatException`，`positionMs=0`、`durationMs=0`、
 
 ## 构建
 
-- 待 CI 构建后补充。
+- CI run `46897295319`，提交 `1fba07e`，`main_package=false`，`.dev` 测试包
+  `com.github.olddriverdoge.audiocpm.dev`，版本 0.5.25/105。
+- 首次 run `46896401893` 的 Gradle 编译与 `assembleDebug` 均成功，最后一步包名
+  校验失败：main 分支被旧策略判为稳定包名，而 CI 预期 `.dev`。已把包名策略改
+  为“只有 tag 或显式 `AC2_FORCE_STABLE_PACKAGE=true` 才用稳定包名”，main 的
+  普通提交构建统一 `.dev`，未发布正式 Release 前不占用稳定包名。
+- 产物 `Audio-CPM-0.5.25-105-dev-pcmhifi.apk`：22,678,969 字节，
+  SHA256 `d6c67115f7e1db611aa673e27a1d1842a53d706762491a2cda923244fa2a5441`。
+- 仅含 `arm64-v8a`。
+- 下载：https://aka.doubaocdn.com/s/W7yGYvpsC5
+- GitHub：https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.25-105-debug.apk
+
