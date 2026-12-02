@@ -43,4 +43,8 @@ FLAC 与 AIF 走的是两条不同链路：
 
 ## 构建
 
-- 待 CI 构建后补充。
+- CI run `46903497171`，commit `dd300a1`，**success**。
+- APK：`Audio-CPM-0.5.27-107-dev-aif-local.apk`，22,678,525 B。
+- SHA256：`2a647c7101e8c7d5fa5ad08d6a329767c14735973e5db47cb42b71a294de33cd`。
+- GitHub：`https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.27-107-debug.apk`
+- CDN：`https://aka.doubaocdn.com/s/q7Imf05BkZ`。
