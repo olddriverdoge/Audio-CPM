@@ -383,7 +383,10 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public void handleDiscontinuity() {
-        if (!nativeActive) fallback.handleDiscontinuity();
+        if (!nativeActive) { fallback.handleDiscontinuity(); return; }
+        // seek 或时间戳跳变后，下一帧 PCM 会带新的 presentationTimeUs；
+        // 先清掉上一段的基准，避免继续用旧 startMediaTimeUs 算位置。
+        startMediaTimeUs = C.TIME_UNSET;
     }
 
     @Override

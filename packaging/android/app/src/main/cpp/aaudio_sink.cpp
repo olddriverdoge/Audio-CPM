@@ -22,6 +22,8 @@ struct Sink {
     int format = 0;
     int bytesPerFrame = 2;
     int64_t baseFrames = 0;
+    int64_t baseWritten = 0;
+    int64_t baseRead = 0;
     bool playing = false;
     bool paused = false;
     int sharingMode = 0;
@@ -128,6 +130,8 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
     sink->format = actualFmt;
     sink->bytesPerFrame = bytesForFormat(actualFmt) * actualCh;
     sink->baseFrames = 0;
+    sink->baseWritten = 0;
+    sink->baseRead = 0;
     sink->playing = false;
     sink->paused = false;
     sink->volume = 1.0f;
@@ -154,6 +158,16 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeStart(JNIEnv *, jcl
         setError("AAudio start failed: " + std::to_string(r));
         LOGW("start failed %d", r);
         return;
+    }
+    // requestStart 是异步的；STARTING 阶段 write 在部分 ROM 会返回 INVALID_STATE。
+    // 等到 STARTED/STARTING 再交给解码线程，避免第一帧被拒后进入 BUFFERING。
+    for (int i = 0; i < 100; i++) {
+        auto st = AAudioStream_getState(s->stream);
+        if (st == AAUDIO_STREAM_STATE_STARTED
+                || st == AAUDIO_STREAM_STATE_STARTING
+                || st == AAUDIO_STREAM_STATE_PAUSED
+                || st == AAUDIO_STREAM_STATE_STOPPED) break;
+        usleep(2000);
     }
     s->playing = true;
 }
@@ -184,38 +198,52 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
     s->playing = false;
     // seek 后允许 handleBuffer 的 auto-start 重新拉起流；暂停中 seek 则保持丢弃。
     s->paused = false;
-    AAudioStream_requestPause(s->stream);
-    for (int i = 0; i < 100; i++) {
-        if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_PAUSED) break;
-        usleep(2000);
+
+    // 只有真正在 STARTED/STARTING 时才需要 pause；STOPPED/FLUSHED 上 requestPause
+    // 会返回 INVALID_STATE，后面的状态轮询会白等 200ms。
+    auto beforeState = AAudioStream_getState(s->stream);
+    if (beforeState == AAUDIO_STREAM_STATE_STARTED
+            || beforeState == AAUDIO_STREAM_STATE_STARTING) {
+        AAudioStream_requestPause(s->stream);
+        for (int i = 0; i < 100; i++) {
+            if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_PAUSED) break;
+            usleep(2000);
+        }
     }
-    // 用 framesRead 做 seek 后的基准，不能用 framesWritten：
-    // 写入量比实际听到的量多一个硬件缓冲，用 written 会让进度条整体提前。
-    int64_t readBeforeFlush = AAudioStream_getFramesRead(s->stream);
-    s->baseFrames = readBeforeFlush;
 
     // requestFlush 是异步的：调用后流先进入 FLUSHING，真正到 FLUSHED 才能
     // requestStart。之前没等状态就直接 start，部分 ROM 的 EXCLUSIVE 流会返回
     // INVALID_STATE，之后 write 一直喂不进去，表现就是 seek 后永久 BUFFERING。
+    bool flushed = false;
     auto flushResult = AAudioStream_requestFlush(s->stream);
     if (flushResult == AAUDIO_OK) {
         for (int i = 0; i < 100; i++) {
             auto st = AAudioStream_getState(s->stream);
             if (st == AAUDIO_STREAM_STATE_FLUSHED
                     || st == AAUDIO_STREAM_STATE_PAUSED
-                    || st == AAUDIO_STREAM_STATE_STOPPED) break;
+                    || st == AAUDIO_STREAM_STATE_STOPPED) {
+                flushed = true;
+                break;
+            }
             usleep(2000);
         }
-    } else {
-        // 部分 ROM 的 EXCLUSIVE 流不支持 requestFlush，直接 stop 清空硬件缓冲。
+    }
+    if (!flushed) {
+        // 部分 ROM 的 EXCLUSIVE 流不支持 requestFlush，或 200ms 内没到 FLUSHED：
+        // 直接 stop 清空硬件缓冲，不能在 FLUSHING 状态 start。
         AAudioStream_requestStop(s->stream);
         for (int i = 0; i < 100; i++) {
             if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_STOPPED) break;
             usleep(2000);
         }
     }
+
+    // flush 完成后再取基准：framesRead 在部分 ROM 上会归零，也可能继续增长；
+    // 用 flush 后的实时值，进度和 pending 都从这里重新算。
     int64_t readAfterFlush = AAudioStream_getFramesRead(s->stream);
-    if (readAfterFlush < readBeforeFlush) s->baseFrames = 0; // 计数器被 ROM 归零
+    s->baseFrames = readAfterFlush;
+    s->baseRead = readAfterFlush;
+    s->baseWritten = AAudioStream_getFramesWritten(s->stream);
 
     if (wasPlaying) {
         auto r = AAudioStream_requestStart(s->stream);
@@ -229,12 +257,24 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
             r = AAudioStream_requestStart(s->stream);
         }
         if (r == AAUDIO_OK) {
+            for (int i = 0; i < 100; i++) {
+                auto st = AAudioStream_getState(s->stream);
+                if (st == AAUDIO_STREAM_STATE_STARTED
+                        || st == AAUDIO_STREAM_STATE_STARTING
+                        || st == AAUDIO_STREAM_STATE_PAUSED
+                        || st == AAUDIO_STREAM_STATE_STOPPED) break;
+                usleep(2000);
+            }
             s->playing = true;
             s->paused = false;
         } else {
-            // 交给上层 play()/handleBuffer 重试，不要把 s->playing 置真。
+            // 关键：启动失败不能再把 paused 置真。nativeWrite 看到 paused 会
+            // 直接 return bytes 假装写成功，PCM 被永久丢弃，表现就是 state=3、
+            // playing=true、频谱有数据，但 framesRead 不增长、位置卡死。
+            // 这里保持 paused=false，让 nativeWrite 的 auto-start 再试。
             setError("AAudio start after flush failed: " + std::to_string(r));
-            s->paused = true;
+            s->playing = false;
+            s->paused = false;
         }
     } else {
         s->paused = true;
@@ -245,10 +285,14 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePendingFrames(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
     if (!s || s->paused) return 0;
-    int64_t written = AAudioStream_getFramesWritten(s->stream);
-    int64_t read = AAudioStream_getFramesRead(s->stream);
+    int64_t written = AAudioStream_getFramesWritten(s->stream) - s->baseWritten;
+    int64_t read = AAudioStream_getFramesRead(s->stream) - s->baseRead;
     int64_t pending = written - read;
-    return static_cast<jint>(pending < 0 ? 0 : (pending > INT32_MAX ? INT32_MAX : pending));
+    // flush 后 framesWritten/framesRead 可能只归零一个，差值会变成几十万帧；
+    // 这里按物理缓冲上限截断，避免 hasPendingData() 永久为 true 把渲染器卡住。
+    if (pending < 0) pending = 0;
+    if (pending > s->sampleRate) pending = s->sampleRate;
+    return static_cast<jint>(pending > INT32_MAX ? INT32_MAX : pending);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -291,7 +335,20 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
     // 这里做一次幂等启动，避免“显示播放但没声音”。
     if (!s->playing) {
         auto r = AAudioStream_requestStart(s->stream);
-        if (r == AAUDIO_OK) s->playing = true;
+        if (r == AAUDIO_OK) {
+            s->playing = true;
+            for (int i = 0; i < 100; i++) {
+                auto st = AAudioStream_getState(s->stream);
+                if (st == AAUDIO_STREAM_STATE_STARTED
+                        || st == AAUDIO_STREAM_STATE_STARTING
+                        || st == AAUDIO_STREAM_STATE_PAUSED
+                        || st == AAUDIO_STREAM_STATE_STOPPED) break;
+                usleep(2000);
+            }
+        } else {
+            setError("AAudio auto-start failed: " + std::to_string(r));
+            return -3;
+        }
     }
     int64_t total = 0;
 
@@ -330,6 +387,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
         src = s->scaledBuffer.data();
     }
 
+    int zeroRetries = 0;
     while (total < frames) {
         int64_t n = AAudioStream_write(s->stream, src + total * s->bytesPerFrame,
                                        frames - total, 2000000000LL); // 2s
@@ -337,7 +395,17 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
             setError("AAudio write failed: " + std::to_string(n));
             return static_cast<jint>(n);
         }
-        if (n == 0) continue;
+        if (n == 0) {
+            // 流在 STARTING/FLUSHING 时可能短暂返回 0；最多重试 3 次，
+            // 不能再 continue 死循环把 ExoPlayer 的播放线程挂住。
+            if (++zeroRetries > 3) {
+                setError("AAudio write returned 0");
+                return -2;
+            }
+            usleep(1000);
+            continue;
+        }
+        zeroRetries = 0;
         total += n;
     }
     return static_cast<jint>(total * s->bytesPerFrame);
