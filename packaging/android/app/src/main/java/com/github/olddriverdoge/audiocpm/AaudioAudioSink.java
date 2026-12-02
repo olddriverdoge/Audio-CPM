@@ -126,6 +126,11 @@ public final class AaudioAudioSink implements AudioSink {
         sPendingSeekUs = Math.max(0, ms) * 1000L;
     }
 
+    /** 切歌/新起播时清掉上一首的 seek 目标；seek 触发的 reconfigure 不能清。 */
+    public static void clearPendingSeek() {
+        sPendingSeekUs = C.TIME_UNSET;
+    }
+
     public static boolean isActive() { return sActive; }
     public static boolean isExclusive() { return sExclusive; }
     public static int getSampleRate() { return sRate; }
@@ -201,14 +206,14 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized long getCurrentPositionUs(boolean sourceEnded) {
         if (!nativeActive) return fallback.getCurrentPositionUs(sourceEnded);
-        long pos = nativePositionUs(nativeHandle);
-        // seek 后 flush 已把 startMediaTimeUs 清空，但第一帧 PCM 还没到；
-        // 这时直接返回 seek 目标，避免 ExoPlayer 用旧位置（进度条回弹）。
         if (sPendingSeekUs != C.TIME_UNSET && startMediaTimeUs == C.TIME_UNSET) {
-            return sPendingSeekUs + Math.max(0, pos);
+            // 这一段的 framesRead 还停在旧位置（configure 复用流时尤其明显），
+            // 不能叠加，只报拖动目标；第一帧 PCM 到达后会 nativeResetPosition。
+            return sPendingSeekUs;
         }
+        long pos = nativePositionUs(nativeHandle);
         if (pos < 0 || startMediaTimeUs == C.TIME_UNSET) return CURRENT_POSITION_NOT_SET;
-        // AAudio 的 framesRead 是“本次 open/seek 后已经播掉的相对帧”，
+        // AAudio 的 framesRead 是“本次 seek 后已经播掉的相对帧”，
         // 必须叠加这一段的起始媒体时间；否则 seek 到 1:30 后进度会从 0 重新走。
         return startMediaTimeUs + pos;
     }
@@ -218,22 +223,15 @@ public final class AaudioAudioSink implements AudioSink {
             throws ConfigurationException {
         sFallback = true;
         sActive = false;
-        sRate = 0;
-        sChannels = 0;
-        sEncoding = 0;
-        sDevice = "";
         sError = "";
         startMediaTimeUs = C.TIME_UNSET;
-        sPendingSeekUs = C.TIME_UNSET;
+        // 保留 sPendingSeekUs：PCM 的 seek 可能触发 MediaCodec 重新 configure，
+        // 这里不能把拖动目标清掉；切歌由 playResolved/setQueueResolved 显式 clear。
         sInputRate = inputFormat == null ? 0 : inputFormat.sampleRate;
         sInputChannels = inputFormat == null ? 0 : inputFormat.channelCount;
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
         ended = false;
         released = false;
-        if (nativeHandle != 0) {
-            nativeClose(nativeHandle);
-            nativeHandle = 0;
-        }
 
         // 变速/变调交给 DefaultAudioSink 的 Sonic，不在 AAudio 管线里做。
         if (playbackParameters.speed != 1.0f || playbackParameters.pitch != 1.0f) {
@@ -265,6 +263,25 @@ public final class AaudioAudioSink implements AudioSink {
             int aaFormat = toAaFormat(out.encoding);
             if (aaFormat < 0) {
                 throw new IllegalStateException("AAudio 不支持编码: " + out.encoding);
+            }
+            // PCM(WAV) 的 MediaCodec 在 seek 后更容易重新 configure；如果输出格式
+            // 没变，就复用当前 AAudio 流。每次 nativeClose/nativeOpen 会多 100~500ms，
+            // 而且独占流重开期间频谱/声谱管线也会停住，表现就是 PCM seek 比 FLAC 慢很多。
+            if (nativeActive && nativeHandle != 0
+                    && sRate == out.sampleRate
+                    && sChannels == out.channelCount
+                    && sEncoding == out.encoding) {
+                pipeline.flush();
+                nativeResetPosition(nativeHandle);
+                startMediaTimeUs = C.TIME_UNSET;
+                sActive = true;
+                sFallback = false;
+                Log.i(TAG, "AAudio reuse " + sRate + "Hz/" + sChannels + "ch/fmt=" + sEncoding);
+                return;
+            }
+            if (nativeHandle != 0) {
+                nativeClose(nativeHandle);
+                nativeHandle = 0;
             }
             long h = nativeOpen(out.sampleRate, out.channelCount, aaFormat, preferredDeviceId, 0);
             if (h == 0) {
@@ -306,9 +323,17 @@ public final class AaudioAudioSink implements AudioSink {
 
     private void configureFallback(Format inputFormat, int specifiedBufferSize, @Nullable int[] outputChannels)
             throws ConfigurationException {
+        if (nativeHandle != 0) {
+            nativeClose(nativeHandle);
+            nativeHandle = 0;
+        }
         nativeActive = false;
         sActive = false;
         sFallback = true;
+        sRate = 0;
+        sChannels = 0;
+        sEncoding = 0;
+        sDevice = "";
         fallback.configure(inputFormat, specifiedBufferSize, outputChannels);
     }
 
@@ -394,6 +419,7 @@ public final class AaudioAudioSink implements AudioSink {
             throws InitializationException, WriteException {
         if (!nativeActive) return fallback.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount);
         if (startMediaTimeUs == C.TIME_UNSET && presentationTimeUs != C.TIME_UNSET) {
+            nativeResetPosition(nativeHandle);
             startMediaTimeUs = Math.max(0, presentationTimeUs);
             sPendingSeekUs = C.TIME_UNSET;
         }
@@ -633,6 +659,7 @@ public final class AaudioAudioSink implements AudioSink {
     private static native void nativeClose(long handle);
     private static native int nativeWrite(long handle, ByteBuffer buffer, int bytes);
     private static native long nativePositionUs(long handle);
+    private static native void nativeResetPosition(long handle);
     private static native void nativeSetVolume(long handle, float volume);
     private static native int nativeGetSampleRate(long handle);
     private static native int nativeGetChannels(long handle);
