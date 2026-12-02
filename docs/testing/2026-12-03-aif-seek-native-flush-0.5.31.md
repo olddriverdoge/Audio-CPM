@@ -58,6 +58,10 @@ if (s->paused) return bytes;   // 假装写入成功，实际丢弃
 ## 验证
 
 - 真实 AIF/WAV 逐样本对齐：通过（0/5.44/30/90/150s 偏移 0）。
-- `node --check frontend/js/player.js`：待跑。
-- 云端回归：待跑。
-- CI 构建：待构建后补充 run id / commit / APK hash。
+- `node --check frontend/js/player.js`：通过。
+- 云端回归：API 60/60、UI 47/47（`/tmp/ac2_0531_round1.json`）。
+- CI：run `46995269568`，commit `4505841`，success。
+- APK：22,681,029 B，SHA256 `2c75e741533dbfda3bcf6d1b5572253091d72381e8ad684110a96ddd4294239f`。
+- GitHub Release：`https://github.com/olddriverdoge/Audio-CPM/releases/download/debug-latest/Audio-CPM-0.5.31-111-debug.apk`
+- CDN：`https://aka.doubaocdn.com/s/DueBLOznix`
+- 交付副本：`https://aka.doubaocdn.com/s/kJSo7ZSHRV`
