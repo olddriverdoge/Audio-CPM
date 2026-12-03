@@ -265,8 +265,9 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
         if (r == AAUDIO_OK) {
             for (int i = 0; i < 150; i++) { // ~300ms
                 st = AAudioStream_getState(s->stream);
+                // 必须等 FLUSHED/STOPPED；PAUSED 可能只是 requestFlush 还没开始执行，
+                // 此时下一帧 write 立刻 requestStart 会和 flush 撞成 INVALID_STATE。
                 if (st == AAUDIO_STREAM_STATE_FLUSHED
-                        || st == AAUDIO_STREAM_STATE_PAUSED
                         || st == AAUDIO_STREAM_STATE_STOPPED) break;
                 usleep(2000);
             }
