@@ -60,4 +60,6 @@ Media3 1.5.1 的 `MediaCodecAudioRenderer.onPositionReset()` 只调用 `audioSin
 
 - `node --check frontend/js/player.js`：通过。
 - 云端回归 `run_cloud_suite.py --report /tmp/ac2_0533_round1.json`：API 60/60、UI 47/47、RESULT PASS。
-- CI 构建与真机验收：待补。
+- CI：run `47119213602`，commit `1c85d26`，success。
+- APK：`Audio-CPM-0.5.33-113-dev-aaudio-sm.apk`，22,682,757 B，SHA256 `06edcb48ac15aabf43ba462d1fe4781083a67c54cad92962c9f95164c98fc3c3`，CDN `https://aka.doubaocdn.com/s/Rh4JnJG4I8`。
+- 真机验收：待用户反馈；若仍卡，状态接口的 `nativeState`（7=FLUSHING、8=FLUSHED、4=STARTED、6=PAUSED）可直接定位。
