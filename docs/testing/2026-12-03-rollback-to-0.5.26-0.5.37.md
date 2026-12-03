@@ -31,3 +31,12 @@
 
 - 0.5.37 / 117
 - 构建记录见后续提交。
+
+## 构建记录
+
+- 提交：`98a5695`（0.5.37: roll audio stack back to 0.5.26 for usable playback）
+- CI：run `47145492679`，success。
+- APK：`Audio-CPM-0.5.37-117-dev-rollback-0526.apk`
+  - 22,678,677 B
+  - SHA256 `389ce80827d80d17bd63eb4257912a31d042a7c7d11e13d201256295a86b287d`
+  - CDN `https://aka.doubaocdn.com/s/wGPM5UUpzU`
