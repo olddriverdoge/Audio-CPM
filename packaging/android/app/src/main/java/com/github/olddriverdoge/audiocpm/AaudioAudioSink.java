@@ -50,6 +50,8 @@ public final class AaudioAudioSink implements AudioSink {
     private int preferredDeviceId;
     private float currentVolume = 1.0f;
     private long streamOffsetUs;
+    /** 最近一次 configure 的输入格式；AAudio 流卡死重开失败时用它切回共享混音。 */
+    private Format lastInputFormat;
     /** 当前 seek/起播之后第一帧的媒体时间；进度必须从这里加，不能固定从 0 加。 */
     private long startMediaTimeUs = C.TIME_UNSET;
     /** 非 direct 的管线输出复制到这一块，反复使用，避免每个音频 buffer 都 allocateDirect。 */
@@ -249,6 +251,7 @@ public final class AaudioAudioSink implements AudioSink {
         sInputRate = inputFormat == null ? 0 : inputFormat.sampleRate;
         sInputChannels = inputFormat == null ? 0 : inputFormat.channelCount;
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
+        lastInputFormat = inputFormat;
         ended = false;
         released = false;
 
@@ -650,13 +653,58 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized void flush() {
         if (nativeActive) {
-            nativeFlush(nativeHandle);
+            int st = nativeFlush(nativeHandle);
+            // 5=PAUSING、7=FLUSHING：这个 ROM 的 pause/flush 没落定。
+            // 不重开的话 nativeWrite 会一直返回 0，整首都不会出声。
+            if (st == 5 || st == 7) {
+                Log.w(TAG, "flush stuck state=" + st + ", reopen native stream");
+                reopenNativeStream();
+            }
             try { pipeline.flush(); } catch (Throwable ignored) {}
             // seek/flush 后第一帧会带新的 presentationTimeUs，进度基准重新锚定。
             startMediaTimeUs = C.TIME_UNSET;
             ended = false;
         } else {
             fallback.flush();
+        }
+    }
+
+    /**
+     * nativeFlush 卡在 PAUSING/FLUSHING 时唯一的可靠出路：关掉独占流重开。
+     * 沿用原流的输出参数，不改 AIF 继续走 AAudio 独占的选择。
+     */
+    private void reopenNativeStream() {
+        if (nativeHandle != 0) {
+            nativeClose(nativeHandle);
+            nativeHandle = 0;
+        }
+        nativeActive = false;
+        int aaFormat = toAaFormat(sEncoding);
+        if (sRate <= 0 || sChannels <= 0 || aaFormat < 0) return;
+        try {
+            long h = nativeOpen(sRate, sChannels, aaFormat, preferredDeviceId, 0);
+            if (h != 0) {
+                nativeHandle = h;
+                nativeActive = true;
+                nativeSetPlayRequested(h, playRequested);
+                nativeSetVolume(h, currentVolume);
+                sExclusive = nativeGetSharingMode(h) == 1;
+                sDevice = sExclusive ? "AAudio exclusive" : "AAudio shared";
+                sError = "";
+                Log.i(TAG, "AAudio reopened " + sRate + "Hz/" + sChannels + "ch/fmt=" + aaFormat);
+                return;
+            }
+            sError = "重开 AAudio 失败: " + nativeLastError();
+        } catch (Throwable t) {
+            sError = String.valueOf(t);
+        }
+        // 只有独占流重开失败才回退共享混音；能开独占时不会走到这里。
+        if (lastInputFormat != null) {
+            try {
+                configureFallback(lastInputFormat, 0, null);
+            } catch (Throwable t) {
+                Log.w(TAG, "reopen fallback failed", t);
+            }
         }
     }
 
@@ -695,7 +743,7 @@ public final class AaudioAudioSink implements AudioSink {
     private static native void nativeSetPlayRequested(long handle, boolean requested);
     private static native void nativeStart(long handle);
     private static native void nativePause(long handle);
-    private static native void nativeFlush(long handle);
+    private static native int nativeFlush(long handle);
     private static native void nativeClose(long handle);
     private static native int nativeWrite(long handle, ByteBuffer buffer, int bytes);
     private static native long nativePositionUs(long handle);
