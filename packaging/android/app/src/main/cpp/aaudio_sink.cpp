@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -24,8 +25,9 @@ struct Sink {
     int64_t baseFrames = 0;
     int64_t baseWritten = 0;
     int64_t baseRead = 0;
-    bool playing = false;
-    bool paused = false;
+    // 播放意图：play() 置真，pause() 置假。flush 不改变它。
+    // 数据是否真的在流动只看 AAudioStream_getState() == STARTED。
+    bool playRequested = false;
     int sharingMode = 0;
     float volume = 1.0f;
     std::vector<uint8_t> scaledBuffer;
@@ -33,6 +35,11 @@ struct Sink {
 
 static std::mutex gLock;
 static std::string gLastError;
+
+static int64_t nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 static void setError(const std::string &s) {
     std::lock_guard<std::mutex> lk(gLock);
@@ -50,6 +57,32 @@ static int bytesForFormat(int fmt) {
 
 static Sink *sinkOf(jlong handle) {
     return reinterpret_cast<Sink *>(static_cast<intptr_t>(handle));
+}
+
+static bool isTransientState(aaudio_stream_state_t st) {
+    return st == AAUDIO_STREAM_STATE_STARTING
+           || st == AAUDIO_STREAM_STATE_PAUSING
+           || st == AAUDIO_STREAM_STATE_FLUSHING
+           || st == AAUDIO_STREAM_STATE_STOPPING
+           || st == AAUDIO_STREAM_STATE_CLOSING;
+}
+
+static bool canStartFrom(aaudio_stream_state_t st) {
+    return st == AAUDIO_STREAM_STATE_OPEN
+           || st == AAUDIO_STREAM_STATE_PAUSED
+           || st == AAUDIO_STREAM_STATE_FLUSHED
+           || st == AAUDIO_STREAM_STATE_STOPPED;
+}
+
+/** 等过渡状态结束；返回最终状态。最多 timeoutMs。 */
+static aaudio_stream_state_t waitStable(Sink *s, int timeoutMs) {
+    aaudio_stream_state_t st = AAudioStream_getState(s->stream);
+    int loops = timeoutMs / 2;
+    for (int i = 0; i < loops && isTransientState(st); i++) {
+        usleep(2000);
+        st = AAudioStream_getState(s->stream);
+    }
+    return st;
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -72,7 +105,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
         AAudioStreamBuilder_setSampleRate(b, sampleRate);
         if (deviceId > 0) AAudioStreamBuilder_setDeviceId(b, deviceId);
         // EXCLUSIVE 的默认缓冲很小，解码线程稍微晚一点就会 underrun（听起来一卡一卡）。
-        // 保留约 40ms 的硬件缓冲，兼顾低延迟和连续输出。
+        // 保留约 80ms 的硬件缓冲，兼顾低延迟和连续输出。
         int target = bufferFrames > 0 ? bufferFrames : (sampleRate / 12); // ~80ms
         AAudioStreamBuilder_setBufferCapacityInFrames(b, target * 2);
         return b;
@@ -132,8 +165,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
     sink->baseFrames = 0;
     sink->baseWritten = 0;
     sink->baseRead = 0;
-    sink->playing = false;
-    sink->paused = false;
+    sink->playRequested = false;
     sink->volume = 1.0f;
     sink->sharingMode = usedSharing;
     setError("");
@@ -142,49 +174,59 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeSetPlayRequested(
+        JNIEnv *, jclass, jlong handle, jboolean requested) {
+    Sink *s = sinkOf(handle);
+    if (s) s->playRequested = (requested == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeStart(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
     if (!s) return;
-    // 从 PAUSING 状态立刻 start 在部分 ROM 会返回 INVALID_STATE，
-    // 表现为恢复播放后反复 underrun/一卡一卡；等状态真正到 PAUSED 再启动。
-    s->paused = false;
-    for (int i = 0; i < 50; i++) {
-        auto st = AAudioStream_getState(s->stream);
-        if (st != AAUDIO_STREAM_STATE_PAUSING && st != AAUDIO_STREAM_STATE_STARTING) break;
-        usleep(2000);
+    // 记录“想播”；即使这次 start 没成功，后续 write 还会重试。
+    s->playRequested = true;
+    aaudio_stream_state_t st = AAudioStream_getState(s->stream);
+    if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) return;
+    if (isTransientState(st)) st = waitStable(s, 60);
+    if (!canStartFrom(st)) {
+        LOGW("start skipped, state=%d", (int) st);
+        return;
     }
     auto r = AAudioStream_requestStart(s->stream);
     if (r != AAUDIO_OK) {
         setError("AAudio start failed: " + std::to_string(r));
-        LOGW("start failed %d", r);
+        LOGW("start failed %d (state=%d)", r, (int) st);
         return;
     }
-    // requestStart 是异步的；STARTING 阶段 write 在部分 ROM 会返回 INVALID_STATE。
-    // 等到 STARTED/STARTING 再交给解码线程，避免第一帧被拒后进入 BUFFERING。
-    for (int i = 0; i < 100; i++) {
-        auto st = AAudioStream_getState(s->stream);
-        if (st == AAUDIO_STREAM_STATE_STARTED
-                || st == AAUDIO_STREAM_STATE_STARTING
-                || st == AAUDIO_STREAM_STATE_PAUSED
-                || st == AAUDIO_STREAM_STATE_STOPPED) break;
+    // requestStart 是异步的。只等 STARTING/STARTED，绝不把 PAUSED/STOPPED 当成功；
+    // 没到就保持 playRequested，让第一帧 write 再拉起。
+    for (int i = 0; i < 15; i++) {
+        st = AAudioStream_getState(s->stream);
+        if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) break;
         usleep(2000);
     }
-    s->playing = true;
+    if (st != AAUDIO_STREAM_STATE_STARTED && st != AAUDIO_STREAM_STATE_STARTING) {
+        LOGW("start not effective yet, state=%d", (int) st);
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePause(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
     if (!s) return;
-    // 先标记 paused，避免 pause 未完成时 handleBuffer 里的 auto-start
-    // 又把流拉起来，造成“暂停后自己恢复/恢复后反复卡顿”。
-    s->paused = true;
-    s->playing = false;
-    AAudioStream_requestPause(s->stream);
-    // 等 PAUSED 落定再返回，恢复时不会撞上 PAUSING。
-    for (int i = 0; i < 50; i++) {
-        if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_PAUSED) break;
-        usleep(2000);
+    s->playRequested = false;
+    auto st = AAudioStream_getState(s->stream);
+    // 状态图里 requestPause 是从 Started 发出的；Starting 上先等它落定。
+    if (st == AAUDIO_STREAM_STATE_STARTING) st = waitStable(s, 200);
+    if (st == AAUDIO_STREAM_STATE_STARTED) {
+        AAudioStream_requestPause(s->stream);
+        // 等 PAUSED 落定，但最多 ~120ms；等不到也不阻塞播放线程。
+        for (int i = 0; i < 60; i++) {
+            st = AAudioStream_getState(s->stream);
+            if (st == AAUDIO_STREAM_STATE_PAUSED) break;
+            usleep(2000);
+        }
     }
 }
 
@@ -192,107 +234,91 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
     if (!s) return;
-    // AAudio 要求先 pause 再 flush；直接在播放中 flush 部分 ROM 会阻塞，
-    // 表现就是拖动/点指定位置后整个 UI 卡死。
-    bool wasPlaying = s->playing;
-    s->playing = false;
-    // seek 后允许 handleBuffer 的 auto-start 重新拉起流；暂停中 seek 则保持丢弃。
-    s->paused = false;
 
-    // 只有真正在 STARTED/STARTING 时才需要 pause；STOPPED/FLUSHED 上 requestPause
-    // 会返回 INVALID_STATE，后面的状态轮询会白等 200ms。
-    auto beforeState = AAudioStream_getState(s->stream);
-    if (beforeState == AAUDIO_STREAM_STATE_STARTED
-            || beforeState == AAUDIO_STREAM_STATE_STARTING) {
-        AAudioStream_requestPause(s->stream);
-        for (int i = 0; i < 100; i++) {
-            if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_PAUSED) break;
-            usleep(2000);
-        }
+    int64_t t0 = nowMs();
+    // AAudio 文档：requestFlush 只在 PAUSING/PAUSED 有效；数据只在 STARTED 流动。
+    // 所以先 pause 到 PAUSED，再 flush；flush 完成后**不在这里 start**，
+    // 由下一帧 write 按 playRequested 决定是否拉起，避免在 FLUSHING/FLUSHED 上
+    // requestStart 返回 INVALID_STATE 后被误当成“已播放”。
+    auto st = AAudioStream_getState(s->stream);
+    if (st == AAUDIO_STREAM_STATE_STARTING) {
+        // STARTING 上 requestPause 可能 INVALID_STATE；先等它落定到 STARTED/PAUSED。
+        st = waitStable(s, 300);
     }
-
-    // requestFlush 是异步的：调用后流先进入 FLUSHING，真正到 FLUSHED 才能
-    // requestStart。之前没等状态就直接 start，部分 ROM 的 EXCLUSIVE 流会返回
-    // INVALID_STATE，之后 write 一直喂不进去，表现就是 seek 后永久 BUFFERING。
-    bool flushed = false;
-    auto flushResult = AAudioStream_requestFlush(s->stream);
-    if (flushResult == AAUDIO_OK) {
-        for (int i = 0; i < 100; i++) {
-            auto st = AAudioStream_getState(s->stream);
-            if (st == AAUDIO_STREAM_STATE_FLUSHED
-                    || st == AAUDIO_STREAM_STATE_PAUSED
-                    || st == AAUDIO_STREAM_STATE_STOPPED) {
-                flushed = true;
-                break;
-            }
-            usleep(2000);
-        }
-    }
-    if (!flushed) {
-        // 部分 ROM 的 EXCLUSIVE 流不支持 requestFlush，或 200ms 内没到 FLUSHED：
-        // 直接 stop 清空硬件缓冲，不能在 FLUSHING 状态 start。
-        AAudioStream_requestStop(s->stream);
-        for (int i = 0; i < 100; i++) {
-            if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_STOPPED) break;
-            usleep(2000);
-        }
-    }
-
-    // flush 完成后再取基准：framesRead 在部分 ROM 上会归零，也可能继续增长；
-    // 用 flush 后的实时值，进度和 pending 都从这里重新算。
-    int64_t readAfterFlush = AAudioStream_getFramesRead(s->stream);
-    s->baseFrames = readAfterFlush;
-    s->baseRead = readAfterFlush;
-    s->baseWritten = AAudioStream_getFramesWritten(s->stream);
-
-    if (wasPlaying) {
-        auto r = AAudioStream_requestStart(s->stream);
-        if (r != AAUDIO_OK) {
-            // flush 后直接 start 失败：stop 到稳定状态再 start 一次。
-            AAudioStream_requestStop(s->stream);
-            for (int i = 0; i < 100; i++) {
-                if (AAudioStream_getState(s->stream) == AAUDIO_STREAM_STATE_STOPPED) break;
+    if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) {
+        auto r = AAudioStream_requestPause(s->stream);
+        if (r == AAUDIO_OK) {
+            for (int i = 0; i < 150; i++) { // ~300ms，等真正进入 PAUSED
+                st = AAudioStream_getState(s->stream);
+                if (st == AAUDIO_STREAM_STATE_PAUSED
+                        || st == AAUDIO_STREAM_STATE_FLUSHED
+                        || st == AAUDIO_STREAM_STATE_STOPPED) break;
                 usleep(2000);
             }
-            r = AAudioStream_requestStart(s->stream);
+        } else {
+            LOGW("requestPause failed %d, state=%d", r, (int) st);
         }
+    }
+
+    if (st == AAUDIO_STREAM_STATE_PAUSING || st == AAUDIO_STREAM_STATE_PAUSED) {
+        auto r = AAudioStream_requestFlush(s->stream);
         if (r == AAUDIO_OK) {
-            for (int i = 0; i < 100; i++) {
-                auto st = AAudioStream_getState(s->stream);
-                if (st == AAUDIO_STREAM_STATE_STARTED
-                        || st == AAUDIO_STREAM_STATE_STARTING
+            for (int i = 0; i < 150; i++) { // ~300ms
+                st = AAudioStream_getState(s->stream);
+                if (st == AAUDIO_STREAM_STATE_FLUSHED
                         || st == AAUDIO_STREAM_STATE_PAUSED
                         || st == AAUDIO_STREAM_STATE_STOPPED) break;
                 usleep(2000);
             }
-            s->playing = true;
-            s->paused = false;
         } else {
-            // 关键：启动失败不能再把 paused 置真。nativeWrite 看到 paused 会
-            // 直接 return bytes 假装写成功，PCM 被永久丢弃，表现就是 state=3、
-            // playing=true、频谱有数据，但 framesRead 不增长、位置卡死。
-            // 这里保持 paused=false，让 nativeWrite 的 auto-start 再试。
-            setError("AAudio start after flush failed: " + std::to_string(r));
-            s->playing = false;
-            s->paused = false;
+            // 该 ROM 不支持 flush（UNIMPLEMENTED/INVALID_STATE）：交给下面的 stop 兜底。
+            LOGW("requestFlush failed %d, state=%d", r, (int) st);
         }
-    } else {
-        s->paused = true;
     }
+
+    // 兜底：pause/flush 都没把流带到可 flush 的状态时，stop 同样会丢弃硬件缓冲，
+    // 且 STOPPED 是合法 start 状态；比把旧音频留在队列里、seek 后先响半秒好。
+    if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING
+            || st == AAUDIO_STREAM_STATE_PAUSING || st == AAUDIO_STREAM_STATE_FLUSHING) {
+        auto r = AAudioStream_requestStop(s->stream);
+        if (r == AAUDIO_OK) {
+            for (int i = 0; i < 150; i++) {
+                st = AAudioStream_getState(s->stream);
+                if (st == AAUDIO_STREAM_STATE_STOPPED
+                        || st == AAUDIO_STREAM_STATE_FLUSHED
+                        || st == AAUDIO_STREAM_STATE_PAUSED) break;
+                usleep(2000);
+            }
+        } else {
+            LOGW("requestStop fallback failed %d, state=%d", r, (int) st);
+        }
+    }
+
+    // flush 不重置帧计数（文档：可能推进、不会归零）；以 flush 后的实时值重新做基准。
+    int64_t read = AAudioStream_getFramesRead(s->stream);
+    s->baseFrames = read;
+    s->baseRead = read;
+    s->baseWritten = AAudioStream_getFramesWritten(s->stream);
+    LOGI("flush done %lldms state=%d", (long long) (nowMs() - t0), (int) st);
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePendingFrames(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
-    if (!s || s->paused) return 0;
-    int64_t written = AAudioStream_getFramesWritten(s->stream) - s->baseWritten;
-    int64_t read = AAudioStream_getFramesRead(s->stream) - s->baseRead;
-    int64_t pending = written - read;
-    // flush 后 framesWritten/framesRead 可能只归零一个，差值会变成几十万帧；
-    // 这里按物理缓冲上限截断，避免 hasPendingData() 永久为 true 把渲染器卡住。
+    if (!s) return 0;
+    int64_t w = AAudioStream_getFramesWritten(s->stream);
+    int64_t r = AAudioStream_getFramesRead(s->stream);
+    if (r < s->baseRead) {
+        // 少数 ROM 会在 flush/stop 后把 framesRead 归零；重新锚定，避免 pending 永久为正。
+        s->baseRead = r;
+        s->baseWritten = w;
+    }
+    int64_t pending = (w - s->baseWritten) - (r - s->baseRead);
     if (pending < 0) pending = 0;
-    if (pending > s->sampleRate) pending = s->sampleRate;
-    return static_cast<jint>(pending > INT32_MAX ? INT32_MAX : pending);
+    int32_t cap = AAudioStream_getBufferCapacityInFrames(s->stream);
+    if (cap <= 0) cap = s->sampleRate / 10;
+    if (pending > cap) pending = cap;
+    return static_cast<jint>(pending);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -328,34 +354,42 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
 
     int frames = bytes / s->bytesPerFrame;
     if (frames <= 0) return 0;
-    // 暂停期间 ExoPlayer 仍可能补一帧 preroll；直接丢弃，不能在这里 start，
-    // 否则 pause 会被 handleBuffer 的 auto-start 顶回去。
-    if (s->paused) return bytes;
-    // 某些调用顺序下 Media3 先写数据、后调用 play()，AAudio 未 start 时 write 会失败或静音。
-    // 这里做一次幂等启动，避免“显示播放但没声音”。
-    if (!s->playing) {
+    // 暂停/还没要求播放：不要假装写成功把 PCM 吞掉，返回 0 让渲染器保留这块数据。
+    if (!s->playRequested) return 0;
+
+    auto st = AAudioStream_getState(s->stream);
+    if (st == AAUDIO_STREAM_STATE_FLUSHING
+            || st == AAUDIO_STREAM_STATE_PAUSING
+            || st == AAUDIO_STREAM_STATE_STOPPING
+            || st == AAUDIO_STREAM_STATE_STARTING) {
+        // 过渡态不写、更不阻塞；交给 ExoPlayer 下一次 retry。
+        return 0;
+    }
+    if (canStartFrom(st)) {
+        LOGI("auto-start from state=%d", (int) st);
         auto r = AAudioStream_requestStart(s->stream);
-        if (r == AAUDIO_OK) {
-            s->playing = true;
-            for (int i = 0; i < 100; i++) {
-                auto st = AAudioStream_getState(s->stream);
-                if (st == AAUDIO_STREAM_STATE_STARTED
-                        || st == AAUDIO_STREAM_STATE_STARTING
-                        || st == AAUDIO_STREAM_STATE_PAUSED
-                        || st == AAUDIO_STREAM_STATE_STOPPED) break;
-                usleep(2000);
-            }
-        } else {
-            setError("AAudio auto-start failed: " + std::to_string(r));
-            return -3;
+        if (r != AAUDIO_OK) {
+            // 过渡态里 requestStart 会 INVALID_STATE；返回 0，下次再试，不报致命错误。
+            LOGW("auto-start failed %d (state=%d)", r, (int) st);
+            return 0;
+        }
+        // 只给很短的窗口进入 STARTING；写不进去就下次。
+        for (int i = 0; i < 10; i++) {
+            st = AAudioStream_getState(s->stream);
+            if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) break;
+            usleep(2000);
         }
     }
+    // 文档：只有 STARTED 才允许数据流动。STARTING 上写可能返回 INVALID_STATE，
+    // 这里直接返回 0，让 ExoPlayer 下一次 retry 在 STARTED 上再写。
+    if (st != AAUDIO_STREAM_STATE_STARTED) return 0;
+
     int64_t total = 0;
 
     if (std::fabs(s->volume - 1.0f) > 0.001f) {
-        size_t bytes = static_cast<size_t>(frames) * s->bytesPerFrame;
-        s->scaledBuffer.resize(bytes);
-        std::memcpy(s->scaledBuffer.data(), src, bytes);
+        size_t scaledBytes = static_cast<size_t>(frames) * s->bytesPerFrame;
+        s->scaledBuffer.resize(scaledBytes);
+        std::memcpy(s->scaledBuffer.data(), src, scaledBytes);
         if (s->format == AAUDIO_FORMAT_PCM_I16) {
             int16_t *p = reinterpret_cast<int16_t *>(s->scaledBuffer.data());
             int samples = frames * s->channels;
@@ -387,25 +421,18 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
         src = s->scaledBuffer.data();
     }
 
-    int zeroRetries = 0;
+    // 关键：timeout=0 非阻塞。AAudio 文档明确“数据只在 STARTED 流动”；
+    // 在 FLUSHED/PAUSED 上用阻塞写会等满 timeout 返回 0，旧代码 2s x 4 次
+    // 正好把播放线程挂住 8 秒，表现为 seek 后 BUFFERING。
     while (total < frames) {
         int64_t n = AAudioStream_write(s->stream, src + total * s->bytesPerFrame,
-                                       frames - total, 2000000000LL); // 2s
+                                       frames - total, 0);
         if (n < 0) {
+            if (n == AAUDIO_ERROR_WOULD_BLOCK) break;
             setError("AAudio write failed: " + std::to_string(n));
             return static_cast<jint>(n);
         }
-        if (n == 0) {
-            // 流在 STARTING/FLUSHING 时可能短暂返回 0；最多重试 3 次，
-            // 不能再 continue 死循环把 ExoPlayer 的播放线程挂住。
-            if (++zeroRetries > 3) {
-                setError("AAudio write returned 0");
-                return -2;
-            }
-            usleep(1000);
-            continue;
-        }
-        zeroRetries = 0;
+        if (n == 0) break;
         total += n;
     }
     return static_cast<jint>(total * s->bytesPerFrame);
@@ -429,7 +456,6 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePositionUs(JNIEnv *
     Sink *s = sinkOf(handle);
     if (!s) return -1;
     // 不使用 AAudioTimestamp：部分 NDK 版本的 timestamp 类型/API 级别不稳定。
-    // framesWritten 是“已提交给硬件”的量，比耳朵听到的多一个缓冲；
     // framesRead 才是硬件已经消费的量，进度条应与实际声音同步。
     int64_t frames = AAudioStream_getFramesRead(s->stream);
     int64_t rel = frames - s->baseFrames;
@@ -440,6 +466,30 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePositionUs(JNIEnv *
         rel = 0;
     }
     return static_cast<jlong>(rel * 1000000LL / s->sampleRate);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeGetState(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return s ? static_cast<jint>(AAudioStream_getState(s->stream)) : -1;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeGetFramesRead(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return s ? static_cast<jlong>(AAudioStream_getFramesRead(s->stream)) : -1;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeGetFramesWritten(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return s ? static_cast<jlong>(AAudioStream_getFramesWritten(s->stream)) : -1;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeIsPlayRequested(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return (s && s->playRequested) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
