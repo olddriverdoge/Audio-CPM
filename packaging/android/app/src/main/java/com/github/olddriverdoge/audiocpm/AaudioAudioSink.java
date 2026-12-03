@@ -3,6 +3,7 @@ package com.github.olddriverdoge.audiocpm;
 import android.content.Context;
 import android.media.AudioDeviceInfo;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -44,6 +45,8 @@ public final class AaudioAudioSink implements AudioSink {
     private boolean nativeActive;
     private boolean ended;
     private boolean released;
+    /** 播放意图：play() 置真，pause()/reset() 置假；flush 不改。native 侧用它决定是否拉起流。 */
+    private volatile boolean playRequested;
     private int preferredDeviceId;
     private float currentVolume = 1.0f;
     private long streamOffsetUs;
@@ -72,6 +75,12 @@ public final class AaudioAudioSink implements AudioSink {
             new java.util.concurrent.ConcurrentHashMap<>();
     /** seek 目标（微秒）：flush 后到第一帧 PCM 之前，位置基准先用它，避免进度条回弹。 */
     private static volatile long sPendingSeekUs = C.TIME_UNSET;
+    // 诊断快照：只在 sink 锁内更新，describe() 直接读，避免主线程去碰 native handle。
+    private static volatile int sDbgState = -1;
+    private static volatile int sDbgPendingFrames;
+    private static volatile long sDbgFramesRead = -1;
+    private static volatile long sDbgFramesWritten = -1;
+    private static volatile boolean sDbgPlayRequested;
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -148,7 +157,13 @@ public final class AaudioAudioSink implements AudioSink {
                 .append(",\"inputChannels\":").append(sInputChannels)
                 .append(",\"inputEncoding\":").append(sInputEncoding)
                 .append(",\"exclusive\":").append(sExclusive)
-                .append(",\"error\":\"").append(esc(sError)).append("\"}");
+                .append(",\"error\":\"").append(esc(sError)).append("\"")
+                .append(",\"nativeState\":").append(sDbgState)
+                .append(",\"pendingFrames\":").append(sDbgPendingFrames)
+                .append(",\"framesRead\":").append(sDbgFramesRead)
+                .append(",\"framesWritten\":").append(sDbgFramesWritten)
+                .append(",\"playRequested\":").append(sDbgPlayRequested)
+                .append("}");
         return sb.toString();
     }
 
@@ -206,6 +221,10 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized long getCurrentPositionUs(boolean sourceEnded) {
         if (!nativeActive) return fallback.getCurrentPositionUs(sourceEnded);
+        sDbgFramesRead = nativeGetFramesRead(nativeHandle);
+        sDbgFramesWritten = nativeGetFramesWritten(nativeHandle);
+        sDbgPlayRequested = nativeIsPlayRequested(nativeHandle);
+        sDbgState = nativeGetState(nativeHandle);
         if (sPendingSeekUs != C.TIME_UNSET && startMediaTimeUs == C.TIME_UNSET) {
             // 这一段的 framesRead 还停在旧位置（configure 复用流时尤其明显），
             // 不能叠加，只报拖动目标；第一帧 PCM 到达后会 nativeResetPosition。
@@ -271,6 +290,8 @@ public final class AaudioAudioSink implements AudioSink {
                     && sRate == out.sampleRate
                     && sChannels == out.channelCount
                     && sEncoding == out.encoding) {
+                // 复用流也必须把硬件里上一段的音频丢掉，否则 seek 后会先响旧位置。
+                nativeFlush(nativeHandle);
                 pipeline.flush();
                 nativeResetPosition(nativeHandle);
                 startMediaTimeUs = C.TIME_UNSET;
@@ -300,6 +321,7 @@ public final class AaudioAudioSink implements AudioSink {
             }
             nativeHandle = h;
             nativeActive = true;
+            nativeSetPlayRequested(h, playRequested);
             sActive = true;
             sFallback = false;
             sRate = actualRate;
@@ -397,6 +419,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void play() {
+        playRequested = true;
         if (nativeActive) {
             nativeStart(nativeHandle);
             AudioSink.Listener l = listener;
@@ -473,25 +496,36 @@ public final class AaudioAudioSink implements AudioSink {
     }
 
     @Override
-    public void playToEndOfStream() throws WriteException {
+    public synchronized void playToEndOfStream() throws WriteException {
         if (!nativeActive) { fallback.playToEndOfStream(); return; }
         pipeline.queueEndOfStream();
-        drainPipeline(null, 0);
+        // 非阻塞写不可能一次把最后几十毫秒全部塞进硬件；在收尾处做有界重试。
+        // 这里只在“流结束”发生一次，阻塞上限 500ms，不会影响 seek。
+        long deadline = SystemClock.elapsedRealtime() + 500;
+        while (true) {
+            drainPipeline(null, 0);
+            if (!pipeline.getOutput().hasRemaining()) break;
+            if (SystemClock.elapsedRealtime() >= deadline) break;
+            SystemClock.sleep(5);
+        }
         ended = true;
     }
 
     @Override
-    public boolean isEnded() {
+    public synchronized boolean isEnded() {
         if (!nativeActive) return fallback.isEnded();
-        return ended && !pipeline.getOutput().hasRemaining();
+        if (!ended || pipeline.getOutput().hasRemaining()) return false;
+        // 最后一块 PCM 还在硬件缓冲里时，不能提前宣告结束。
+        return nativePendingFrames(nativeHandle) <= 0;
     }
 
     @Override
-    public boolean hasPendingData() {
-        if (!nativeActive) return fallback.hasPendingData();
-        // 返回 AAudio 硬件队列里还没播完的帧数：ExoPlayer 据此判断是否继续喂数据。
-        // 之前恒为 false，会干扰渲染器的 underrun/续播判断。
-        return nativePendingFrames(nativeHandle) > 0;
+    public synchronized boolean hasPendingData() {
+        if (!nativeActive || nativeHandle == 0) return false;
+        int pending = nativePendingFrames(nativeHandle);
+        sDbgPendingFrames = pending;
+        sDbgState = nativeGetState(nativeHandle);
+        return pending > 0;
     }
 
     @Override
@@ -563,6 +597,8 @@ public final class AaudioAudioSink implements AudioSink {
             }
             nativeHandle = nh;
             nativeActive = true;
+            nativeSetPlayRequested(nh, playRequested);
+            if (playRequested) nativeStart(nh);
             nativeSetVolume(nh, currentVolume);
             sRate = ar;
             sChannels = ac;
@@ -606,6 +642,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void pause() {
+        playRequested = false;
         if (nativeActive) nativePause(nativeHandle);
         else fallback.pause();
     }
@@ -631,6 +668,7 @@ public final class AaudioAudioSink implements AudioSink {
             nativeActive = false;
         }
         sActive = false;
+        playRequested = false;
         startMediaTimeUs = C.TIME_UNSET;
         sPendingSeekUs = C.TIME_UNSET;
         try { pipeline.reset(); } catch (Throwable ignored) {}
@@ -649,10 +687,12 @@ public final class AaudioAudioSink implements AudioSink {
             nativeActive = false;
         }
         sActive = false;
+        playRequested = false;
         fallback.release();
     }
 
     private static native long nativeOpen(int sampleRate, int channels, int format, int deviceId, int bufferFrames);
+    private static native void nativeSetPlayRequested(long handle, boolean requested);
     private static native void nativeStart(long handle);
     private static native void nativePause(long handle);
     private static native void nativeFlush(long handle);
@@ -667,5 +707,9 @@ public final class AaudioAudioSink implements AudioSink {
     private static native int nativeGetSharingMode(long handle);
     private static native int nativePendingFrames(long handle);
     private static native int nativeXRunCount(long handle);
+    private static native int nativeGetState(long handle);
+    private static native long nativeGetFramesRead(long handle);
+    private static native long nativeGetFramesWritten(long handle);
+    private static native boolean nativeIsPlayRequested(long handle);
     private static native String nativeLastError();
 }
