@@ -40,7 +40,8 @@ AAudio 状态图里 `requestPause()` 只从 `STARTED` 发出。这个 ROM 在 `S
 
 - `node --check frontend/js/player.js`：通过。
 - 云端回归 `run_cloud_suite.py --report /tmp/ac2_0535_round1.json`：API 60/60、UI 47/47、RESULT PASS。
-- CI 构建与 APK：待补。
+- CI：run `47139582036`，commit `1d9f452`，success。
+- APK：`Audio-CPM-0.5.35-115-dev-pausing.apk`，22,683,873 B，SHA256 `b463bebfc20ce7bea0be9f4a8a97c2bd3bfdc86649868151ae4277a9c972b33a`，CDN `https://aka.doubaocdn.com/s/wgSDcuz04n`。
 - 真机：
   - FLAC 正常起播，`nativeState` 应为 4，`framesRead` 持续增长；
   - AIF 正反向拖动后能恢复，且 `outputMode` 仍是 `aaudio_exclusive`；
