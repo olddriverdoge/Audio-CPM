@@ -57,3 +57,12 @@ packaging/tests/native/run.sh
 
 - 0.5.36 / 116
 - 代码提交与 CI 构建号见仓库提交记录。
+
+## 构建记录
+
+- 代码提交：`d3d4763`（0.5.36: host-side AAudio state tests + fix STARTING write stall）
+- CI：run `47142499195`，success；`Native AAudio state-machine tests` 步骤已跑通。
+- APK：`Audio-CPM-0.5.36-116-dev-native-tests.apk`
+  - 22,684,113 B
+  - SHA256 `45be94724fdce13caa88ff97e5b7832ea0d871bdcd8891f49f174dbf765f04ea`
+  - CDN `https://aka.doubaocdn.com/s/zfTO2NQCe5`
