@@ -83,6 +83,12 @@ public final class AaudioAudioSink implements AudioSink {
     private static volatile long sDbgFramesRead = -1;
     private static volatile long sDbgFramesWritten = -1;
     private static volatile boolean sDbgPlayRequested;
+    private static volatile int sDbgLastFlushState = -1;
+    private static volatile int sDbgReopenCount;
+    private static volatile long sDbgZeroWrites;
+    private static volatile long sDbgWriteCalls;
+    /** 连续写 0 且流停在 PAUSING/FLUSHING 的起点；超过 300ms 就重开。 */
+    private long stuckSinceMs;
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -165,6 +171,10 @@ public final class AaudioAudioSink implements AudioSink {
                 .append(",\"framesRead\":").append(sDbgFramesRead)
                 .append(",\"framesWritten\":").append(sDbgFramesWritten)
                 .append(",\"playRequested\":").append(sDbgPlayRequested)
+                .append(",\"lastFlushState\":").append(sDbgLastFlushState)
+                .append(",\"reopenCount\":").append(sDbgReopenCount)
+                .append(",\"writeCalls\":").append(sDbgWriteCalls)
+                .append(",\"zeroWrites\":").append(sDbgZeroWrites)
                 .append("}");
         return sb.toString();
     }
@@ -294,9 +304,15 @@ public final class AaudioAudioSink implements AudioSink {
                     && sChannels == out.channelCount
                     && sEncoding == out.encoding) {
                 // 复用流也必须把硬件里上一段的音频丢掉，否则 seek 后会先响旧位置。
-                nativeFlush(nativeHandle);
+                int fst = nativeFlush(nativeHandle);
+                sDbgLastFlushState = fst;
                 pipeline.flush();
-                nativeResetPosition(nativeHandle);
+                if (fst == 5 || fst == 7) {
+                    Log.w(TAG, "configure reuse: stuck state=" + fst + ", reopen");
+                    reopenNativeStream();
+                } else if (nativeActive && nativeHandle != 0) {
+                    nativeResetPosition(nativeHandle);
+                }
                 startMediaTimeUs = C.TIME_UNSET;
                 sActive = true;
                 sFallback = false;
@@ -424,6 +440,12 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized void play() {
         playRequested = true;
         if (nativeActive) {
+            // 上一次 pause 若卡在 PAUSING，nativeStart 拉不起来；先重开再 start。
+            int st = nativeGetState(nativeHandle);
+            if (st == 5 || st == 7) {
+                Log.w(TAG, "play: stream stuck state=" + st + ", reopen");
+                reopenNativeStream();
+            }
             nativeStart(nativeHandle);
             AudioSink.Listener l = listener;
             if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
@@ -452,6 +474,18 @@ public final class AaudioAudioSink implements AudioSink {
         try {
             int guard = 0;
             while (buffer.hasRemaining() && guard++ < 16) {
+                // 先把管线里已有的输出写掉。非阻塞写返回 0 是背压，不是“写成功”；
+                // 这时不能再吞新数据，返回 false 让 Media3 用同一块 buffer 重试。
+                ByteBuffer pending = pipeline.getOutput();
+                if (pending != null && pending.hasRemaining()) {
+                    int beforeOut = pending.remaining();
+                    drainPipeline(buffer, presentationTimeUs);
+                    pending = pipeline.getOutput();
+                    if (pending != null && pending.hasRemaining()
+                            && pending.remaining() == beforeOut) {
+                        return false;
+                    }
+                }
                 int before = buffer.position();
                 pipeline.queueInput(buffer);
                 drainPipeline(buffer, presentationTimeUs);
@@ -476,6 +510,7 @@ public final class AaudioAudioSink implements AudioSink {
             int start = out.position();
             int remaining = out.remaining();
             int written;
+            sDbgWriteCalls++;
             if (out.isDirect()) {
                 written = nativeWrite(nativeHandle, out, remaining);
             } else {
@@ -491,9 +526,39 @@ public final class AaudioAudioSink implements AudioSink {
                 throw new WriteException(written, null, true);
             }
             if (written == 0) {
-                // 阻塞写不应返回 0；避免死循环，交给上层重试。
+                sDbgZeroWrites++;
+                // 写 0 且流停在 PAUSING/FLUSHING 超过 300ms：这是 ROM 的 pause/flush 没落定。
+                // 关流重开一次，避免整首永久 BUFFERING；正常过渡态不会超过 300ms。
+                if (playRequested && nativeActive) {
+                    int st = nativeGetState(nativeHandle);
+                    if (st == 5 || st == 7) {
+                        long now = SystemClock.elapsedRealtime();
+                        if (stuckSinceMs == 0) {
+                            stuckSinceMs = now;
+                        } else if (now - stuckSinceMs > 300) {
+                            Log.w(TAG, "write stuck state=" + st + " "
+                                    + (now - stuckSinceMs) + "ms, reopen");
+                            reopenNativeStream();
+                            stuckSinceMs = 0;
+                        }
+                    } else if (st == 3) {
+                        // STARTING 正常几十毫秒；超过 800ms 说明这条 ROM 的 start 也没落定。
+                        long now = SystemClock.elapsedRealtime();
+                        if (stuckSinceMs == 0) {
+                            stuckSinceMs = now;
+                        } else if (now - stuckSinceMs > 800) {
+                            Log.w(TAG, "start stuck " + (now - stuckSinceMs) + "ms, reopen");
+                            reopenNativeStream();
+                            stuckSinceMs = 0;
+                        }
+                    } else {
+                        stuckSinceMs = 0;
+                    }
+                }
+                // 非阻塞写返回 0 是正常背压；保留 buffer，交给上层下次重试。
                 return;
             }
+            stuckSinceMs = 0;
             out.position(start + written);
         }
     }
@@ -528,7 +593,10 @@ public final class AaudioAudioSink implements AudioSink {
         int pending = nativePendingFrames(nativeHandle);
         sDbgPendingFrames = pending;
         sDbgState = nativeGetState(nativeHandle);
-        return pending > 0;
+        // 硬件里还没播完的帧，或软件管线里还没写出去的 PCM，都算 pending。
+        // 只看 hardware pending 会在“流没起来、管线已积压”时误报空，Media3 会停止送数。
+        ByteBuffer out = pipeline.getOutput();
+        return pending > 0 || (out != null && out.hasRemaining());
     }
 
     @Override
@@ -654,6 +722,7 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized void flush() {
         if (nativeActive) {
             int st = nativeFlush(nativeHandle);
+            sDbgLastFlushState = st;
             // 5=PAUSING、7=FLUSHING：这个 ROM 的 pause/flush 没落定。
             // 不重开的话 nativeWrite 会一直返回 0，整首都不会出声。
             if (st == 5 || st == 7) {
@@ -674,6 +743,8 @@ public final class AaudioAudioSink implements AudioSink {
      * 沿用原流的输出参数，不改 AIF 继续走 AAudio 独占的选择。
      */
     private void reopenNativeStream() {
+        sDbgReopenCount++;
+        stuckSinceMs = 0;
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
