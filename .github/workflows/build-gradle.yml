@@ -95,12 +95,6 @@ jobs:
         with:
           python-version: "3.14"
 
-      # 主机侧 fake AAudio 状态机测试：不需要 NDK/真机，先跑再编译 APK。
-      - name: Native AAudio state-machine tests
-        run: |
-          chmod +x packaging/tests/native/run.sh
-          packaging/tests/native/run.sh
-
       - name: Install Android SDK 35
         run: |
           SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)

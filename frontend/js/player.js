@@ -25,8 +25,6 @@ const Player = (() => {
   });
   coverEl.appendChild(coverImg);
   let seeking = false;
-  // seek 后原生 flush 可能还没把新位置报上来：短暂保持拖动目标，避免 250ms 轮询用旧位置把进度条拉回去。
-  let seekHoldUntil = 0, seekHoldTarget = 0;
   let hifi = false, hifiPlaying = false, hifiPos = 0, hifiDur = 0, hifiTimer = 0;
   let hifiHardFails = 0;
   let hifiEndedPath = '';
@@ -183,19 +181,8 @@ const Player = (() => {
         }
         const d = hifiDur / 1000, p = hifiPos / 1000;
         if (d > 0) { seek.max = String(d); durEl.textContent = fmt(d); }
-        if (seekHoldUntil && Date.now() < seekHoldUntil
-            && Math.abs(hifiPos - seekHoldTarget) > 1200) {
-          // 原生还在 flush/等第一帧：先保持拖动后的显示，不让旧 positionMs 把滑块拉回去
-          const ht = seekHoldTarget / 1000;
-          seek.value = String(ht);
-          curEl.textContent = fmt(ht);
-          setPct(hifiDur > 0 ? seekHoldTarget / hifiDur * 100 : 0);
-        } else {
-          if (seekHoldUntil && (Date.now() >= seekHoldUntil
-              || Math.abs(hifiPos - seekHoldTarget) <= 1200)) seekHoldUntil = 0;
-          if (!seeking) { seek.value = String(p); curEl.textContent = fmt(p); }
-          setPct(d > 0 ? p / d * 100 : 0);
-        }
+        if (!seeking) { seek.value = String(p); curEl.textContent = fmt(p); }
+        setPct(d > 0 ? p / d * 100 : 0);
         setToggle(hifiPlaying);
         paintButtons(cur);
       } catch (_) {}
@@ -510,8 +497,6 @@ const Player = (() => {
     const t = Math.max(0, Math.min(1, Number(r) || 0)) * d;
     if (hifi) {
       const ms = Math.round(t * 1000);
-      seekHoldTarget = ms;
-      seekHoldUntil = Date.now() + 2500;
       Api.playbackSeek(ms).catch(() => {});
       hifiPos = ms; seek.value = String(t); curEl.textContent = fmt(t);
       setPct(d > 0 ? t / d * 100 : 0);
@@ -660,11 +645,8 @@ const Player = (() => {
         try { if (typeof Spectrum !== 'undefined') Spectrum.onSeek(); } catch (_) {}
         // 播放状态轮询也停半秒再起，让 hifiPlaying 这个缓存值在 seek 完成后重新同步
         try { stopHifiPoll(); setTimeout(() => { if (hifi) startHifiPoll(); }, 500); } catch (_) {}
-        const ms = Math.round(t * 1000);
-        seekHoldTarget = ms;
-        seekHoldUntil = Date.now() + 2500;
-        Api.playbackSeek(ms).catch(() => {});
-        hifiPos = ms;
+        Api.playbackSeek(Math.round(t * 1000)).catch(() => {});
+        hifiPos = t * 1000;
       }
       else audio.currentTime = t;
     }
