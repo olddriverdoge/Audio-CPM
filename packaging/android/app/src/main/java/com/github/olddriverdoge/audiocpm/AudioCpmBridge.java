@@ -401,14 +401,10 @@ public class AudioCpmBridge {
             sChannels = channels;
             Boolean ok = onMain(() -> {
                 ExoPlayer p = PlaybackService.getPlayer();
-                AaudioAudioSink.clearPendingSeek();
                 p.setMediaItem(mediaItem(playUri, display));
                 // 先 seek 再 prepare：对已有 Sink 直接 seek 会触发 flush，
                 // 部分 AAudio 设备会阻塞；新起播场景在 prepare 前设置起点最稳。
-                if (startMs > 0) {
-                    AaudioAudioSink.setPendingSeekMs(startMs);
-                    p.seekTo(startMs);
-                }
+                if (startMs > 0) p.seekTo(startMs);
                 p.prepare();
                 p.play();
                 return true;
@@ -459,8 +455,6 @@ public class AudioCpmBridge {
     public static String seek(int ms) {
         // 清零放到主线程外（纯赋值），主线程 runnable 只留 seekTo，尽量缩短 UI 线程占用
         try { SpectrumProcessor.clear(); } catch (Throwable ignored) {}
-        // flush 后到第一帧 PCM 之前，用拖动目标做位置基准，避免进度条被旧位置拉回。
-        AaudioAudioSink.setPendingSeekMs(ms);
         return simpleVoid(() -> {
             ExoPlayer p = PlaybackService.getPlayer();
             if (p != null) p.seekTo(ms);
@@ -651,9 +645,7 @@ public class AudioCpmBridge {
             final int idx = Math.max(0, Math.min(items.size() - 1, startIndex));
             Boolean ok = onMain(() -> {
                 ExoPlayer p = PlaybackService.getPlayer();
-                AaudioAudioSink.clearPendingSeek();
                 p.setMediaItems(items, idx, Math.max(0, startMs));
-                if (startMs > 0) AaudioAudioSink.setPendingSeekMs(startMs);
                 p.prepare();
                 p.play();
                 return true;

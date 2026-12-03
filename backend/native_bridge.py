@@ -143,19 +143,13 @@ def playback_queue(paths, index=0, start_ms=0):
         return {'ok': False, 'error': 'not_supported'}
     try:
         display = [str(p) for p in (paths or [])]
-        idx = int(index or 0)
         actual = []
-        for i, p in enumerate(display):
-            # 只转当前要播的那一首。队列里其他 AIF/APE 若同步转码，几十首会
-            # 让起播等十几秒；它们先保留原路径，真正点播时会重新走 playback_open。
-            if i == idx:
-                try:
-                    actual.append(_playable(p))
-                except Exception as e:
-                    return {'ok': False, 'error': '无法播放 %s：%s'
-                            % (os.path.basename(p), str(e)[:160])}
-            else:
-                actual.append(p)
+        for p in display:
+            try:
+                actual.append(_playable(p))
+            except Exception as e:
+                return {'ok': False, 'error': '无法播放 %s：%s'
+                        % (os.path.basename(p), str(e)[:160])}
         if 'queue_resolved' in _playback:
             return _playback['queue_resolved'](display, actual, index, start_ms)
         return _playback['queue'](actual, index, start_ms)
