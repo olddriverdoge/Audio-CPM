@@ -368,10 +368,18 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
     auto st = AAudioStream_getState(s->stream);
     if (st == AAUDIO_STREAM_STATE_FLUSHING
             || st == AAUDIO_STREAM_STATE_PAUSING
-            || st == AAUDIO_STREAM_STATE_STOPPING
-            || st == AAUDIO_STREAM_STATE_STARTING) {
+            || st == AAUDIO_STREAM_STATE_STOPPING) {
         // 过渡态不写、更不阻塞；交给 ExoPlayer 下一次 retry。
         return 0;
+    }
+    // play() 之后流通常还在 STARTING。这里必须等它落定再写：
+    // 直接返回 0 会让 handleBuffer 误以为数据已被接收，整条管线空转。
+    if (st == AAUDIO_STREAM_STATE_STARTING) {
+        for (int i = 0; i < 20 && st == AAUDIO_STREAM_STATE_STARTING; i++) {
+            usleep(2000);
+            st = AAudioStream_getState(s->stream);
+        }
+        if (st != AAUDIO_STREAM_STATE_STARTED) return 0;
     }
     if (canStartFrom(st)) {
         LOGI("auto-start from state=%d", (int) st);
@@ -381,15 +389,15 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
             LOGW("auto-start failed %d (state=%d)", r, (int) st);
             return 0;
         }
-        // 只给很短的窗口进入 STARTING；写不进去就下次。
-        for (int i = 0; i < 10; i++) {
+        // requestStart 是异步的；等到真正 STARTED 再写。只等 40ms，
+        // 等不到就返回 0，让 ExoPlayer 下一帧重试，绝不阻塞播放线程。
+        for (int i = 0; i < 20; i++) {
             st = AAudioStream_getState(s->stream);
-            if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) break;
+            if (st == AAUDIO_STREAM_STATE_STARTED) break;
             usleep(2000);
         }
     }
-    // 文档：只有 STARTED 才允许数据流动。STARTING 上写可能返回 INVALID_STATE，
-    // 这里直接返回 0，让 ExoPlayer 下一次 retry 在 STARTED 上再写。
+    // 文档：只有 STARTED 才允许数据流动。STARTING 上写可能返回 INVALID_STATE。
     if (st != AAUDIO_STREAM_STATE_STARTED) return 0;
 
     int64_t total = 0;
