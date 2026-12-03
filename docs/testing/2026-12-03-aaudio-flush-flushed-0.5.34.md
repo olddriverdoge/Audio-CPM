@@ -28,7 +28,8 @@ Flushed --requestStart--> Starting --> Started
 
 - `node --check frontend/js/player.js`：通过。
 - 云端回归 `run_cloud_suite.py --report /tmp/ac2_0534_round1.json`：API 60/60、UI 47/47、RESULT PASS。
-- CI 构建与 APK：待补。
+- CI：run `47120515856`，commit `e22d2e2`，success。
+- APK：`Audio-CPM-0.5.34-114-dev-flushed.apk`，22,682,961 B，SHA256 `b15db1f145caca16da8f4964eafcacf76a6ff57c9e7bdf58625339acf450b455`，CDN `https://aka.doubaocdn.com/s/3XFwq47pFk`。
 - 真机：重点看
   - 正向/反向拖动后是否在 1 秒内恢复播放；
   - 状态接口 `positionMs` 是否随 `nativeState=4 (STARTED)` 继续增长；
