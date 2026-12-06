@@ -152,10 +152,12 @@ static size_t ringPush(Sink *s, const uint8_t *src, size_t bytes) {
     return take;
 }
 
-static AAudioDataCallbackResult onAudioData(AAudioStream *, void *userData,
-                                            void *audioData, int32_t numFrames) {
+// NDK 里 AAudio 回调相关的枚举/结构体名在不同版本暴露不一致，这里统一用
+// int32_t 声明、注册时强转，避免依赖 AAudioDataCallbackResult 之类的类型名。
+static int32_t onAudioData(AAudioStream *, void *userData,
+                          void *audioData, int32_t numFrames) {
     Sink *s = static_cast<Sink *>(userData);
-    if (!s || !audioData) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    if (!s || !audioData) return 0;
     size_t need = static_cast<size_t>(numFrames) * static_cast<size_t>(s->bytesPerFrame);
     size_t cap = s->ringMask + 1;
     size_t w = s->ringWrite.load(std::memory_order_acquire);
@@ -191,12 +193,7 @@ static AAudioDataCallbackResult onAudioData(AAudioStream *, void *userData,
     }
     // 不够的部分补静音，避免残留上一轮数据
     if (take < need) std::memset(dst + take, 0, need - take);
-    return AAUDIO_CALLBACK_RESULT_CONTINUE;
-}
-
-static void onAudioError(AAudioStream *, void *, AAudioStream_error_t error) {
-    setError("AAudio error callback: " + std::to_string(static_cast<int>(error)));
-    LOGW("AAudio error callback %d", static_cast<int>(error));
+    return 0; // AAUDIO_CALLBACK_RESULT_CONTINUE
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -233,8 +230,8 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
         AAudioStreamBuilder_setSampleRate(b, sampleRate);
         if (deviceId > 0) AAudioStreamBuilder_setDeviceId(b, deviceId);
         if (withCallback) {
-            AAudioStreamBuilder_setDataCallback(b, onAudioData, sink);
-            AAudioStreamBuilder_setErrorCallback(b, onAudioError, sink);
+            AAudioStreamBuilder_setDataCallback(
+                    b, reinterpret_cast<AAudioDataCallback>(onAudioData), sink);
         }
         int target = bufferFrames > 0 ? bufferFrames : (sampleRate / 12); // ~80ms
         AAudioStreamBuilder_setBufferCapacityInFrames(b, target * 2);
