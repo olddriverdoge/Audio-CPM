@@ -42,7 +42,13 @@ public final class AaudioAudioSink implements AudioSink {
 
     private long nativeHandle;
     private boolean nativeActive;
+    /** Media3 的播放意图：play() 置 true、pause() 置 false，flush() 不改。
+     *  flush 不改意图是修 AIF seek 卡死的核心：以前 wasPlaying==false 时
+     *  原生层把 paused 置 true，之后所有 buffer 被当 preroll 丢掉，永久 BUFFERING。 */
+    private volatile boolean playRequested;
     private boolean ended;
+    /** 软件管线里还有没写进 AAudio 的 PCM；hasPendingData 必须算上它。 */
+    private volatile boolean pipelinePending;
     private boolean released;
     private int preferredDeviceId;
     private float currentVolume = 1.0f;
@@ -67,6 +73,8 @@ public final class AaudioAudioSink implements AudioSink {
     private static volatile int sInputRate;
     private static volatile int sInputChannels;
     private static volatile int sInputEncoding;
+    /** 只给 describe() 诊断用的当前 handle。 */
+    private static volatile long sHandle = 0;
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -131,8 +139,20 @@ public final class AaudioAudioSink implements AudioSink {
                 .append("\",\"inputSampleRate\":").append(sInputRate)
                 .append(",\"inputChannels\":").append(sInputChannels)
                 .append(",\"inputEncoding\":").append(sInputEncoding)
-                .append(",\"exclusive\":").append(sExclusive)
-                .append(",\"error\":\"").append(esc(sError)).append("\"}");
+                .append(",\"exclusive\":").append(sExclusive);
+        // 诊断字段：seek 卡住时能直接看出 AAudio 停在哪个状态。
+        try {
+            long h = sHandle;
+            if (h != 0) {
+                sb.append(",\"nativeState\":").append(nativeState(h))
+                        .append(",\"nativePaused\":").append(nativeIsPaused(h))
+                        .append(",\"framesRead\":").append(nativeFramesRead(h))
+                        .append(",\"framesWritten\":").append(nativeFramesWritten(h))
+                        .append(",\"pendingFrames\":").append(nativePendingFrames(h));
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append(",\"error\":\"").append(esc(sError)).append("\"}");
         return sb.toString();
     }
 
@@ -201,9 +221,11 @@ public final class AaudioAudioSink implements AudioSink {
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
         ended = false;
         released = false;
+        pipelinePending = false;
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
+            sHandle = 0;
         }
 
         // 变速/变调交给 DefaultAudioSink 的 Sonic，不在 AAudio 管线里做。
@@ -253,6 +275,7 @@ public final class AaudioAudioSink implements AudioSink {
                         + " 需要 " + out.sampleRate + "/" + out.channelCount + "/" + aaFormat);
             }
             nativeHandle = h;
+            sHandle = h;
             nativeActive = true;
             sActive = true;
             sFallback = false;
@@ -309,6 +332,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void play() {
+        playRequested = true;
         if (nativeActive) {
             nativeStart(nativeHandle);
             AudioSink.Listener l = listener;
@@ -353,7 +377,10 @@ public final class AaudioAudioSink implements AudioSink {
         int guard = 0;
         while (guard++ < 64) {
             ByteBuffer out = pipeline.getOutput();
-            if (out == null || !out.hasRemaining()) return;
+            if (out == null || !out.hasRemaining()) {
+                pipelinePending = false;
+                return;
+            }
             int start = out.position();
             int remaining = out.remaining();
             int written;
@@ -372,11 +399,13 @@ public final class AaudioAudioSink implements AudioSink {
                 throw new WriteException(written, null, true);
             }
             if (written == 0) {
-                // 阻塞写不应返回 0；避免死循环，交给上层重试。
+                // 写不进去（流没 start 好/缓冲满）：保留管线里的数据，交给上层重试。
+                pipelinePending = true;
                 return;
             }
             out.position(start + written);
         }
+        pipelinePending = true; // guard 用完仍有剩余，说明确实还没写完
     }
 
     @Override
@@ -396,9 +425,10 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public boolean hasPendingData() {
         if (!nativeActive) return fallback.hasPendingData();
-        // 返回 AAudio 硬件队列里还没播完的帧数：ExoPlayer 据此判断是否继续喂数据。
-        // 之前恒为 false，会干扰渲染器的 underrun/续播判断。
-        return nativePendingFrames(nativeHandle) > 0;
+        // 硬件队列里没播完的帧 + 软件管线里还没写出去的 PCM，两者任一都算有数据。
+        // 只算硬件帧时，seek 后一旦写不进去 pending 立刻变 0，ExoPlayer 会判定
+        // 没有数据可播而停在 BUFFERING。
+        return nativePendingFrames(nativeHandle) > 0 || pipelinePending;
     }
 
     @Override
@@ -511,6 +541,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void pause() {
+        playRequested = false;
         if (nativeActive) nativePause(nativeHandle);
         else fallback.pause();
     }
@@ -519,7 +550,11 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized void flush() {
         if (nativeActive) {
             nativeFlush(nativeHandle);
+            // 缩略/seek 期间 Media3 只 flush 不重新 play()：若播放意图仍是“播”，
+            // 这里补一次 start，避免流停在 FLUSHED 后所有写入都被丢掉。
+            if (playRequested) nativeStart(nativeHandle);
             try { pipeline.flush(); } catch (Throwable ignored) {}
+            pipelinePending = false;
             // seek/flush 后第一帧会带新的 presentationTimeUs，进度基准重新锚定。
             startMediaTimeUs = C.TIME_UNSET;
             ended = false;
@@ -533,6 +568,7 @@ public final class AaudioAudioSink implements AudioSink {
         if (nativeActive && nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
+            sHandle = 0;
             nativeActive = false;
         }
         sActive = false;
@@ -550,6 +586,7 @@ public final class AaudioAudioSink implements AudioSink {
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
+            sHandle = 0;
             nativeActive = false;
         }
         sActive = false;
@@ -570,5 +607,9 @@ public final class AaudioAudioSink implements AudioSink {
     private static native int nativeGetSharingMode(long handle);
     private static native int nativePendingFrames(long handle);
     private static native int nativeXRunCount(long handle);
+    private static native int nativeState(long handle);
+    private static native boolean nativeIsPaused(long handle);
+    private static native int nativeFramesRead(long handle);
+    private static native int nativeFramesWritten(long handle);
     private static native String nativeLastError();
 }
