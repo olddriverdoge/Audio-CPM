@@ -47,7 +47,7 @@ static Sink *sinkOf(jlong handle) {
     return reinterpret_cast<Sink *>(static_cast<intptr_t>(handle));
 }
 
-static bool waitForState(AAudioStream *stream, AAudioStreamState want, int timeoutMs) {
+static bool waitForState(AAudioStream *stream, AAudioStream_State want, int timeoutMs) {
     if (!stream) return false;
     int loops = timeoutMs / 2;
     for (int i = 0; i < loops; i++) {
@@ -65,13 +65,13 @@ static bool startStreamLocked(Sink *s) {
     if (!s || !s->stream) return false;
     s->paused = false;
     for (int attempt = 0; attempt < 10; attempt++) {
-        AAudioStreamState st = AAudioStream_getState(s->stream);
+        AAudioStream_State st = AAudioStream_getState(s->stream);
         if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) {
             s->playing = true;
             return true;
         }
         if (st == AAUDIO_STREAM_STATE_FLUSHING || st == AAUDIO_STREAM_STATE_PAUSING ||
-            st == AAUDIO_STREAM_STATE_OPENING || st == AAUDIO_STREAM_STATE_STOPPING) {
+            st == AAUDIO_STREAM_STATE_STOPPING) {
             usleep(3000);
             continue;
         }
