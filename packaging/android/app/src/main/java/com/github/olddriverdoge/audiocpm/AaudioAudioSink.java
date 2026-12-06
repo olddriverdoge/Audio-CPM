@@ -181,7 +181,8 @@ public final class AaudioAudioSink implements AudioSink {
                         .append(",\"framesWritten\":").append(nativeFramesWritten(h))
                         .append(",\"pendingFrames\":").append(nativePendingFrames(h))
                         .append(",\"ringFrames\":").append(nativeRingFrames(h))
-                        .append(",\"callbackMode\":").append(nativeUsesCallback(h));
+                        .append(",\"callbackMode\":").append(nativeUsesCallback(h))
+                        .append(",\"recoveries\":").append(nativeRecoveries(h));
             }
         } catch (Throwable ignored) {
         }
@@ -679,5 +680,6 @@ public final class AaudioAudioSink implements AudioSink {
     private static native int nativeFramesWritten(long handle);
     private static native int nativeRingFrames(long handle);
     private static native boolean nativeUsesCallback(long handle);
+    private static native int nativeRecoveries(long handle);
     private static native String nativeLastError();
 }

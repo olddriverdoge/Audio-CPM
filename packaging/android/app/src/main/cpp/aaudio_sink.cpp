@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+#include <time.h>
 #include <cmath>
 #include <algorithm>
 #include <mutex>
@@ -48,6 +49,11 @@ struct Sink {
     size_t ringMask = 0;
     std::atomic<size_t> ringWrite{0};
     std::atomic<size_t> ringRead{0};
+
+    // 回调不再被调用的看门狗（只在 nativeWrite 里更新）
+    int64_t wdLastFramesRead = -1;
+    int64_t wdLastProgressNs = 0;
+    int recoveries = 0;
 };
 
 static std::mutex gLock;
@@ -62,6 +68,12 @@ static int bytesForFormat(int fmt) {
     if (fmt == AAUDIO_FORMAT_PCM_I16) return 2;
     if (fmt == AAUDIO_FORMAT_PCM_FLOAT) return 4;
     return 0;
+}
+
+static int64_t nowNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
 static Sink *sinkOf(jlong handle) {
@@ -316,6 +328,24 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
     // 丢弃还没播出去的 PCM：seek 后这些是旧位置的数据
     s->ringRead.store(s->ringWrite.load(std::memory_order_acquire),
                       std::memory_order_release);
+    s->ringRead.store(s->ringWrite.load(std::memory_order_acquire),
+                      std::memory_order_release);
+    if (s->useCallback) {
+        // 回调流不支持 requestFlush：flush 后流会停在 FLUSHED，回调再也不来。
+        // 用 stop→start 清空 AAudio 内部缓冲，语义等价且可靠。
+        AAudioStream_requestStop(s->stream);
+        waitForState(s->stream, static_cast<int>(AAUDIO_STREAM_STATE_STOPPED), 300);
+        s->baseFrames = AAudioStream_getFramesRead(s->stream);
+        s->wdLastFramesRead = -1;
+        s->wdLastProgressNs = 0;
+        if (wasPlaying) {
+            if (!startStreamLocked(s)) {
+                s->playing = false;
+                LOGW("callback flush restart failed state=%d", streamState(s->stream));
+            }
+        }
+        return;
+    }
     AAudioStream_requestPause(s->stream);
     waitForState(s->stream, static_cast<int>(AAUDIO_STREAM_STATE_PAUSED), 120);
     int64_t readBeforeFlush = AAudioStream_getFramesRead(s->stream);
@@ -382,6 +412,26 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
         // 只入队，不碰 AAudio；队列满就返回 0，让 Media3 下一轮重试。
         // 暂停时也照常入队（相当于 preroll 缓冲），恢复播放立刻有声。
         size_t pushed = ringPush(s, src, static_cast<size_t>(bytes));
+        int64_t now = nowNs();
+        int64_t framesRead = AAudioStream_getFramesRead(s->stream);
+        if (framesRead != s->wdLastFramesRead) {
+            s->wdLastFramesRead = framesRead;
+            s->wdLastProgressNs = now;
+        } else if (s->wdLastProgressNs == 0) {
+            s->wdLastProgressNs = now;
+        } else if (s->playing && !s->paused && (now - s->wdLastProgressNs) > 600000000LL) {
+            // 状态是 STARTED 但 framesRead 长时间不动 = 回调线程已停（flush 后遗留
+            // 的 FLUSHED 内部状态），stop→start 把它拉回来。
+            LOGW("watchdog: no audio progress for 600ms, restarting stream");
+            AAudioStream_requestStop(s->stream);
+            waitForState(s->stream, static_cast<int>(AAUDIO_STREAM_STATE_STOPPED), 300);
+            s->baseFrames = AAudioStream_getFramesRead(s->stream);
+            s->recoveries++;
+            s->wdLastProgressNs = now;
+            s->wdLastFramesRead = s->baseFrames;
+            startStreamLocked(s);
+        }
+        if (pushed == 0) usleep(1000); // 队列满时退让 1ms，避免 Media3 空转
         return static_cast<jint>(pushed);
     }
 
@@ -473,6 +523,12 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeRingFrames(JNIEnv *
     size_t w = s->ringWrite.load(std::memory_order_acquire);
     size_t r = s->ringRead.load(std::memory_order_relaxed);
     return static_cast<jint>((w - r) / static_cast<size_t>(s->bytesPerFrame));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeRecoveries(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return s ? static_cast<jint>(s->recoveries) : -1;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
