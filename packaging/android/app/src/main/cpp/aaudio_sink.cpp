@@ -152,12 +152,12 @@ static size_t ringPush(Sink *s, const uint8_t *src, size_t bytes) {
     return take;
 }
 
-// NDK 里 AAudio 回调相关的枚举/结构体名在不同版本暴露不一致，这里统一用
-// int32_t 声明、注册时强转，避免依赖 AAudioDataCallbackResult 之类的类型名。
-static int32_t onAudioData(AAudioStream *, void *userData,
-                          void *audioData, int32_t numFrames) {
+// NDK 的 C 头里回调原型是 AAudioStream_dataCallback，
+// 返回值类型是 aaudio_data_callback_result_t（= int32_t）。
+static aaudio_data_callback_result_t onAudioData(AAudioStream *, void *userData,
+                                                void *audioData, int32_t numFrames) {
     Sink *s = static_cast<Sink *>(userData);
-    if (!s || !audioData) return 0;
+    if (!s || !audioData) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     size_t need = static_cast<size_t>(numFrames) * static_cast<size_t>(s->bytesPerFrame);
     size_t cap = s->ringMask + 1;
     size_t w = s->ringWrite.load(std::memory_order_acquire);
@@ -193,7 +193,7 @@ static int32_t onAudioData(AAudioStream *, void *userData,
     }
     // 不够的部分补静音，避免残留上一轮数据
     if (take < need) std::memset(dst + take, 0, need - take);
-    return 0; // AAUDIO_CALLBACK_RESULT_CONTINUE
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -231,7 +231,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
         if (deviceId > 0) AAudioStreamBuilder_setDeviceId(b, deviceId);
         if (withCallback) {
             AAudioStreamBuilder_setDataCallback(
-                    b, reinterpret_cast<AAudioDataCallback>(onAudioData), sink);
+                    b, reinterpret_cast<AAudioStream_dataCallback>(onAudioData), sink);
         }
         int target = bufferFrames > 0 ? bufferFrames : (sampleRate / 12); // ~80ms
         AAudioStreamBuilder_setBufferCapacityInFrames(b, target * 2);
