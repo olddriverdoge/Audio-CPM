@@ -3,7 +3,6 @@ package com.github.olddriverdoge.audiocpm;
 import android.content.Context;
 import android.media.AudioDeviceInfo;
 import android.os.Build;
-import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -43,13 +42,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     private long nativeHandle;
     private boolean nativeActive;
-    /** Media3 的播放意图：play() 置 true、pause() 置 false，flush() 不改。
-     *  flush 不改意图是修 AIF seek 卡死的核心：以前 wasPlaying==false 时
-     *  原生层把 paused 置 true，之后所有 buffer 被当 preroll 丢掉，永久 BUFFERING。 */
-    private volatile boolean playRequested;
     private boolean ended;
-    /** 软件管线里还有没写进 AAudio 的 PCM；hasPendingData 必须算上它。 */
-    private volatile boolean pipelinePending;
     private boolean released;
     private int preferredDeviceId;
     private float currentVolume = 1.0f;
@@ -64,6 +57,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     // 给「音频输出」面板读的只读状态
     private static volatile boolean sActive;
+    private static volatile long sHandle;
     private static volatile boolean sFallback;
     private static volatile String sError = "";
     private static volatile int sRate;
@@ -74,38 +68,6 @@ public final class AaudioAudioSink implements AudioSink {
     private static volatile int sInputRate;
     private static volatile int sInputChannels;
     private static volatile int sInputEncoding;
-    /** 只给 describe() 诊断用的当前 handle。 */
-    private static volatile long sHandle = 0;
-
-    // ---- 诊断事件环：seek/暂停卡死时能看出「谁在什么时候调了 sink 的哪个方法」----
-    private static final java.util.ArrayList<String> sEvents = new java.util.ArrayList<>();
-    private static int sEvPlay, sEvPause, sEvFlush, sEvBuf, sEvZero, sEvErr;
-
-    private static void ev(String s) {
-        try {
-            synchronized (sEvents) {
-                if (sEvents.size() >= 60) sEvents.remove(0);
-                sEvents.add((SystemClock.elapsedRealtime() % 100000000L) + " "
-                        + Thread.currentThread().getName() + " " + s);
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static String stackBrief() {
-        try {
-            StackTraceElement[] st = new Throwable().getStackTrace();
-            StringBuilder sb = new StringBuilder();
-            for (int i = 2; i < st.length && i < 5; i++) {
-                sb.append('|').append(st[i].getClassName().substring(
-                        st[i].getClassName().lastIndexOf('.') + 1))
-                        .append('.').append(st[i].getMethodName());
-            }
-            return sb.toString();
-        } catch (Throwable t) {
-            return "";
-        }
-    }
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -160,6 +122,33 @@ public final class AaudioAudioSink implements AudioSink {
     public static int getChannels() { return sChannels; }
     public static int getEncoding() { return sEncoding; }
 
+    // ---- 只读埋点（0.5.44）：事件环与计数，只影响 /api/playback/diag 输出 ----
+    private static final java.util.ArrayDeque<String> sEvents = new java.util.ArrayDeque<>();
+    private static int evPlay, evPause, evFlush, evBuf, evZero, evConfigure;
+
+    private static void ev(String msg) {
+        String line = (android.os.SystemClock.elapsedRealtime() % 100000000L) + " "
+                + Thread.currentThread().getName() + " " + msg;
+        synchronized (sEvents) {
+            sEvents.addLast(line);
+            while (sEvents.size() > 60) sEvents.removeFirst();
+        }
+    }
+
+    private static String stackBrief(int depth) {
+        StackTraceElement[] st = new Throwable().getStackTrace();
+        StringBuilder sb = new StringBuilder();
+        int added = 0;
+        for (int i = 1; i < st.length && added < depth; i++) {
+            String cn = st[i].getClassName();
+            if (cn.equals("com.github.olddriverdoge.audiocpm.AaudioAudioSink")) continue;
+            if (sb.length() > 0) sb.append('|');
+            sb.append(cn.substring(cn.lastIndexOf('.') + 1)).append('.').append(st[i].getMethodName());
+            added++;
+        }
+        return sb.toString();
+    }
+
     public static String describe() {
         StringBuilder sb = new StringBuilder("{\"active\":").append(sActive)
                 .append(",\"fallback\":").append(sFallback)
@@ -170,40 +159,34 @@ public final class AaudioAudioSink implements AudioSink {
                 .append("\",\"inputSampleRate\":").append(sInputRate)
                 .append(",\"inputChannels\":").append(sInputChannels)
                 .append(",\"inputEncoding\":").append(sInputEncoding)
-                .append(",\"exclusive\":").append(sExclusive);
-        // 诊断字段：seek 卡住时能直接看出 AAudio 停在哪个状态。
-        try {
-            long h = sHandle;
-            if (h != 0) {
-                sb.append(",\"nativeState\":").append(nativeState(h))
-                        .append(",\"nativePaused\":").append(nativeIsPaused(h))
-                        .append(",\"framesRead\":").append(nativeFramesRead(h))
-                        .append(",\"framesWritten\":").append(nativeFramesWritten(h))
-                        .append(",\"pendingFrames\":").append(nativePendingFrames(h))
-                        .append(",\"ringFrames\":").append(nativeRingFrames(h))
-                        .append(",\"callbackMode\":").append(nativeUsesCallback(h))
-                        .append(",\"recoveries\":").append(nativeRecoveries(h));
-            }
-        } catch (Throwable ignored) {
+                .append(",\"exclusive\":").append(sExclusive)
+                .append(",\"error\":\"").append(esc(sError)).append("\"");
+        long h = sHandle;
+        if (sActive && h != 0) {
+            sb.append(",\"nativeState\":").append(nativeState(h))
+              .append(",\"nativePaused\":").append(nativeIsPaused(h))
+              .append(",\"framesRead\":").append(nativeFramesRead(h))
+              .append(",\"framesWritten\":").append(nativeFramesWritten(h))
+              .append(",\"pendingFrames\":").append(nativePendingFrames(h));
+        } else {
+            sb.append(",\"nativeState\":-1,\"nativePaused\":false,\"framesRead\":-1")
+              .append(",\"framesWritten\":-1,\"pendingFrames\":-1");
         }
-        try {
-            sb.append(",\"evPlay\":").append(sEvPlay)
-                    .append(",\"evPause\":").append(sEvPause)
-                    .append(",\"evFlush\":").append(sEvFlush)
-                    .append(",\"evBuf\":").append(sEvBuf)
-                    .append(",\"evZero\":").append(sEvZero)
-                    .append(",\"evErr\":").append(sEvErr);
-            synchronized (sEvents) {
-                sb.append(",\"events\":[");
-                for (int i = 0; i < sEvents.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    sb.append('\"').append(esc(sEvents.get(i))).append('\"');
-                }
-                sb.append(']');
+        sb.append(",\"evPlay\":").append(evPlay)
+          .append(",\"evPause\":").append(evPause)
+          .append(",\"evFlush\":").append(evFlush)
+          .append(",\"evBuf\":").append(evBuf)
+          .append(",\"evZero\":").append(evZero)
+          .append(",\"evConfigure\":").append(evConfigure)
+          .append(",\"events\":[");
+        synchronized (sEvents) {
+            int i = 0;
+            for (String e : sEvents) {
+                if (i++ > 0) sb.append(',');
+                sb.append('"').append(esc(e)).append('"');
             }
-        } catch (Throwable ignored) {
         }
-        sb.append(",\"error\":\"").append(esc(sError)).append("\"}");
+        sb.append("]}");
         return sb.toString();
     }
 
@@ -272,9 +255,6 @@ public final class AaudioAudioSink implements AudioSink {
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
         ended = false;
         released = false;
-        pipelinePending = false;
-        ev("configure " + (inputFormat == null ? "null" : (inputFormat.sampleRate + "/"
-                + inputFormat.channelCount + "/" + inputFormat.pcmEncoding)));
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
@@ -330,6 +310,9 @@ public final class AaudioAudioSink implements AudioSink {
             nativeHandle = h;
             sHandle = h;
             nativeActive = true;
+            evConfigure++;
+            ev("configure " + out.sampleRate + "/" + out.channelCount + "/" + out.encoding
+                    + " | " + stackBrief(3));
             sActive = true;
             sFallback = false;
             sRate = actualRate;
@@ -385,10 +368,9 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void play() {
-        playRequested = true;
-        sEvPlay++;
-        ev("play active=" + nativeActive + stackBrief());
         if (nativeActive) {
+            evPlay++;
+            ev("play active=" + nativeActive + " | " + stackBrief(4));
             nativeStart(nativeHandle);
             AudioSink.Listener l = listener;
             if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
@@ -406,7 +388,7 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized boolean handleBuffer(ByteBuffer buffer, long presentationTimeUs, int encodedAccessUnitCount)
             throws InitializationException, WriteException {
         if (!nativeActive) return fallback.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount);
-        sEvBuf++;
+        evBuf++;
         if (startMediaTimeUs == C.TIME_UNSET && presentationTimeUs != C.TIME_UNSET) {
             startMediaTimeUs = Math.max(0, presentationTimeUs);
         }
@@ -433,10 +415,7 @@ public final class AaudioAudioSink implements AudioSink {
         int guard = 0;
         while (guard++ < 64) {
             ByteBuffer out = pipeline.getOutput();
-            if (out == null || !out.hasRemaining()) {
-                pipelinePending = false;
-                return;
-            }
+            if (out == null || !out.hasRemaining()) return;
             int start = out.position();
             int remaining = out.remaining();
             int written;
@@ -452,23 +431,21 @@ public final class AaudioAudioSink implements AudioSink {
                 written = nativeWrite(nativeHandle, directScratch, remaining);
             }
             if (written < 0) {
-                sEvErr++;
-                ev("writeErr " + written + " " + nativeLastError());
+                evErr++;
+                ev("writeErr " + written + " | " + nativeLastError());
                 throw new WriteException(written, null, true);
             }
             if (written == 0) {
-                // 写不进去（流没 start 好/缓冲满）：保留管线里的数据，交给上层重试。
-                sEvZero++;
-                if (sEvZero <= 3 || sEvZero % 200 == 0) {
-                    ev("write0 #" + sEvZero + " state=" + nativeState(nativeHandle)
+                // 阻塞写不应返回 0；避免死循环，交给上层重试。
+                int n = ++evZero;
+                if (n <= 3 || n % 5000 == 0) {
+                    ev("write0 #" + n + " state=" + nativeState(nativeHandle)
                             + " paused=" + nativeIsPaused(nativeHandle));
                 }
-                pipelinePending = true;
                 return;
             }
             out.position(start + written);
         }
-        pipelinePending = true; // guard 用完仍有剩余，说明确实还没写完
     }
 
     @Override
@@ -488,10 +465,9 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public boolean hasPendingData() {
         if (!nativeActive) return fallback.hasPendingData();
-        // 硬件队列里没播完的帧 + 软件管线里还没写出去的 PCM，两者任一都算有数据。
-        // 只算硬件帧时，seek 后一旦写不进去 pending 立刻变 0，ExoPlayer 会判定
-        // 没有数据可播而停在 BUFFERING。
-        return nativePendingFrames(nativeHandle) > 0 || pipelinePending;
+        // 返回 AAudio 硬件队列里还没播完的帧数：ExoPlayer 据此判断是否继续喂数据。
+        // 之前恒为 false，会干扰渲染器的 underrun/续播判断。
+        return nativePendingFrames(nativeHandle) > 0;
     }
 
     @Override
@@ -547,6 +523,7 @@ public final class AaudioAudioSink implements AudioSink {
         int rate = sRate, ch = sChannels, fmt = (sEncoding == C.ENCODING_PCM_FLOAT) ? 2 : 1;
         try {
             long nh = nativeOpen(rate, ch, fmt, id, 0);
+            if (nh != 0) sHandle = nh;
             if (nh == 0) {
                 sError = "AAudio device open failed: " + nativeLastError();
                 return;
@@ -604,24 +581,21 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void pause() {
-        playRequested = false;
-        sEvPause++;
-        ev("pause active=" + nativeActive + stackBrief());
-        if (nativeActive) nativePause(nativeHandle);
+        if (nativeActive) {
+            evPause++;
+            ev("pause active=" + nativeActive + " | " + stackBrief(4));
+            nativePause(nativeHandle);
+        }
         else fallback.pause();
     }
 
     @Override
     public synchronized void flush() {
         if (nativeActive) {
-            sEvFlush++;
-            ev("flush intent=" + playRequested + stackBrief());
+            evFlush++;
+            ev("flush | " + stackBrief(4));
             nativeFlush(nativeHandle);
-            // 缩略/seek 期间 Media3 只 flush 不重新 play()：若播放意图仍是“播”，
-            // 这里补一次 start，避免流停在 FLUSHED 后所有写入都被丢掉。
-            if (playRequested) nativeStart(nativeHandle);
             try { pipeline.flush(); } catch (Throwable ignored) {}
-            pipelinePending = false;
             // seek/flush 后第一帧会带新的 presentationTimeUs，进度基准重新锚定。
             startMediaTimeUs = C.TIME_UNSET;
             ended = false;
@@ -678,8 +652,5 @@ public final class AaudioAudioSink implements AudioSink {
     private static native boolean nativeIsPaused(long handle);
     private static native int nativeFramesRead(long handle);
     private static native int nativeFramesWritten(long handle);
-    private static native int nativeRingFrames(long handle);
-    private static native boolean nativeUsesCallback(long handle);
-    private static native int nativeRecoveries(long handle);
     private static native String nativeLastError();
 }
