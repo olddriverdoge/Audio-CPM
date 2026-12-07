@@ -124,7 +124,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     // ---- 只读埋点（0.5.44）：事件环与计数，只影响 /api/playback/diag 输出 ----
     private static final java.util.ArrayDeque<String> sEvents = new java.util.ArrayDeque<>();
-    private static int evPlay, evPause, evFlush, evBuf, evZero, evConfigure;
+    private static int evPlay, evPause, evFlush, evBuf, evZero, evErr, evConfigure;
 
     private static void ev(String msg) {
         String line = (android.os.SystemClock.elapsedRealtime() % 100000000L) + " "
@@ -177,6 +177,7 @@ public final class AaudioAudioSink implements AudioSink {
           .append(",\"evFlush\":").append(evFlush)
           .append(",\"evBuf\":").append(evBuf)
           .append(",\"evZero\":").append(evZero)
+          .append(",\"evErr\":").append(evErr)
           .append(",\"evConfigure\":").append(evConfigure)
           .append(",\"events\":[");
         synchronized (sEvents) {
