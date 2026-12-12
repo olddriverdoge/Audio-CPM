@@ -17,12 +17,16 @@ fi
 pass=0; fail=0
 for t in smoke2 organize2 playtest unifytest spectrumtest spectrummode_test \
          metaorder_test marquee delete_test uicfg tasks_ui_test convert_ui_test \
-         typography_test; do
+         typography_test library_browse_test; do
   printf '%-22s ' "$t.mjs"
   out=$(node "$t.mjs" 2>&1 | grep -E '^RESULT:' | tail -1)
   echo "$out"
   case "$out" in *PASS*) pass=$((pass+1));; *) fail=$((fail+1));; esac
 done
+# 曲库聚合逻辑是纯 Python，不依赖服务：
+printf '%-22s ' "library_groups_test.py"
+if python3 library_groups_test.py >/dev/null 2>&1; then echo "RESULT: PASS"; pass=$((pass+1));
+else echo "RESULT: FAIL"; fail=$((fail+1)); fi
 echo "-----------------------------------------"
 echo "PASS=$pass FAIL=$fail"
 # 其他按需单独跑（也可在 run.sh 里追加）：

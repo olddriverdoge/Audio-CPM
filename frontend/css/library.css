@@ -35,6 +35,33 @@
 .lib-field.on{
   color:#fff; border-color:rgba(86,190,255,.6); background:rgba(86,190,255,.16);
 }
+.lib-browsebar{
+  display:flex; align-items:center; gap:6px; flex:0 0 auto; min-width:0;
+}
+.lib-browse-label{
+  flex:0 0 auto; color:var(--muted); font-size:10px; letter-spacing:.06em;
+}
+.lib-browse{
+  display:flex; gap:5px; overflow-x:auto; flex:1 1 auto; min-width:0; padding-bottom:1px;
+  scrollbar-width:thin;
+}
+.lib-browse-chip{border-style:dashed}
+.lib-browse-chip.on{border-style:solid}
+.lib-browse-chip.on.dim{opacity:.55}
+.lib-crumb{
+  display:flex; align-items:center; gap:6px; flex:0 0 auto; min-width:0;
+  border:1px solid rgba(86,190,255,.2); background:rgba(86,190,255,.08);
+  border-radius:7px; padding:3px 7px;
+}
+.lib-crumb.hidden{display:none}
+.lib-crumb-back{
+  flex:0 0 auto; border:0; background:transparent; color:#9fdfff; font-size:11px;
+  padding:1px 2px; cursor:pointer;
+}
+.lib-crumb-path{
+  flex:1 1 auto; min-width:0; color:var(--txt); font-size:11px; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap;
+}
 .lib-progress{
   display:flex; align-items:center; gap:8px; flex:0 0 auto;
   border:1px solid rgba(86,190,255,.22); background:rgba(86,190,255,.09);
@@ -52,10 +79,14 @@
 }
 .lib-row:hover,.lib-row.on{background:rgba(86,190,255,.12)}
 .lib-row-ico{
-  width:26px; height:26px; flex:0 0 auto; border-radius:6px; display:flex;
+  width:34px; height:34px; flex:0 0 auto; border-radius:6px; display:flex;
   align-items:center; justify-content:center; color:#bde7ff; background:rgba(86,190,255,.12);
-  font-size:14px;
+  font-size:14px; overflow:hidden;
 }
+.lib-row-ico.thumb{background:rgba(86,190,255,.08)}
+.lib-thumb{width:100%; height:100%; object-fit:cover; display:block}
+.lib-group-row .lib-row-title{font-weight:600}
+.lib-group-row .lib-row-side b{color:#9fdfff; font-weight:600; font-size:10px}
 .lib-row-main{flex:1 1 auto; min-width:0}
 .lib-row-title{
   color:var(--txt); font-size:13px; line-height:1.35; overflow:hidden;

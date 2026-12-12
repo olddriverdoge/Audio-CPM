@@ -22,7 +22,10 @@ from .storage import local_uri, parse_ref
 DB_FILE = os.path.join(DATA_DIR, "ac2_library.db")
 SEARCH_FIELDS = ("title", "artist", "album", "genre", "year", "composer", "folder")
 DEFAULT_SEARCH_FIELDS = ("title", "artist", "album", "folder")
+# 聚合浏览维度：标题是"结果"而不是"容器"，所以不参与聚合。
+GROUP_FIELDS = ("folder", "artist", "album", "genre", "year", "composer")
 MAX_SEARCH_LIMIT = 500
+MAX_GROUP_LIMIT = 800
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -179,6 +182,59 @@ def _probe(path: str) -> Dict:
         "has_cover": 1 if d.get("has_cover") else 0,
         "error": str(d.get("error") or ""),
     }
+
+
+def _search_where(query, fields=None):
+    """把搜索词拆成 token，按选中字段拼 WHERE。search / groups 共用同一套语义。"""
+    selected = [f for f in (fields or DEFAULT_SEARCH_FIELDS) if f in SEARCH_FIELDS]
+    if not selected:
+        selected = list(DEFAULT_SEARCH_FIELDS)
+    where = []
+    params = []
+    tokens = [t for t in re.split(r"\s+", str(query or "").strip()) if t]
+    for token in tokens:
+        pat = "%" + token.lower() + "%"
+        parts = []
+        for f in selected:
+            if f == "title":
+                parts.append("LOWER(COALESCE(title,'')) LIKE ? OR LOWER(COALESCE(name,'')) LIKE ?")
+                params.extend([pat, pat])
+            elif f == "artist":
+                parts.append("LOWER(COALESCE(artist,'')) LIKE ? OR LOWER(COALESCE(album_artist,'')) LIKE ?")
+                params.extend([pat, pat])
+            elif f == "folder":
+                parts.append("LOWER(COALESCE(folder,'')) LIKE ? OR LOWER(COALESCE(dir,'')) LIKE ?")
+                params.extend([pat, pat])
+            else:
+                parts.append("LOWER(COALESCE(%s,'')) LIKE ?" % f)
+                params.append(pat)
+        if parts:
+            where.append("(" + " OR ".join(parts) + ")")
+    return selected, where, params
+
+
+def _group_value(row: sqlite3.Row, field: str) -> str:
+    """聚合键：artist 要合并 album_artist，folder 缺失时退回父目录名。"""
+    if field == "artist":
+        return (row["artist"] or row["album_artist"] or "").strip()
+    if field == "folder":
+        folder = (row["folder"] or "").strip()
+        if folder:
+            return folder
+        d = (row["dir"] or "").strip()
+        return os.path.basename(d) if d else ""
+    try:
+        return str(row[field] or "").strip()
+    except (IndexError, KeyError):
+        return ""
+
+
+def _track_order(row: sqlite3.Row):
+    """组内挑"第一个曲目"用的排序：disc → track → 文件名自然序。"""
+    disc = _int(str(row["disc"] or "").split("/")[0])
+    track = _int(str(row["track"] or "").split("/")[0])
+    return (disc if disc > 0 else 999, track if track > 0 else 999,
+            _natural_key(row["name"] or ""))
 
 
 def _album_key(row: sqlite3.Row):
@@ -498,30 +554,7 @@ class LibraryStore:
     def search(self, query: str = "", fields=None, limit: int = 120, offset: int = 0) -> Dict:
         limit = max(1, min(MAX_SEARCH_LIMIT, _int(limit) or 120))
         offset = max(0, _int(offset))
-        selected = [f for f in (fields or DEFAULT_SEARCH_FIELDS) if f in SEARCH_FIELDS]
-        if not selected:
-            selected = list(DEFAULT_SEARCH_FIELDS)
-        where = []
-        params = []
-        tokens = [t for t in re.split(r"\s+", str(query or "").strip()) if t]
-        for token in tokens:
-            pat = "%" + token.lower() + "%"
-            parts = []
-            for f in selected:
-                if f == "title":
-                    parts.append("LOWER(COALESCE(title,'')) LIKE ? OR LOWER(COALESCE(name,'')) LIKE ?")
-                    params.extend([pat, pat])
-                elif f == "artist":
-                    parts.append("LOWER(COALESCE(artist,'')) LIKE ? OR LOWER(COALESCE(album_artist,'')) LIKE ?")
-                    params.extend([pat, pat])
-                elif f == "folder":
-                    parts.append("LOWER(COALESCE(folder,'')) LIKE ? OR LOWER(COALESCE(dir,'')) LIKE ?")
-                    params.extend([pat, pat])
-                else:
-                    parts.append("LOWER(COALESCE(%s,'')) LIKE ?" % f)
-                    params.append(pat)
-            if parts:
-                where.append("(" + " OR ".join(parts) + ")")
+        selected, where, params = _search_where(query, fields)
         sql = "SELECT * FROM tracks"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -596,6 +629,107 @@ class LibraryStore:
             "ok": True, "path": local_uri(p),
             "parent": local_uri(parent) if parent else "",
             "roots": roots_uri, "dirs": dirs, "tracks": tracks,
+        }
+
+    # ---------- 聚合浏览 ----------
+    def groups(self, field: str, query: str = "", limit: int = 300, offset: int = 0) -> Dict:
+        """按指定维度把曲目聚合成"目录"。
+
+        只对 GROUP_FIELDS 生效（标题是结果不是容器）。每个组带一个代表曲目，
+        供前端渲染封面：优先挑组内有内嵌封面的那首，再按 disc/track 排序取第一首，
+        与文件浏览里"目录/专辑默认展示第一首封面"的直觉一致。
+        """
+        field = str(field or "").strip()
+        if field not in GROUP_FIELDS:
+            return {"ok": False, "error": "不支持的聚合维度", "field": field,
+                    "groups": [], "total": 0}
+        limit = max(1, min(MAX_GROUP_LIMIT, _int(limit) or 300))
+        offset = max(0, _int(offset))
+        _, where, params = _search_where(query, SEARCH_FIELDS)
+        sql = "SELECT * FROM tracks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        try:
+            with _conn() as c:
+                rows = c.execute(sql, params).fetchall()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:240], "field": field,
+                    "groups": [], "total": 0}
+
+        buckets: Dict[str, Dict] = {}
+        for row in rows:
+            key = _group_value(row, field)
+            g = buckets.get(key)
+            order = _track_order(row)
+            duration = _float(row["duration"])
+            if g is None:
+                buckets[key] = {
+                    "key": key, "count": 1, "duration": duration,
+                    "order": order, "path": row["path"],
+                    "cover": bool(row["has_cover"]), "coverOrder": order,
+                }
+                continue
+            g["count"] += 1
+            g["duration"] += duration
+            if order < g["order"]:
+                g["order"] = order
+                if not g["cover"]:
+                    g["path"] = row["path"]
+            if row["has_cover"] and (not g["cover"] or order < g["coverOrder"]):
+                g["cover"] = True
+                g["coverOrder"] = order
+                g["path"] = row["path"]
+
+        items = list(buckets.values())
+        # 年份倒序（新的在前），其余按自然序，空值沉底：像目录一样可预期。
+        if field == "year":
+            items.sort(key=lambda g: (not bool(g["key"]),
+                                      -(_int(g["key"]) or 0),
+                                      _natural_key(g["key"])))
+        else:
+            items.sort(key=lambda g: (not bool(g["key"]), _natural_key(g["key"])))
+        total = len(items)
+        page = items[offset:offset + limit]
+        return {
+            "ok": True, "field": field, "total": total, "offset": offset, "limit": limit,
+            "query": str(query or ""),
+            "groups": [{
+                "key": g["key"],
+                "label": g["key"] or "（未知）",
+                "count": g["count"],
+                "duration": round(g["duration"], 2),
+                "coverPath": local_uri(g["path"]),
+                "hasCover": bool(g["cover"]),
+            } for g in page],
+        }
+
+    def group_tracks(self, field: str, key: str, query: str = "", limit: int = 500) -> Dict:
+        """某个聚合组内的曲目。"""
+        field = str(field or "").strip()
+        if field not in GROUP_FIELDS:
+            return {"ok": False, "error": "不支持的聚合维度", "field": field, "tracks": []}
+        key = str(key or "")
+        limit = max(1, min(2000, _int(limit) or 500))
+        _, where, params = _search_where(query, SEARCH_FIELDS)
+        sql = "SELECT * FROM tracks"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        try:
+            with _conn() as c:
+                rows = c.execute(sql, params).fetchall()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:240], "field": field, "tracks": []}
+        picked = [r for r in rows if _group_value(r, field) == key]
+        picked.sort(key=_track_order)
+        total = len(picked)
+        tracks = [_track_dict(r) for r in picked[:limit]]
+        cover = next((t["path"] for t in tracks if t.get("hasCover")),
+                     tracks[0]["path"] if tracks else "")
+        return {
+            "ok": True, "field": field, "key": key, "label": key or "（未知）",
+            "total": total, "shown": len(tracks), "coverPath": cover or "",
+            "duration": round(sum(_float(r["duration"]) for r in picked), 2),
+            "tracks": tracks,
         }
 
     # ---------- album ----------

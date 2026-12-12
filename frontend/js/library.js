@@ -16,6 +16,8 @@ function createLibraryPanel() {
   const searchEl = document.getElementById('lib-search');
   const clearEl = document.getElementById('lib-search-clear');
   const fieldsEl = document.getElementById('lib-fields');
+  const browseEl = document.getElementById('lib-browse');
+  const crumbEl = document.getElementById('lib-crumb');
   const scanBtn = document.getElementById('lib-scan');
   const progressEl = document.getElementById('lib-progress');
   const progressText = document.getElementById('lib-progress-text');
@@ -40,6 +42,16 @@ function createLibraryPanel() {
   ];
   const FIELD_LABEL = Object.fromEntries(FIELD_DEFS);
   const DEFAULT_FIELDS = ['title', 'artist', 'album', 'folder'];
+  /* 聚合浏览维度：标题是"结果"不是"容器"，所以不出现在这里，与后端 GROUP_FIELDS 对齐。 */
+  const GROUP_DEFS = [
+    ['folder', '文件夹'],
+    ['artist', '艺术家'],
+    ['album', '专辑'],
+    ['genre', '流派'],
+    ['year', '年份'],
+    ['composer', '作曲家'],
+  ];
+  const GROUP_LABEL = Object.fromEntries(GROUP_DEFS);
 
   let state = null;
   let selectedDirs = [];
@@ -54,6 +66,11 @@ function createLibraryPanel() {
   let setupDirty = false;
   let wasScanning = false;
   let searching = false;
+  /* 聚合浏览状态：dim='' 表示普通搜索结果；dim 有值时 list 展示该维度的分组，
+     key 有值时下钻到组内曲目。搜索框一旦有内容就临时盖过聚合层。 */
+  let browseDim = '';
+  let browseKey = '';
+  let browseLabel = '';
   let fields = Store.get('ac3_library_fields', DEFAULT_FIELDS);
   if (!Array.isArray(fields) || !fields.length) fields = DEFAULT_FIELDS.slice();
   fields = fields.filter(f => FIELD_LABEL[f]);
@@ -95,6 +112,28 @@ function createLibraryPanel() {
       '<button type="button" class="lib-field' + (fields.indexOf(f) >= 0 ? ' on' : '') +
       '" data-field="' + f + '" aria-pressed="' + (fields.indexOf(f) >= 0 ? 'true' : 'false') + '">' +
       Utils.escapeHtml(tr(label)) + '</button>').join('');
+  }
+
+  function renderBrowse() {
+    if (!browseEl) return;
+    browseEl.innerHTML = GROUP_DEFS.map(([f, label]) =>
+      '<button type="button" class="lib-field lib-browse-chip' +
+      (browseDim === f && !browseKey ? ' on' : '') + (browseDim === f && browseKey ? ' on dim' : '') +
+      '" data-group="' + f + '" aria-pressed="' + (browseDim === f ? 'true' : 'false') + '">' +
+      Utils.escapeHtml(tr(label)) + '</button>').join('');
+  }
+
+  /* 面包屑只在"下钻到组内"时出现，点它回上一层分组。 */
+  function renderCrumb() {
+    if (!crumbEl) return;
+    const q = String((searchEl && searchEl.value) || '').trim();
+    const show = !!browseDim && !!browseKey && !q;
+    crumbEl.classList.toggle('hidden', !show);
+    if (!show) { crumbEl.innerHTML = ''; return; }
+    crumbEl.innerHTML =
+      '<button type="button" class="lib-crumb-back" data-crumb="back" title="返回分组">‹ ' +
+      Utils.escapeHtml(tr(GROUP_LABEL[browseDim] || browseDim)) + '</button>' +
+      '<span class="lib-crumb-path">' + Utils.escapeHtml(browseLabel || '（未知）') + '</span>';
   }
 
   function renderSetup() {
@@ -234,14 +273,28 @@ function createLibraryPanel() {
     } catch (_) { return null; }
   }
 
-  async function runSearch(immediate) {
+  function currentQuery() {
+    return String((searchEl && searchEl.value) || '').trim();
+  }
+
+  /* 统一入口：搜索框有词 → 搜索结果；否则按聚合状态决定显示分组还是组内曲目。 */
+  function runSearch() {
     if (!selectedDirs.length) {
       lastResults = [];
       if (listEl) listEl.innerHTML = '<div class="lib-empty">先选择曲库目录，再建立索引。</div>';
-      return;
+      return Promise.resolve();
     }
+    const q = currentQuery();
+    renderCrumb();
+    if (browseDim && !q) {
+      return browseKey ? loadGroupTracks(browseKey) : loadGroups();
+    }
+    return doSearch();
+  }
+
+  async function doSearch() {
     const seq = ++searchSeq;
-    const q = String(searchEl.value || '').trim();
+    const q = currentQuery();
     searching = true;
     try {
       const r = await Api.librarySearch(q, fields);
@@ -260,14 +313,70 @@ function createLibraryPanel() {
     }
   }
 
-  function renderResults(r) {
+  async function loadGroups() {
+    const seq = ++searchSeq;
+    const q = currentQuery();
+    searching = true;
+    if (listEl) listEl.innerHTML = '<div class="lib-empty">正在整理…</div>';
+    try {
+      const r = await Api.libraryGroups(browseDim, q);
+      if (seq !== searchSeq) return;
+      if (!r.ok) throw new Error(r.error || '聚合失败');
+      renderGroups(r);
+    } catch (e) {
+      if (seq === searchSeq && listEl) {
+        listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
+          Utils.escapeHtml('聚合失败：' + (e.message || e)) + '</div>';
+      }
+    } finally {
+      if (seq === searchSeq) searching = false;
+    }
+  }
+
+  async function loadGroupTracks(key) {
+    const seq = ++searchSeq;
+    searching = true;
+    if (listEl) listEl.innerHTML = '<div class="lib-empty">正在加载…</div>';
+    try {
+      const r = await Api.libraryGroup(browseDim, key);
+      if (seq !== searchSeq) return;
+      if (!r.ok) throw new Error(r.error || '读取分组失败');
+      browseLabel = r.label || key;
+      renderCrumb();
+      renderResults({tracks: r.tracks || [], total: Number(r.total) || 0, query: ''}, r);
+    } catch (e) {
+      if (seq === searchSeq && listEl) {
+        listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
+          Utils.escapeHtml('读取分组失败：' + (e.message || e)) + '</div>';
+      }
+    } finally {
+      if (seq === searchSeq) searching = false;
+    }
+  }
+
+  /* 列表里曲目行的封面位：单曲也出封面，无封面才退回图标。 */
+  function trackIcon(t, on) {
+    const p = t.path || '';
+    if (t.hasCover) {
+      return '<span class="lib-row-ico thumb"><img class="lib-thumb" data-thumb="' +
+        Utils.escapeHtml(Api.thumbUrl(p, 48)) + '" alt="" ' +
+        'onerror="ThumbMgr.onError(this)"></span>';
+    }
+    if (on) return '<span class="lib-row-ico">▶</span>';
+    if (t.format && /^(flac|wav|aif|aiff)$/i.test(t.format)) {
+      return '<span class="lib-row-ico">' + Utils.escapeHtml(String(t.format).slice(0, 1).toUpperCase()) + '</span>';
+    }
+    return '<span class="lib-row-ico">♪</span>';
+  }
+
+  function renderResults(r, grp) {
     if (!listEl) return;
     const total = Number(r.total) || 0;
     const tracks = r.tracks || [];
     if (!tracks.length) {
       listEl.innerHTML = '<div class="lib-empty">' +
         (lastQuery ? '没有匹配的音频。<br>可减少搜索字段或换关键词。' :
-         '曲库还没有音频。点“扫描”建立索引。') + '</div>';
+         (browseKey ? '这个分组里没有曲目。' : '曲库还没有音频。点“扫描”建立索引。')) + '</div>';
     } else {
       const cur = String((typeof Player !== 'undefined' && Player.current) || '').replace(/^local:/, '');
       listEl.innerHTML = tracks.map(t => {
@@ -286,7 +395,7 @@ function createLibraryPanel() {
         if (fmtDuration(t.duration)) side.push(fmtDuration(t.duration));
         return '<div class="lib-row' + (on ? ' on' : '') + '" data-path="' + Utils.escapeHtml(p) +
           '" title="' + Utils.escapeHtml(p) + '">' +
-          '<span class="lib-row-ico">' + (on ? '▶' : '♪') + '</span>' +
+          trackIcon(t, on) +
           '<span class="lib-row-main"><span class="lib-row-title">' +
           Utils.escapeHtml(t.title || t.name) + '</span>' +
           (meta.length ? '<span class="lib-row-meta">' + meta.join('') + '</span>' : '') +
@@ -294,11 +403,58 @@ function createLibraryPanel() {
           '<span class="lib-row-side">' + (side.length ? '<b>' + Utils.escapeHtml(side[0]) + '</b>' +
           Utils.escapeHtml(side.slice(1).join(' · ')) : '') + '</span></div>';
       }).join('');
+      if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
     }
     if (footEl) {
       const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
-      footEl.textContent = (r.query ? '匹配 ' + total + ' 首' : '共 ' + total + ' 首') +
-        ' · 上次扫描 ' + scanned + (total > tracks.length ? ' · 显示前 ' + tracks.length + ' 首' : '');
+      if (grp) {
+        footEl.textContent = (grp.label ? grp.label + ' · ' : '') + total + ' 首' +
+          (grp.duration ? ' · ' + fmtTotal(grp.duration) : '') + ' · 上次扫描 ' + scanned;
+      } else {
+        footEl.textContent = (r.query ? '匹配 ' + total + ' 首' : '共 ' + total + ' 首') +
+          ' · 上次扫描 ' + scanned + (total > tracks.length ? ' · 显示前 ' + tracks.length + ' 首' : '');
+      }
+    }
+  }
+
+  function fmtTotal(sec) {
+    sec = Number(sec) || 0;
+    if (!sec) return '';
+    const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+    return h ? (h + ' 小时 ' + (m ? m + ' 分' : '')) : (m + ' 分');
+  }
+
+  /* 聚合层：一行一个"目录"。封面取该组第一首（后端已优先挑有内嵌封面的那首）。 */
+  function renderGroups(r) {
+    if (!listEl) return;
+    const groups = r.groups || [];
+    const total = Number(r.total) || 0;
+    if (!groups.length) {
+      listEl.innerHTML = '<div class="lib-empty">' +
+        (currentQuery() ? '没有匹配的分组。' : '曲库还没有音频。点“扫描”建立索引。') + '</div>';
+    } else {
+      listEl.innerHTML = groups.map(g => {
+        const cover = String(g.coverPath || '');
+        const thumb = cover
+          ? '<span class="lib-row-ico thumb"><img class="lib-thumb" data-thumb="' +
+            Utils.escapeHtml(Api.thumbUrl(cover, 48)) + '" alt="" onerror="ThumbMgr.onError(this)"></span>'
+          : '<span class="lib-row-ico">▤</span>';
+        const meta = '<span class="lib-row-meta"><span class="lib-row-album">' +
+          g.count + ' 首' + (g.duration ? ' · ' + fmtTotal(g.duration) : '') + '</span></span>';
+        return '<div class="lib-row lib-group-row" data-group-key="' + Utils.escapeHtml(g.key) +
+          '" data-group-label="' + Utils.escapeHtml(g.label) + '" title="' +
+          Utils.escapeHtml(g.label) + '">' +
+          thumb +
+          '<span class="lib-row-main"><span class="lib-row-title">' +
+          Utils.escapeHtml(g.label) + '</span>' + meta + '</span>' +
+          '<span class="lib-row-side"><b>打开 ›</b></span></div>';
+      }).join('');
+      if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
+    }
+    if (footEl) {
+      const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
+      footEl.textContent = (currentQuery() ? '匹配 ' : '按' + tr(GROUP_LABEL[browseDim] || browseDim) +
+        '聚合 ') + total + ' 组 · 共 ' + (state ? (Number(state.count) || 0) : 0) + ' 首 · 上次扫描 ' + scanned;
     }
   }
 
@@ -370,7 +526,7 @@ function createLibraryPanel() {
     searchEl.addEventListener('input', () => {
       if (clearEl) clearEl.classList.toggle('hidden', !searchEl.value);
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => runSearch(), 260);
+      searchTimer = setTimeout(() => { renderCrumb(); runSearch(); }, 260);
     });
     searchEl.addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); clearTimeout(searchTimer); runSearch(); }
@@ -382,8 +538,45 @@ function createLibraryPanel() {
     runSearch(true);
   });
 
+  /* 切维度：再点一次同一个维度退出聚合，回到搜索结果。 */
+  if (browseEl) {
+    browseEl.addEventListener('click', e => {
+      const b = e.target.closest('[data-group]');
+      if (!b) return;
+      const f = b.dataset.group;
+      if (browseDim === f && !browseKey) {
+        browseDim = ''; browseKey = ''; browseLabel = '';
+      } else {
+        browseDim = f; browseKey = ''; browseLabel = '';
+        // 进入浏览时清掉搜索词，否则搜索会盖住聚合层。
+        if (searchEl && searchEl.value) {
+          searchEl.value = '';
+          if (clearEl) clearEl.classList.add('hidden');
+        }
+      }
+      renderBrowse(); renderCrumb();
+      runSearch(true);
+    });
+  }
+  if (crumbEl) {
+    crumbEl.addEventListener('click', e => {
+      if (!e.target.closest('[data-crumb="back"]')) return;
+      browseKey = ''; browseLabel = '';
+      renderBrowse(); renderCrumb();
+      runSearch(true);
+    });
+  }
+
   if (listEl) {
     listEl.addEventListener('click', e => {
+      const grp = e.target.closest('.lib-group-row');
+      if (grp && grp.dataset.groupKey !== undefined) {
+        browseKey = grp.dataset.groupKey;
+        browseLabel = grp.dataset.groupLabel || grp.dataset.groupKey;
+        renderBrowse(); renderCrumb();
+        runSearch(true);
+        return;
+      }
       const row = e.target.closest('.lib-row');
       if (!row || !row.dataset.path) return;
       PlayMgr.play(row.dataset.path, 0, {quiet: true}).catch(() => {});
@@ -462,6 +655,7 @@ function createLibraryPanel() {
   }
 
   renderFields();
+  renderBrowse();
   renderSetup();
 
   fw.onToggle(open => {
