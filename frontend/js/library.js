@@ -277,34 +277,92 @@ function createLibraryPanel() {
     return String((searchEl && searchEl.value) || '').trim();
   }
 
+  /* ---- 视图记忆：重开浮窗回到上次的维度/搜索词/滚动位置 ---- */
+  let lastListViewKey = '';
+
+  function viewKey() {
+    const q = currentQuery();
+    if (q) return 'search:' + q + '|' + fields.join(',');
+    if (browseDim && browseKey) return 'group:' + browseDim + ':' + browseKey;
+    if (browseDim) return 'groups:' + browseDim;
+    return 'search:';
+  }
+  const listMemoKey = () => 'lib:' + lastListViewKey;
+  function snapshotScroll() {
+    if (listEl && lastListViewKey) Memo.saveScroll(listMemoKey(), listEl.scrollTop);
+  }
+  function persistView() {
+    Memo.setView('lib', {dim: browseDim, key: browseKey, label: browseLabel, q: currentQuery()});
+  }
+  function restoreView() {
+    const v = Memo.view('lib', {dim: '', key: '', label: '', q: ''});
+    browseDim = GROUP_LABEL[v.dim] ? v.dim : '';
+    browseKey = browseDim ? String(v.key || '') : '';
+    browseLabel = browseKey ? String(v.label || v.key || '') : '';
+    if (v.q && searchEl) {
+      searchEl.value = v.q;
+      if (clearEl) clearEl.classList.remove('hidden');
+    }
+    renderBrowse();
+    renderCrumb();
+  }
+  /* 快照直出：有缓存就立刻画，网络刷新随后静默进行。 */
+  function paintCachedView() {
+    if (!listEl) return false;
+    const rec = Memo.get('libdata:' + viewKey());
+    if (!rec) return false;
+    lastListViewKey = viewKey();
+    if (rec.kind === 'groups') renderGroups(rec.payload);
+    else renderResults(rec.payload, rec.grp || null);
+    return true;
+  }
+
   /* 统一入口：搜索框有词 → 搜索结果；否则按聚合状态决定显示分组还是组内曲目。 */
   function runSearch() {
     if (!selectedDirs.length) {
       lastResults = [];
-      if (listEl) listEl.innerHTML = '<div class="lib-empty">先选择曲库目录，再建立索引。</div>';
+      if (listEl && !paintCachedView()) {
+        listEl.innerHTML = '<div class="lib-empty">先选择曲库目录，再建立索引。</div>';
+      }
       return Promise.resolve();
     }
     const q = currentQuery();
     renderCrumb();
+    persistView();
     if (browseDim && !q) {
       return browseKey ? loadGroupTracks(browseKey) : loadGroups();
     }
     return doSearch();
   }
 
+  const sameJson = (a, b) => {
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (_) { return false; }
+  };
+
   async function doSearch() {
+    const key = 'libdata:' + viewKey();
     const seq = ++searchSeq;
     const q = currentQuery();
     searching = true;
+    const cached = Memo.get(key);
+    if (cached && cached.kind === 'results') {
+      lastListViewKey = viewKey();
+      renderResults(cached.payload);
+    } else if (listEl) {
+      listEl.innerHTML = '<div class="lib-empty">搜索中…</div>';
+    }
     try {
       const r = await Api.librarySearch(q, fields);
       if (seq !== searchSeq) return;
       if (!r.ok) throw new Error(r.error || '搜索失败');
       lastQuery = q;
       lastResults = r.tracks || [];
+      Memo.set(key, {kind: 'results', payload: r});
+      if (cached && sameJson(cached.payload, r)) return;   // 内容没变：保留滚动，不重绘
+      lastListViewKey = viewKey();
       renderResults(r);
     } catch (e) {
-      if (seq === searchSeq && listEl) {
+      if (seq === searchSeq && listEl && !cached) {
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('搜索失败：' + (e.message || e)) + '</div>';
       }
@@ -314,17 +372,27 @@ function createLibraryPanel() {
   }
 
   async function loadGroups() {
+    const key = 'libdata:' + viewKey();
     const seq = ++searchSeq;
     const q = currentQuery();
     searching = true;
-    if (listEl) listEl.innerHTML = '<div class="lib-empty">正在整理…</div>';
+    const cached = Memo.get(key);
+    if (cached && cached.kind === 'groups') {
+      lastListViewKey = viewKey();
+      renderGroups(cached.payload);
+    } else if (listEl) {
+      listEl.innerHTML = '<div class="lib-empty">正在整理…</div>';
+    }
     try {
       const r = await Api.libraryGroups(browseDim, q);
       if (seq !== searchSeq) return;
       if (!r.ok) throw new Error(r.error || '聚合失败');
+      Memo.set(key, {kind: 'groups', payload: r});
+      if (cached && sameJson(cached.payload, r)) return;
+      lastListViewKey = viewKey();
       renderGroups(r);
     } catch (e) {
-      if (seq === searchSeq && listEl) {
+      if (seq === searchSeq && listEl && !cached) {
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('聚合失败：' + (e.message || e)) + '</div>';
       }
@@ -334,18 +402,29 @@ function createLibraryPanel() {
   }
 
   async function loadGroupTracks(key) {
+    const cacheKey = 'libdata:' + viewKey();
     const seq = ++searchSeq;
     searching = true;
-    if (listEl) listEl.innerHTML = '<div class="lib-empty">正在加载…</div>';
+    const cached = Memo.get(cacheKey);
+    if (cached && cached.kind === 'group') {
+      lastListViewKey = viewKey();
+      renderResults(cached.payload, cached.grp || null);
+    } else if (listEl) {
+      listEl.innerHTML = '<div class="lib-empty">正在加载…</div>';
+    }
     try {
       const r = await Api.libraryGroup(browseDim, key);
       if (seq !== searchSeq) return;
       if (!r.ok) throw new Error(r.error || '读取分组失败');
       browseLabel = r.label || key;
       renderCrumb();
-      renderResults({tracks: r.tracks || [], total: Number(r.total) || 0, query: ''}, r);
+      const payload = {tracks: r.tracks || [], total: Number(r.total) || 0, query: ''};
+      Memo.set(cacheKey, {kind: 'group', payload: payload, grp: r});
+      if (cached && sameJson(cached.payload, payload)) return;
+      lastListViewKey = viewKey();
+      renderResults(payload, r);
     } catch (e) {
-      if (seq === searchSeq && listEl) {
+      if (seq === searchSeq && listEl && !cached) {
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('读取分组失败：' + (e.message || e)) + '</div>';
       }
@@ -371,6 +450,7 @@ function createLibraryPanel() {
 
   function renderResults(r, grp) {
     if (!listEl) return;
+    lastListViewKey = viewKey();
     const total = Number(r.total) || 0;
     const tracks = r.tracks || [];
     if (!tracks.length) {
@@ -405,6 +485,7 @@ function createLibraryPanel() {
       }).join('');
       if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
     }
+    Memo.restoreScroll(listEl, listMemoKey());
     if (footEl) {
       const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
       if (grp) {
@@ -427,6 +508,7 @@ function createLibraryPanel() {
   /* 聚合层：一行一个"目录"。封面取该组第一首（后端已优先挑有内嵌封面的那首）。 */
   function renderGroups(r) {
     if (!listEl) return;
+    lastListViewKey = viewKey();
     const groups = r.groups || [];
     const total = Number(r.total) || 0;
     if (!groups.length) {
@@ -451,6 +533,7 @@ function createLibraryPanel() {
       }).join('');
       if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
     }
+    Memo.restoreScroll(listEl, listMemoKey());
     if (footEl) {
       const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
       footEl.textContent = (currentQuery() ? '匹配 ' : '按' + tr(GROUP_LABEL[browseDim] || browseDim) +
@@ -526,6 +609,7 @@ function createLibraryPanel() {
     searchEl.addEventListener('input', () => {
       if (clearEl) clearEl.classList.toggle('hidden', !searchEl.value);
       clearTimeout(searchTimer);
+      snapshotScroll();
       searchTimer = setTimeout(() => { renderCrumb(); runSearch(); }, 260);
     });
     searchEl.addEventListener('keydown', e => {
@@ -544,6 +628,7 @@ function createLibraryPanel() {
       const b = e.target.closest('[data-group]');
       if (!b) return;
       const f = b.dataset.group;
+      snapshotScroll();
       if (browseDim === f && !browseKey) {
         browseDim = ''; browseKey = ''; browseLabel = '';
       } else {
@@ -561,6 +646,7 @@ function createLibraryPanel() {
   if (crumbEl) {
     crumbEl.addEventListener('click', e => {
       if (!e.target.closest('[data-crumb="back"]')) return;
+      snapshotScroll();
       browseKey = ''; browseLabel = '';
       renderBrowse(); renderCrumb();
       runSearch(true);
@@ -571,6 +657,7 @@ function createLibraryPanel() {
     listEl.addEventListener('click', e => {
       const grp = e.target.closest('.lib-group-row');
       if (grp && grp.dataset.groupKey !== undefined) {
+        snapshotScroll();
         browseKey = grp.dataset.groupKey;
         browseLabel = grp.dataset.groupLabel || grp.dataset.groupKey;
         renderBrowse(); renderCrumb();
@@ -654,12 +741,18 @@ function createLibraryPanel() {
     if (!last || (Date.now() / 1000 - last) > 30 * 60) startScan(false);
   }
 
+  if (listEl) Memo.bindScroll(listEl, () => listMemoKey());
   renderFields();
   renderBrowse();
   renderSetup();
 
   fw.onToggle(open => {
     if (open) {
+      /* 沉浸式重入：先按上次的维度/搜索词把快照画出来（不闪 loading、不跳顶部），
+         再等 state 回来静默刷新。首次打开没有快照时才走原来的空态引导。 */
+      if (!state) restoreView();
+      else persistView();
+      paintCachedView();
       loadState().then(() => {
         if (selectedDirs.length) {
           runSearch(true);

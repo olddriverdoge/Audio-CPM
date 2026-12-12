@@ -37,3 +37,4 @@ ac2_screen.png
 ac2_library.db
 ac2_library.db-shm
 ac2_library.db-wal
+.logs/

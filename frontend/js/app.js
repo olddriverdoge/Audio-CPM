@@ -107,21 +107,19 @@ const App = (() => {
   async function loadDir(path, opts) {
     if (!path) path = currentPath;
     const my = ++seqNow;
+    /* 沉浸式：先用上次的目录快照立刻画出来（含滚动位置），再静默拉取最新。
+       没有快照才走"请求→渲染"，这样重开 App / 切回目录都没有空白期。 */
+    const cached = (typeof Memo !== 'undefined') ? Memo.get('dir:' + path) : null;
+    if (cached && my === seqNow) applyDirData(cached, path);
     try {
       const d = await Api.browse(path);
       if (my !== seqNow) return false;   // 后发起的跳转优先
-      currentPath = d.path;
-      currentParent = d.parent || '';
-      Store.set(K.lastPath, d.path);
-      renderCrumbs('pb1-crumbs', d.path, p => loadDir(p));
-      const track = document.getElementById('browse-track');
-      if (track) track.textContent = d.path;
-      bv.setData(d);
-      renderFavs();
-      updateSelInfo();
-      pushRecent(d.path);
-      if (typeof Sources !== 'undefined') Sources.rememberPath(d.path);
-      try { document.dispatchEvent(new CustomEvent('ac2:browse-changed', {detail:{path:d.path,parent:d.parent||''}})); } catch (_) {}
+      if (cached && sameDirPayload(cached, d)) {   // 内容没变：只刷新路径元信息，不重绘
+        currentPath = d.path;
+        Store.set(K.lastPath, d.path);
+        return true;
+      }
+      applyDirData(d, path);
       return true;
     } catch (e) {
       if (my !== seqNow) return false;
@@ -130,6 +128,42 @@ const App = (() => {
       return false;
     }
   }
+  /* 目录数据落屏 + 入快照。滚动位置由 BrowseView 自己按目录恢复。 */
+  function applyDirData(d, requestedPath) {
+    currentPath = d.path;
+    currentParent = d.parent || '';
+    Store.set(K.lastPath, d.path);
+    renderCrumbs('pb1-crumbs', d.path, p => loadDir(p));
+    const track = document.getElementById('browse-track');
+    if (track) track.textContent = d.path;
+    bv.setData(d);
+    if (typeof Memo !== 'undefined') {
+      Memo.set('dir:' + d.path, d);
+      // 相对路径/等价路径也登记一份，下次同样的入参能直接命中
+      if (requestedPath && requestedPath !== d.path) Memo.set('dir:' + requestedPath, d);
+    }
+    renderFavs();
+    updateSelInfo();
+    pushRecent(d.path);
+    if (typeof Sources !== 'undefined') Sources.rememberPath(d.path);
+    try { document.dispatchEvent(new CustomEvent('ac2:browse-changed', {detail:{path:d.path,parent:d.parent||''}})); } catch (_) {}
+  }
+
+  /* 目录快照与最新结果是否等价：只比"会改变画面"的字段，避免每次进目录都重绘。 */
+  function sameDirPayload(a, b) {
+    if (!a || !b) return false;
+    if ((a.path || '') !== (b.path || '')) return false;
+    const af = a.files || [], bf = b.files || [];
+    if (af.length !== bf.length) return false;
+    for (let i = 0; i < af.length; i++) {
+      if (af[i].path !== bf[i].path || af[i].size !== bf[i].size || af[i].mtime !== bf[i].mtime) return false;
+    }
+    const ad = a.dirs || [], bd = b.dirs || [];
+    if (ad.length !== bd.length) return false;
+    for (let i = 0; i < ad.length; i++) if (ad[i].path !== bd[i].path) return false;
+    return true;
+  }
+
   function browse(path) { return loadDir(path); }
 
   function viewLabel(m) { return m === 'grid' ? '网格' : '列表'; }

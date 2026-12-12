@@ -42,12 +42,24 @@ function createPlayPanel() {
   let sfCollapsed = Store.get('ac3_play_sf_collapsed', false) === true;
   let favHold = null, favHoldEl = null, favHoldStart = null, suppressFavClickUntil = 0;
   let idleTimer = 0, idleDimmed = false, lastPlaying = false, wakeSuppressUntil = 0;
+  /* 沉浸式记忆：上次待在哪个曲库目录、看的是目录还是专辑页。
+     曲库目录走持久化（跨重启），专辑页只在有当前曲目时恢复。 */
+  const savedPlayView = (typeof Memo !== 'undefined')
+    ? Memo.view('play', {view: 'browse', path: ''}) : {view: 'browse', path: ''};
   let queueView = 'browse';
+  let restoreAlbumOnOpen = savedPlayView.view === 'album';
   let albumSeq = 0, albumCachePath = '', albumCacheData = null;
   /* 播放管理的“目录”只来自曲库索引：libPath 是当前曲库目录，和文件浏览的
      App.path 解耦，避免从播放管理绕进任意文件系统目录。 */
-  let libPath = '', libData = null, libSeq = 0, libLoading = false;
+  let libPath = String(savedPlayView.path || ''), libData = null, libSeq = 0, libLoading = false;
   let lastActive = false;
+
+  const queueMemoKey = () => 'play:' + queueView + ':' +
+    (queueView === 'album' ? stripUri(Player.current || '') : libPath);
+  function persistPlayView() {
+    if (typeof Memo === 'undefined') return;
+    Memo.setView('play', {view: queueView, path: libPath});
+  }
 
   function cssUrl(url) {
     return 'url("' + String(url || '').replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
@@ -232,6 +244,7 @@ function createPlayPanel() {
       }
       libPath = stripUri(d.path || start);
       libData = d;
+      persistPlayView();
       paintLibraryDir();
     }).catch(e => {
       if (seq !== libSeq) return;
@@ -247,6 +260,15 @@ function createPlayPanel() {
     const dirs = d.dirs || [];
     const tracks = d.tracks || [];
     const cur = stripUri(Player.current || '');
+    /* 内容没变就别重建列表：ac2:browse-changed 每次切目录都会打进来，
+       重建会把用户滚动位置顶掉。 */
+    const sig = libPath + '|' + dirs.length + '|' + tracks.length + '|' + cur + '|' +
+      tracks.map(t => t.path).join(',');
+    if (qEl.dataset.sig === sig && qEl.dataset.view === 'browse') {
+      if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
+      return;
+    }
+    qEl.dataset.sig = sig;
     const where = libPath ? Utils.basename(libPath) : tr('曲库');
     qCount.textContent = where + ' · ' + dirs.length + ' ' + tr('个文件夹') + ' · ' +
       tracks.length + ' ' + tr('首音频');
@@ -281,6 +303,7 @@ function createPlayPanel() {
     qEl.dataset.view = 'browse';
     qEl.dataset.cur = cur;
     try { if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(qEl, 40); } catch (_) {}
+    if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
     renderFavorites();
   }
 
@@ -358,6 +381,7 @@ function createPlayPanel() {
   function paintAlbumData(d, path) {
     const tracks = d.tracks || [];
     const cur = String((typeof Player !== 'undefined' && Player.current) || '').replace(/^local:/, '');
+    const sig = 'album|' + path + '|' + tracks.length + '|' + cur;
     const album = d.album || tr('未命名专辑');
     const by = d.artist || '';
     const side = [by, d.year || '', tracks.length + ' ' + tr('首')].filter(Boolean).join(' · ');
@@ -376,9 +400,15 @@ function createPlayPanel() {
         '</div>';
     }).join('');
     if (!tracks.length) html = '<div class="detail-empty">' + Utils.escapeHtml(tr('这张专辑没有音频')) + '</div>';
+    if (qEl.dataset.sig === sig && qEl.dataset.view === 'album') {
+      if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
+      return;
+    }
+    qEl.dataset.sig = sig;
     qEl.innerHTML = html;
     qEl.dataset.view = 'album';
     try { if (typeof ThumbMgr !== 'undefined') ThumbMgr.detach(qEl); } catch (_) {}
+    if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
   }
 
   function paintQueueView() {
@@ -391,8 +421,11 @@ function createPlayPanel() {
   }
 
   function setQueueView(view) {
+    if (typeof Memo !== 'undefined') Memo.saveScroll(queueMemoKey(), qEl.scrollTop);
+    restoreAlbumOnOpen = false;
     queueView = view === 'album' ? 'album' : 'browse';
     if (queueView === 'album') { albumCachePath = ''; albumCacheData = null; libSeq++; }
+    persistPlayView();
     paintQueueView();
     renderQueue();
   }
@@ -806,6 +839,11 @@ function createPlayPanel() {
     /* 播放管理打开时，元数据浮窗不再重复展示封面（样式 body.play-open 负责） */
     try { document.body.classList.toggle('play-open', !!open); } catch (_) {}
     if (open) {
+      /* 上次停在专辑页且还在放同一首：直接回专辑页，不再默认弹回目录。 */
+      if (restoreAlbumOnOpen) {
+        restoreAlbumOnOpen = false;
+        if (Player.current) { queueView = 'album'; albumCachePath = ''; albumCacheData = null; }
+      }
       renderMeta(); paintQueueView(); renderQueue(); renderFavorites(); renderState(); paintSfState();
       clearInterval(timer);
       timer = setInterval(tick, 500);
@@ -824,7 +862,14 @@ function createPlayPanel() {
   function showFloatLayout() {
     queueCollapsed = false;
     sfCollapsed = false;
-    queueView = 'browse';
+    // 上次停在专辑页就继续停在专辑页；其余情况回目录（默认入口）。
+    if (restoreAlbumOnOpen && Player.current) {
+      restoreAlbumOnOpen = false;
+      queueView = 'album';
+      albumCachePath = ''; albumCacheData = null;
+    } else {
+      queueView = 'browse';
+    }
     // 不写 Store：浮窗和主页面共用同一个 localStorage，写这里会把主页面
     // 的“列表收起/声谱展开”偏好改掉，回到 App 就会自动弹出声谱。
     paintQueueState();
@@ -843,6 +888,7 @@ function createPlayPanel() {
   document.addEventListener('ac2:fav-changed', renderFavorites);
   document.addEventListener('ac2:browse-changed', () => { renderQueue(); renderFavorites(); });
 
+  if (qEl && typeof Memo !== 'undefined') Memo.bindScroll(qEl, queueMemoKey);
   paintQueueState();
   paintQueueView();
   paintSfState();

@@ -134,6 +134,23 @@ await sleep(1000);
 check('再点维度退出聚合', listEl.querySelectorAll('.lib-group-row').length === 0);
 check('退出后维度无选中', !chips().some(c => c.classList.contains('on')));
 
+// 9) 重开浮窗：直接回到上次的维度，且不闪"正在整理…"
+click(chip('album'));
+await sleep(900);
+const albumRows = listEl.querySelectorAll('.lib-group-row').length;
+check('album 维度出行', albumRows === 3, String(albumRows));
+click(d.getElementById('fw-library-min'));       // 收起
+await sleep(200);
+click(fab); await sleep(120); click(libBtn);       // 重新打开
+const immediate = listEl.innerHTML;
+check('重开立刻有内容（无 loading 空档）', listEl.querySelectorAll('.lib-row').length > 0,
+  immediate.slice(0, 60));
+check('重开不再显示"正在整理"', immediate.indexOf('正在整理') < 0);
+check('重开保留维度选中', !!(chip('album') && chip('album').classList.contains('on')));
+await sleep(900);
+check('静默刷新后内容仍在', listEl.querySelectorAll('.lib-group-row').length === 3,
+  String(listEl.querySelectorAll('.lib-group-row').length));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');
