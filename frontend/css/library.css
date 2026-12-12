@@ -182,3 +182,22 @@
 .af-focus-row > div{flex:1 1 auto; min-width:0}
 .af-focus-row b{display:block; font-size:11.5px; color:var(--txt); font-weight:500}
 .af-focus-row small{display:block; color:var(--muted); font-size:9.5px; line-height:1.4; margin-top:2px}
+
+/* ---------------- 右滑返回：档位提示胶囊 ----------------
+   三档（返回 / 关闭组件 / 退出），跨档震动，松手执行所在档。
+   提示固定在顶部中间，只在手势期间出现，不参与布局。 */
+.ac2-swipe-hint{
+  position:fixed; left:50%; top:calc(10px + env(safe-area-inset-top));
+  transform:translate(-50%,-8px); z-index:9999; pointer-events:none;
+  display:flex; align-items:center; gap:7px;
+  padding:6px 14px; border-radius:999px;
+  background:rgba(18,20,26,.86); color:#e9ecf2;
+  border:1px solid rgba(255,255,255,.14);
+  backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
+  font-size:12.5px; line-height:1; letter-spacing:.2px;
+  opacity:0; transition:opacity .12s ease-out, transform .12s ease-out;
+}
+.ac2-swipe-hint.show{opacity:1; transform:translate(-50%,0)}
+.ac2-swipe-dots{display:inline-flex; gap:3px}
+.ac2-swipe-dots b{width:4px; height:4px; border-radius:50%; background:rgba(255,255,255,.28)}
+.ac2-swipe-dots b.on{background:#6ee7b7; box-shadow:0 0 6px rgba(110,231,183,.6)}

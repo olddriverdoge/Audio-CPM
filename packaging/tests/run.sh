@@ -17,7 +17,7 @@ fi
 # 仅跑"当前有效"的套件。下面 STALE 里的老套件引用了已删除的 UI/API
 # （#view2、#col-edit、#sf-fab、App.srcBrowse…）或依赖手机 /sdcard，
 # 在云主机上必然 FAIL 且部分不退出，混进来会把真实回归信号淹掉。
-ACTIVE="typography_test library_browse_test memo_test browse_cache_test nav_back_test swipe_test"
+ACTIVE="typography_test library_browse_test memo_test browse_cache_test nav_back_test swipe_test nav_levels_test"
 STALE="smoke2 organize2 playtest unifytest spectrumtest spectrummode_test \
        metaorder_test marquee delete_test uicfg tasks_ui_test convert_ui_test"
 

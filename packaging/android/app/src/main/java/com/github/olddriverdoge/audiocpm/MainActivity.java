@@ -339,6 +339,37 @@ public class MainActivity extends Activity {
                 }
             }
         }, "AudioCpmNative");
+
+        /*
+         * 返回三档的两个宿主能力：
+         *   finishApp()  —— 档 3「退出 App」，由页面主动调用，不靠返回键穿透
+         *   haptic(ms)   —— 手势跨档反馈。WebView 的 navigator.vibrate 依赖 VIBRATE 权限且部分 ROM 静默丢弃，
+         *                   直接走 Vibrator 更可靠
+         */
+        webView.addJavascriptInterface(new Object() {
+            @android.webkit.JavascriptInterface
+            public void finishApp() {
+                runOnUiThread(() -> {
+                    try { finishAndRemoveTask(); } catch (Throwable t) { finish(); }
+                });
+            }
+
+            @android.webkit.JavascriptInterface
+            public void haptic(int ms) {
+                try {
+                    android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+                    if (v == null || !v.hasVibrator()) return;
+                    int d = Math.max(5, Math.min(60, ms));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        v.vibrate(android.os.VibrationEffect.createOneShot(
+                                d, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                    } else {
+                        v.vibrate(d);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "AudioCpmHost");
         WebView.setWebContentsDebuggingEnabled(true);
         root.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -501,9 +532,12 @@ public class MainActivity extends Activity {
     }
 
     /*
-     * 系统返回键/手势 → 先问页面能不能退一层目录。
-     * 页面的 NavHub 只做同步判断（能退就退并返回 true），所以这里能拿到结果：
-     * 消费了就留在 App，没消费才真的退出。避免"按返回直接杀进程"。
+     * 系统返回键/手势 → 完全由页面接管，按"返回深度"逐档消费：
+     *   档 1 组件内返回（子目录→上级、曲库组内→分组层）
+     *   档 2 退出组件（关闭当前浮窗）
+     *   档 3 退出 App
+     * NavHub.step() 同步返回 '1'（还在 App）/ '0'（该退出了）。
+     * 这样三档在手势与返回键上是同一套判断，不会出现"返回键直接杀进程"。
      */
     @Override
     @SuppressWarnings("deprecation")
@@ -512,11 +546,11 @@ public class MainActivity extends Activity {
             exitFromBack();
             return;
         }
-        final String js = "try{(typeof NavHub!=='undefined'&&NavHub.back())?'1':'0'}catch(e){'0'}";
+        final String js = "try{(typeof NavHub!=='undefined')?String(NavHub.step()):'0'}catch(e){'0'}";
         try {
             webView.evaluateJavascript(js, value -> {
-                boolean consumed = value != null && value.indexOf('1') >= 0;
-                if (!consumed) runOnUiThread(this::exitFromBack);
+                boolean stay = value != null && value.indexOf('1') >= 0;
+                if (!stay) runOnUiThread(this::exitFromBack);
             });
         } catch (Throwable t) {
             exitFromBack();

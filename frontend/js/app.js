@@ -986,17 +986,24 @@ const App = (() => {
     MODULE_REGISTRY.meta = {win: 'meta-float', fab: 'meta-fab', min: 'mf-min'};
     MODULE_REGISTRY.log = {win: 'log-float', fab: 'log-fab', min: 'lf-min'};
 
-    /* 手势 / 硬件返回键的统一契约：谁能返回到哪，由模块自己定义。
-       以后接右滑返回只调 NavHub.back()，记忆（滚动/层级）由模块的 back 负责。 */
+    /* 手势 / 系统返回键的统一契约：三档返回（组件内 → 退出组件 → 退出 App）。
+       档位由 NavHub 按"当前还能退多少"动态生成，手势跨档震动、松手执行所在档；
+       系统返回键每次消费一档。记忆（滚动/层级）由模块的 back 负责。 */
     if (typeof NavHub !== 'undefined') {
       NavHub.register({name: 'browse', el: document.body, priority: 0,
+        label: '返回上级',
         canBack: () => canBack(), back: () => back()});
       NavHub.register({name: 'library', el: document.getElementById('fw-library'), priority: 30,
+        title: '曲库', exitLabel: '关闭曲库',
+        label: () => (fwLibrary && fwLibrary.backLabel) ? fwLibrary.backLabel() : '返回',
         canBack: () => !!(fwLibrary && fwLibrary.canBack && fwLibrary.canBack()),
-        back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); }});
+        back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); },
+        exit: () => { if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
       NavHub.register({name: 'play', el: document.getElementById('play-float'), priority: 40,
+        title: '播放管理', exitLabel: '关闭播放管理', label: '返回上级',
         canBack: () => !!(playPanel && playPanel.canBack && playPanel.canBack()),
-        back: () => { if (playPanel && playPanel.back) playPanel.back(); }});
+        back: () => { if (playPanel && playPanel.back) playPanel.back(); },
+        exit: () => { if (playPanel && playPanel.close) playPanel.close(); }});
     }
 
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */

@@ -757,10 +757,10 @@ function createLibraryPanel() {
   }
 
   if (listEl) Memo.bindScroll(listEl, () => listMemoKey());
-  /* 右滑返回：和面包屑/返回键同一个 back()，记忆不会分叉。
-     起手忽略行内按钮/复选框，避免和点选打架。 */
-  if (listEl && typeof SwipeBack !== 'undefined') {
-    SwipeBack.bind(listEl, {onBack: () => { if (canBack()) back(); }});
+  /* 右滑"返回深度"：档位由 NavHub 动态给出（返回分组 / 关闭曲库 / 退出），
+     滑动中跨档震动，松手执行所在档。与面包屑、系统返回键共用同一份记忆逻辑。 */
+  if (listEl && typeof SwipeBack !== 'undefined' && typeof NavHub !== 'undefined') {
+    SwipeBack.bind(listEl, {levels: () => NavHub.levels()});
   }
   renderFields();
   renderBrowse();
@@ -789,5 +789,8 @@ function createLibraryPanel() {
     }
   });
 
-  return Object.assign(fw, {back, canBack, go});
+  /* 返回键/手势的档位文案：组内 → 分组层；分组层 → 搜索层 */
+  function backLabel() { return browseKey ? '返回分组' : '返回搜索结果'; }
+
+  return Object.assign(fw, {back, canBack, backLabel, go});
 }
