@@ -325,14 +325,21 @@ const Spectrum = (() => {
       }
       return core;
     }
-    /*
-     * 本地 WebView 播放仍不接管 WebAudio；WebDAV 曲目单独走上面的 AnalyserNode，
-     * 关闭频谱面板时会切回 source→destination，不影响普通播放链路。
-     */
+    /* 本地网页播放同样走 WebAudio 旁路：AIF 等 ExoPlayer 不支持的容器、
+       以及 HiFi 未启用时，<audio> 才是真正的出声通道，不接 AnalyserNode 就永远没频谱。
+       关闭面板 / 熄屏时由 apply()、onHidden() 切回 source→destination，不长期挂在分析链上。 */
+    const webReady = !!(typeof Player !== 'undefined' && Player.audio
+      && (Player.audio.currentSrc || Player.audio.getAttribute('src')));
+    if (webReady) {
+      stopPcmPoll();
+      if (!core || core.native) core = createWebCore();
+      if (core) setWebAnalyser(core, true);
+      return core;
+    }
     if (core && !core.native) {
       setWebAnalyser(core, false);
-      stopPcmPoll();
     }
+    stopPcmPoll();
     core = null;
     return null;
   }

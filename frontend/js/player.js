@@ -55,6 +55,14 @@ const Player = (() => {
       return !!(r && r.caps && r.caps.indexOf('hifi_play') >= 0);
     } catch (_) { return false; }
   }
+  /* ExoPlayer/Media3 不支持 AIFF 容器。把 .aif 交给原生会触发 onPlayerError，
+     而 reportPlaybackError 会把 __ac2HifiBroken 永久置位——此后整个会话所有格式
+     都静默退回网页播放，频谱/声谱也全部消失（真机现象：播完 AIF 后再没频谱）。
+     所以 AIF 一律不进 HiFi，直接走网页 <audio> + /api/stream 的 WAV 中间态。 */
+  function hifiCanOpen(path) {
+    const p = String(path || '').toLowerCase();
+    return !(p.endsWith('.aif') || p.endsWith('.aiff') || p.endsWith('.aifc'));
+  }
   function stopHifiPoll() {
     if (hifiTimer) { clearInterval(hifiTimer); hifiTimer = 0; }
     if (remoteQueueTimer) { clearInterval(remoteQueueTimer); remoteQueueTimer = 0; }
@@ -340,7 +348,7 @@ const Player = (() => {
     notifyMeta();
     applyMeta(path);
     setCover(path);
-    if (hifiAvailable() && String(path).indexOf('dav:') !== 0) {
+    if (hifiAvailable() && String(path).indexOf('dav:') !== 0 && hifiCanOpen(path)) {
       try {
         // “点文件行 = 从点击位置起播”：时长来自波形接口缓存的 durationMs，
         // 已知则直接换算 startMs 交给原生；未知则先记比例，等 state 回 duration 再 seek。

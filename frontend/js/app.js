@@ -528,8 +528,15 @@ const App = (() => {
     const arr = bv ? bv.visible() : [];
     return arr.filter(f => f && f.path && isAudioPath(f.path));
   }
+  /* ExoPlayer/Media3 不支持 AIFF。AIF 混进原生队列后，播到它必定 onPlayerError，
+     进而把 __ac2HifiBroken 永久置位，此后全格式退回网页播放、频谱消失。
+     AIF 只走网页 <audio> + /api/stream 的 WAV 中间态，因此队列里直接剔除。 */
+  function hifiPlayable(path) {
+    const p = String(path || '').toLowerCase();
+    return !(p.endsWith('.aif') || p.endsWith('.aiff') || p.endsWith('.aifc'));
+  }
   function hifiQueue(path) {
-    const list = playbackList().filter(f => f.path && f.path.indexOf('dav:') !== 0);
+    const list = playbackList().filter(f => f.path && f.path.indexOf('dav:') !== 0 && hifiPlayable(f.path));
     const i = list.findIndex(f => f.path === path);
     if (i < 0) return null;
     // 队列给得比可见列表更宽：随机/循环时原生队列要能接得住
