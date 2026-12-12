@@ -72,7 +72,10 @@ const Player = (() => {
     if (!p || p === cur) return;
     cur = p;
     try { if (typeof Spectrum !== 'undefined') Spectrum.onTrackChange(); } catch (_) {}
-    try { audio.pause(); audio.removeAttribute('src'); } catch (_) {}
+    /* 单一输出通道：原生接管后网页那路彻底释放，避免两路同时出声 */
+    try { audio.pause(); } catch (_) {}
+    try { audio.removeAttribute('src'); } catch (_) {}
+    try { audio.load(); } catch (_) {}
     titleEl.textContent = Utils.basename(p);
     titleEl.title = p;
     if (metaEl) metaEl.textContent = '';
@@ -362,6 +365,12 @@ const Player = (() => {
         if (r && r.ok) {
           hifi = true; hifiPlaying = true; hifiPos = 0; hifiDur = 0;
           clearWebMediaSession();
+          /* 单一输出通道：原生 ExoPlayer(AAudio) 与网页 <audio> 是两条独立音频通路，
+             AudioFlinger 会把它们混音后同时出声，系统不做互斥。这里必须把网页那路
+             彻底停掉并释放 MediaPlayer，只 pause 不清 src 仍可能残留解码器。 */
+          try { audio.pause(); } catch (_) {}
+          try { audio.removeAttribute('src'); } catch (_) {}
+          try { audio.load(); } catch (_) {}
           try { if (typeof App !== 'undefined' && App.applyPlayMode) App.applyPlayMode(); } catch (_) {}
           setWave(path); paintRows(); show(); startHifiPoll(); setToggle(true);
           return;
@@ -378,11 +387,13 @@ const Player = (() => {
       }
     }
     hifi = false;
+    stopHifiPoll();            // 不再轮询原生状态（否则 hifiTimer 空转）
     pendingRatio = 0;          // 回退网页播放：比例由 audio.currentTime 处理
-    if (String(path).indexOf('dav:') === 0) {
-      // 远端文件走本机流代理：顺手停掉原生播放器，避免上一首的 ExoPlayer 报错/叠音
-      try { if (typeof Api !== 'undefined' && Api.playbackStop) Api.playbackStop().catch(() => {}); } catch (_) {}
-    }
+    /* 单一输出通道：只要这一首走网页 <audio>（AIF、dav、HiFi 未启用/失败），
+       原生 ExoPlayer 必须停掉。原来只在 dav 分支停，导致“HiFi 曲目 → AIF”时
+       ExoPlayer 还在放上一首，两路同时出声。系统不会替你互斥，必须显式停；
+       这里 await 一下，确保停干净后再起网页音频，避免几十毫秒的叠音。 */
+    try { if (typeof Api !== 'undefined' && Api.playbackStop) await Api.playbackStop(); } catch (_) {}
     setWave(path);
     paintRows();
     audio.src = '/api/stream?path=' + encodeURIComponent(path);
@@ -521,6 +532,10 @@ const Player = (() => {
     const idx = Number(i);
     if (!isFinite(idx) || idx < 0) return;
     try {
+      /* 单一输出通道：切到原生队列前，先把网页那路停干净 */
+      try { audio.pause(); } catch (_) {}
+      try { audio.removeAttribute('src'); } catch (_) {}
+      try { audio.load(); } catch (_) {}
       await Api.playbackQueuePlay(idx);
       remoteIndex = idx;
       const path = remoteQueue[idx];

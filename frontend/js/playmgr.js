@@ -19,6 +19,10 @@ const PlayMgr = (() => {
   }
   async function playExternal(path) {
     if (!path) return;
+    /* 单一输出通道：交给系统播放器前，先停掉内部两路（网页 <audio> + 原生 ExoPlayer），
+       否则会变成三方同时出声。 */
+    try { if (typeof Player !== 'undefined' && Player.pause) Player.pause(); } catch (_) {}
+    try { await Api.playbackStop(); } catch (_) {}
     try {
       const r = await Api.play(path, Settings.playerPkg(), Settings.playerActivity());
       if (r.status === 'ok') {
