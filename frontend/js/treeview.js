@@ -5,8 +5,16 @@ function createTreeView(opts) {
   const nodeMap = new Map();
   let root = '';
   let selected = null;
+  /* 树按根路径各记一份滚动：切换目标目录回来还在原位置。 */
+  const memoKey = () => 'tree:' + (root || '');
+  if (typeof Memo !== 'undefined') Memo.bindScroll(container, memoKey);
 
   function expKey() { return 'ac2_tree_expanded_' + Utils.hash(root); }
+  function restoreScrollSoon() {
+    if (typeof Memo === 'undefined') return;
+    Memo.restoreScroll(container, memoKey());
+  }
+
   function saveExpanded() {
     const arr = [];
     container.querySelectorAll('.tree-node').forEach(n => {
@@ -165,6 +173,7 @@ function createTreeView(opts) {
     if (!ok) throw new Error('无法读取目标目录');
     if (!opt || opt.expand2 !== false) await autoExpand();
     if (my !== rootSeq) return;
+    restoreScrollSoon();
     if (opts.onSelect) opts.onSelect(null);
   }
 

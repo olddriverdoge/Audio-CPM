@@ -133,7 +133,8 @@ function createLibraryPanel() {
     crumbEl.innerHTML =
       '<button type="button" class="lib-crumb-back" data-crumb="back" title="返回分组">‹ ' +
       Utils.escapeHtml(tr(GROUP_LABEL[browseDim] || browseDim)) + '</button>' +
-      '<span class="lib-crumb-path">' + Utils.escapeHtml(browseLabel || '（未知）') + '</span>';
+      '<button type="button" class="lib-crumb-path" data-crumb="back" title="返回分组">' +
+      Utils.escapeHtml(browseLabel || '（未知）') + '</button>';
   }
 
   function renderSetup() {
@@ -315,6 +316,39 @@ function createLibraryPanel() {
     if (rec.kind === 'groups') renderGroups(rec.payload);
     else renderResults(rec.payload, rec.grp || null);
     return true;
+  }
+
+  /* ---- 层级导航唯一入口 ----
+   * 手势、面包屑、分组行、维度 chips 最终都只调 go(next)：
+   * 进/退的"保存旧滚动 → 改状态 → 重绘 → 持久化 → 取数"只有这一份实现，
+   * 以后接右滑返回只要绑 go 就行，记忆不会被绕过。 */
+  function go(next, opts) {
+    const target = next || {};
+    snapshotScroll();
+    browseDim = GROUP_LABEL[target.dim] ? target.dim : '';
+    browseKey = browseDim ? String(target.key || '') : '';
+    browseLabel = browseKey ? String(target.label || target.key || '') : '';
+    if (opts && opts.clearSearch && searchEl && searchEl.value) {
+      searchEl.value = '';
+      if (clearEl) clearEl.classList.add('hidden');
+    }
+    renderBrowse();
+    renderCrumb();
+    persistView();
+    return runSearch();
+  }
+  /* 点同一个维度=退出聚合；点别的维度=切过去 */
+  function goDim(f) {
+    if (browseDim === f && !browseKey) return go({dim: ''});
+    return go({dim: f}, {clearSearch: true});
+  }
+  function goGroup(key, label) { return go({dim: browseDim, key, label}); }
+  /* 上一级：组内 → 分组层 → 搜索层 */
+  function canBack() { return !!(browseDim && !currentQuery()); }
+  function back() {
+    if (!canBack()) return Promise.resolve(false);
+    if (browseKey) return go({dim: browseDim}).then(() => true);
+    return go({dim: ''}).then(() => true);
   }
 
   /* 统一入口：搜索框有词 → 搜索结果；否则按聚合状态决定显示分组还是组内曲目。 */
@@ -627,29 +661,14 @@ function createLibraryPanel() {
     browseEl.addEventListener('click', e => {
       const b = e.target.closest('[data-group]');
       if (!b) return;
-      const f = b.dataset.group;
-      snapshotScroll();
-      if (browseDim === f && !browseKey) {
-        browseDim = ''; browseKey = ''; browseLabel = '';
-      } else {
-        browseDim = f; browseKey = ''; browseLabel = '';
-        // 进入浏览时清掉搜索词，否则搜索会盖住聚合层。
-        if (searchEl && searchEl.value) {
-          searchEl.value = '';
-          if (clearEl) clearEl.classList.add('hidden');
-        }
-      }
-      renderBrowse(); renderCrumb();
-      runSearch(true);
+      goDim(b.dataset.group);
     });
   }
   if (crumbEl) {
     crumbEl.addEventListener('click', e => {
-      if (!e.target.closest('[data-crumb="back"]')) return;
-      snapshotScroll();
-      browseKey = ''; browseLabel = '';
-      renderBrowse(); renderCrumb();
-      runSearch(true);
+      // 整条面包屑都是返回热区：箭头和组名点了都回上一层
+      if (!e.target.closest('[data-crumb="back"]') && !e.target.closest('.lib-crumb')) return;
+      back();
     });
   }
 
@@ -657,11 +676,7 @@ function createLibraryPanel() {
     listEl.addEventListener('click', e => {
       const grp = e.target.closest('.lib-group-row');
       if (grp && grp.dataset.groupKey !== undefined) {
-        snapshotScroll();
-        browseKey = grp.dataset.groupKey;
-        browseLabel = grp.dataset.groupLabel || grp.dataset.groupKey;
-        renderBrowse(); renderCrumb();
-        runSearch(true);
+        goGroup(grp.dataset.groupKey, grp.dataset.groupLabel || grp.dataset.groupKey);
         return;
       }
       const row = e.target.closest('.lib-row');
@@ -742,6 +757,11 @@ function createLibraryPanel() {
   }
 
   if (listEl) Memo.bindScroll(listEl, () => listMemoKey());
+  /* 右滑返回：和面包屑/返回键同一个 back()，记忆不会分叉。
+     起手忽略行内按钮/复选框，避免和点选打架。 */
+  if (listEl && typeof SwipeBack !== 'undefined') {
+    SwipeBack.bind(listEl, {onBack: () => { if (canBack()) back(); }});
+  }
   renderFields();
   renderBrowse();
   renderSetup();
@@ -769,5 +789,5 @@ function createLibraryPanel() {
     }
   });
 
-  return fw;
+  return Object.assign(fw, {back, canBack, go});
 }

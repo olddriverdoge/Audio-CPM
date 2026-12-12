@@ -500,6 +500,38 @@ public class MainActivity extends Activity {
         });
     }
 
+    /*
+     * 系统返回键/手势 → 先问页面能不能退一层目录。
+     * 页面的 NavHub 只做同步判断（能退就退并返回 true），所以这里能拿到结果：
+     * 消费了就留在 App，没消费才真的退出。避免"按返回直接杀进程"。
+     */
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (webView == null) {
+            exitFromBack();
+            return;
+        }
+        final String js = "try{(typeof NavHub!=='undefined'&&NavHub.back())?'1':'0'}catch(e){'0'}";
+        try {
+            webView.evaluateJavascript(js, value -> {
+                boolean consumed = value != null && value.indexOf('1') >= 0;
+                if (!consumed) runOnUiThread(this::exitFromBack);
+            });
+        } catch (Throwable t) {
+            exitFromBack();
+        }
+    }
+
+    /* 不能在 lambda 里写 super.onBackPressed()，单独抽一层。 */
+    private void exitFromBack() {
+        try {
+            super.onBackPressed();
+        } catch (Throwable ignored) {
+            finish();
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();

@@ -166,6 +166,15 @@ const App = (() => {
 
   function browse(path) { return loadDir(path); }
 
+  /* 返回上一级目录：手势/硬件返回/快捷键都走这里，滚动位置由 BrowseView 按目录恢复。 */
+  function canBack() {
+    return !!(currentPath && currentParent && currentParent !== currentPath);
+  }
+  function back() {
+    if (!canBack()) return Promise.resolve(false);
+    return loadDir(currentParent).then(ok => !!ok);
+  }
+
   function viewLabel(m) { return m === 'grid' ? '网格' : '列表'; }
   function sizeLabel(sz) { return sz >= 192 ? 'L' : (sz >= 128 ? 'M' : 'S'); }
   function paintViewButtons() {
@@ -977,6 +986,19 @@ const App = (() => {
     MODULE_REGISTRY.meta = {win: 'meta-float', fab: 'meta-fab', min: 'mf-min'};
     MODULE_REGISTRY.log = {win: 'log-float', fab: 'log-fab', min: 'lf-min'};
 
+    /* 手势 / 硬件返回键的统一契约：谁能返回到哪，由模块自己定义。
+       以后接右滑返回只调 NavHub.back()，记忆（滚动/层级）由模块的 back 负责。 */
+    if (typeof NavHub !== 'undefined') {
+      NavHub.register({name: 'browse', el: document.body, priority: 0,
+        canBack: () => canBack(), back: () => back()});
+      NavHub.register({name: 'library', el: document.getElementById('fw-library'), priority: 30,
+        canBack: () => !!(fwLibrary && fwLibrary.canBack && fwLibrary.canBack()),
+        back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); }});
+      NavHub.register({name: 'play', el: document.getElementById('play-float'), priority: 40,
+        canBack: () => !!(playPanel && playPanel.canBack && playPanel.canBack()),
+        back: () => { if (playPanel && playPanel.back) playPanel.back(); }});
+    }
+
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
@@ -1309,6 +1331,7 @@ const App = (() => {
       } catch (_) {}
       return playbackList().slice();
     }, hifiQueue, toggleModule,
+    back, canBack,
     get path() { return currentPath; },
     selection: () => (bv ? bv.selected() : []),
     currentParent: () => currentParent,

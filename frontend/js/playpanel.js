@@ -451,6 +451,16 @@ function createPlayPanel() {
       '</div>';
   }
 
+  /* 返回上一级：目录页回父目录、专辑页回目录。手势/返回键统一走这里。 */
+  function canBack() {
+    if (queueView === 'album') return true;
+    if (!libPath) return false;
+    const parent = stripUri((libData && libData.parent) || '');
+    if (parent) return true;
+    return !!(libData && (libData.roots || []).length > 1);
+  }
+  function back() { return goParent(); }
+
   async function goParent() {
     if (queueView === 'album') {
       setQueueView('browse');
@@ -739,7 +749,8 @@ function createPlayPanel() {
     if (!done || Math.abs(dx) <= 56 || Math.abs(dx) <= Math.abs(dy) * 1.35) return;
     pressRow = null;
     suppressQueueClickUntil = Date.now() + 450;
-    goParent();
+    /* 走统一返回入口：手势、专辑按钮、目录返回共享同一套记忆逻辑 */
+    back();
   });
   qEl.addEventListener('pointercancel', () => { swipe = null; pressRow = null; });
   qEl.addEventListener('click', e => {
@@ -898,6 +909,7 @@ function createPlayPanel() {
   renderFavorites();
   renderState();
   return Object.assign(fw, {
+    back, canBack,
     showSpectrum,
     showFloatLayout,
     startLive: () => {
