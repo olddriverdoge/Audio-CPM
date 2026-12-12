@@ -1031,6 +1031,7 @@ const App = (() => {
       applyCaps(Sources.currentRoot());
     }
     if (typeof Logs !== 'undefined') Logs.init();
+    if (typeof Typography !== 'undefined') Typography.init();
     Layout.init();
     Settings.init();
     if (typeof UpdateChecker !== 'undefined') UpdateChecker.init();

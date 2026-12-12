@@ -32,3 +32,8 @@ ac2_screen.png
 
 # 本地构建产物（不入库）
 .build/
+
+# 本地运行产生的曲库索引数据库
+ac2_library.db
+ac2_library.db-shm
+ac2_library.db-wal

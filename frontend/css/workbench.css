@@ -409,7 +409,8 @@
      字号、行高、按钮和顶部栏收紧一点；具体窗口位置仍由 WinMgr/Adaptive 决定。 */
   @media (max-width: 430px){
     body{font-size:13.5px}
-    .item.file,.item.dir{min-height:48px}
+    /* 行高不再在这里写死：Typography 会按视口把 --row-h 缩到 0.93，
+       字号/列宽随之等比收窄，避免"行高变了、字号没变"的错位。 */
     .hdr{padding-left:8px;padding-right:8px;gap:5px}
     .modbar{padding-left:8px;padding-right:8px}
     .mod-btn{font-size:11px;padding:3px 8px}
@@ -418,7 +419,6 @@
   }
   @media (max-width: 360px){
     body{font-size:13px}
-    .item.file,.item.dir{min-height:44px}
     .hdr .hdr-btn{height:26px;padding:0 7px}
   }
   @media (orientation: landscape) and (max-height: 520px){
@@ -427,7 +427,6 @@
     body.app-mode .hdr{padding-top:calc(2px + var(--sat,0px))}
     .modbar{padding-top:3px;padding-bottom:3px}
     .mod-btn{font-size:10.8px;padding:2px 7px}
-    .item.file,.item.dir{min-height:40px}
     .play-float,.audio-float,.meta-float,.spectrum-float,.log-float{
       max-height:calc(100vh - 54px)}
   }

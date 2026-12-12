@@ -16,7 +16,8 @@ fi
 
 pass=0; fail=0
 for t in smoke2 organize2 playtest unifytest spectrumtest spectrummode_test \
-         metaorder_test marquee delete_test uicfg tasks_ui_test convert_ui_test; do
+         metaorder_test marquee delete_test uicfg tasks_ui_test convert_ui_test \
+         typography_test; do
   printf '%-22s ' "$t.mjs"
   out=$(node "$t.mjs" 2>&1 | grep -E '^RESULT:' | tail -1)
   echo "$out"

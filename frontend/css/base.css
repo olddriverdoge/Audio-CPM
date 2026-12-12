@@ -4,6 +4,20 @@
     --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e;
     --err:#ef4444; --warn:#f59e0b; --hl:#1e3a52;
     --meta-w:340px;   /* 元数据固定内容宽度：拖动只遮挡，不重排 */
+
+    /* ---- 列表排版令牌（Typography 模块运行时按行高推导并覆盖） ----
+       默认值对应「标准」档 52px 行高，保证 JS 未执行前首屏也不跑版。 */
+    --row-h:52px;
+    --fs-list-name:14.56px;
+    --fs-list-meta:12.38px;
+    --fs-list-head:12.22px;
+    --fs-tile:12.22px;
+    --thumb:33.8px;
+    --w-size:67px;
+    --w-mtime:125px;
+    --w-col:104px;
+    --w-col-max:168px;
+    --font-mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -22,7 +36,7 @@
     box-shadow:0 0 0 1px rgba(56,189,248,.35) inset}
 
 /* ---- Android 触控基础优化（G3）与 WebDAV 时间条 ---- */
-.item.file, .item.dir { min-height: 52px; }
+.item.file, .item.dir { min-height: var(--row-h, 52px); }
 .tile { border-radius: 10px; }
 .item.sel { box-shadow: inset 3px 0 0 #fb923c; }
 .tree-row { min-height: 44px; }

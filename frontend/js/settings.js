@@ -44,6 +44,15 @@ const Settings = (() => {
       lang.value = I18n.mode;
       lang.onchange = () => I18n.setLocale(lang.value);
     }
+    /* 列表字号档位：只存一个档位名，字号/行高/列宽由 Typography 推导 */
+    const den = document.getElementById('row-density');
+    if (den && typeof Typography !== 'undefined') {
+      den.value = Typography.densityName();
+      den.onchange = () => {
+        Typography.setDensity(den.value);
+        hint('列表字号已切换：' + (Typography.LABELS[den.value] || den.value));
+      };
+    }
     const langLink = document.getElementById('lang-hint-open');
     if (langLink) {
       langLink.addEventListener('click', e => {
