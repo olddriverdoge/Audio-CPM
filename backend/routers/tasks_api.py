@@ -79,15 +79,19 @@ async def api_start(request: Request):
                                   only_files=only_files, progress_cb=cb)
         return J({"task_id": create_task(fn, f"整理标签 @ {path}")})
     if task == 'metadata':
-        mode = 'filename' if str(data.get('meta_mode') or '') == 'filename' else 'fixed'
+        mm = str(data.get('meta_mode') or '')
+        mode = 'filename' if mm == 'filename' else ('regex' if mm == 'regex' else 'fixed')
         tags = data.get('tags') if isinstance(data.get('tags'), dict) else {}
+        regex_op = data.get('regex_op')
+        regex_params = data.get('regex_params') if isinstance(data.get('regex_params'), dict) else None
 
         def fn(cb):
             return edit_metadata_batch(
                 path, mode=mode, tags=tags,
                 template=data.get('filename_template') or None,
                 skip_existing=bool(data.get('skip_existing')),
-                only_files=only_files, progress_cb=cb)
+                only_files=only_files, progress_cb=cb,
+                regex_op=regex_op, regex_params=regex_params)
         return J({"task_id": create_task(fn, f"编辑元数据 @ {path}")})
     if task == 'cover':
         fmt = (data.get('format') or '').lower() or None
@@ -176,14 +180,17 @@ async def api_metadata_preview(request: Request):
         r2 = parse_ref(str(item or ''))
         if r2.kind == 'local' and r2.path:
             only_files.append(r2.path)
+    mm = str(data.get('meta_mode') or '')
     return J(preview_metadata(
         path,
-        mode='filename' if str(data.get('meta_mode') or '') == 'filename' else 'fixed',
+        mode='filename' if mm == 'filename' else ('regex' if mm == 'regex' else 'fixed'),
         tags=data.get('tags') if isinstance(data.get('tags'), dict) else {},
         template=data.get('filename_template') or None,
         skip_existing=bool(data.get('skip_existing')),
         only_files=only_files or None,
-        limit=int(data.get('limit') or 30)))
+        limit=int(data.get('limit') or 30),
+        regex_op=data.get('regex_op'),
+        regex_params=data.get('regex_params') if isinstance(data.get('regex_params'), dict) else None))
 
 
 async def api_rename_preview(request: Request):

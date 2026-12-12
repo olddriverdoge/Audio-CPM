@@ -82,10 +82,15 @@ const TaskRunner = (() => {
       // 目标格式已移除：重命名对所有音频格式生效
       cfg.name_pattern = document.getElementById('name-pattern').value;
     } else if (task === 'metadata') {
-      cfg.meta_mode = document.getElementById('meta-mode').value === 'filename' ? 'filename' : 'fixed';
+      cfg.meta_mode = document.getElementById('meta-mode').value;
       cfg.tags = collectMetaTags();
       cfg.filename_template = getMetaTemplate();
       cfg.skip_existing = !!document.getElementById('meta-skip-existing').checked;
+      if (cfg.meta_mode === 'regex') {
+        const r = collectRegexParams();
+        cfg.regex_op = r.op;
+        cfg.regex_params = r.params;
+      }
     } else if (task === 'cover') {
       // 目标格式已移除：所有音频格式都会替换封面；可单独指定封面图片
       const cp = document.getElementById('cover-path');
@@ -117,6 +122,30 @@ const TaskRunner = (() => {
     const mode = document.getElementById('meta-mode').value;
     document.getElementById('meta-fixed').classList.toggle('hidden', mode !== 'fixed');
     document.getElementById('meta-filename').classList.toggle('hidden', mode !== 'filename');
+    const re = document.getElementById('meta-regex');
+    if (re) re.classList.toggle('hidden', mode !== 'regex');
+    syncMetaRegexParams();
+  }
+  function syncMetaRegexParams() {
+    const opEl = document.getElementById('meta-regex-op');
+    if (!opEl) return;
+    const op = opEl.value;
+    document.querySelectorAll('#meta-regex-params [data-regex-visible]').forEach(el => {
+      const ops = (el.dataset.regexVisible || '').split(',');
+      el.classList.toggle('hidden', !ops.includes(op));
+    });
+  }
+  function collectRegexParams() {
+    const opEl = document.getElementById('meta-regex-op');
+    const op = opEl ? opEl.value : 'trim';
+    const fieldEl = document.getElementById('meta-regex-field');
+    const params = {field: fieldEl ? fieldEl.value : 'title'};
+    const get = id => { const el = document.getElementById(id); return el ? el.value : ''; };
+    if (['strip_prefix', 'strip_suffix', 'split_take'].includes(op)) params.sep = get('meta-regex-sep');
+    if (op === 'split_take') params.index = get('meta-regex-index') || '1';
+    if (op === 'replace_literal') { params.find = get('meta-regex-find'); params.repl = get('meta-regex-repl'); }
+    if (op === 'regex_replace') { params.pattern = get('meta-regex-pattern'); params.repl = get('meta-regex-repl'); }
+    return {op, params};
   }
   function syncMetaTemplate() {
     const sel = document.getElementById('meta-template-preset');
@@ -147,16 +176,29 @@ const TaskRunner = (() => {
     const cfg = collectConfig();
     if (cfg.meta_mode === 'fixed') {
       if (!Object.keys(cfg.tags).length) { Utils.toast('至少填一个要写入的字段', 'warn'); return; }
-    } else if (!getMetaTemplate()) {
-      Utils.toast('请填写文件名模板', 'warn'); return;
+    } else if (cfg.meta_mode === 'filename') {
+      if (!getMetaTemplate()) { Utils.toast('请填写文件名模板', 'warn'); return; }
+    } else if (cfg.meta_mode === 'regex') {
+      const op = cfg.regex_op;
+      const p = cfg.regex_params || {};
+      if (['strip_prefix', 'strip_suffix', 'split_take'].includes(op) && !p.sep) {
+        Utils.toast('请填写分隔符', 'warn'); return;
+      }
+      if (op === 'replace_literal' && !p.find) { Utils.toast('请填写要替换的文字', 'warn'); return; }
+      if (op === 'regex_replace' && !p.pattern) { Utils.toast('请填写正则表达式', 'warn'); return; }
     }
     if (typeof App.openMod === 'function') App.openModule('log');
     lg('info', '元数据预览（不改文件）：' +
-      (cfg.meta_mode === 'filename' ? ('模板 ' + (getMetaTemplate() === 'auto' ? '自动识别' : getMetaTemplate())) : '固定值'));
+      (cfg.meta_mode === 'filename'
+        ? ('模板 ' + (getMetaTemplate() === 'auto' ? '自动识别' : getMetaTemplate()))
+        : (cfg.meta_mode === 'regex'
+          ? ('正则变换 ' + (cfg.regex_params && cfg.regex_params.field ? cfg.regex_params.field : ''))
+          : '固定值')));
     try {
       const r = await Api.metadataPreview({
         path: App.path, meta_mode: cfg.meta_mode, tags: cfg.tags,
         filename_template: cfg.filename_template, skip_existing: cfg.skip_existing,
+        regex_op: cfg.regex_op, regex_params: cfg.regex_params,
         only_files: App.selection(), limit: 30
       });
       if (!r || !r.total) { lg('warn', '当前目录没有可编辑的音频文件'); return; }
@@ -441,8 +483,13 @@ const TaskRunner = (() => {
     });
     const previewMeta = document.getElementById('btn-preview-meta');
     if (previewMeta) previewMeta.addEventListener('click', previewMetadata);
+    const metaRegexOp = document.getElementById('meta-regex-op');
+    if (metaRegexOp) metaRegexOp.addEventListener('change', syncMetaRegexParams);
+    const previewMetaRegex = document.getElementById('btn-preview-meta-regex');
+    if (previewMetaRegex) previewMetaRegex.addEventListener('click', previewMetadata);
     syncMetaUI();
     syncMetaTemplate();
+    syncMetaRegexParams();
     const previewName = document.getElementById('btn-preview-name');
     if (previewName) previewName.addEventListener('click', previewNames);
     const useCur = document.getElementById('btn-use-cur-dir');

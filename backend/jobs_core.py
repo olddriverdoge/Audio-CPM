@@ -397,7 +397,69 @@ def _meta_normalize(field, value):
     return text
 
 
-def _meta_edits_for(f, mode, tags_fixed, regex, fields, skip_existing):
+def _meta_raw(tags, field):
+    for key in _META_CURRENT_KEYS.get(field, (field,)):
+        value = tags.get(key)
+        if value not in (None, ''):
+            return value
+    return ''
+
+
+def _apply_regex_op(value, op, params):
+    """对单个 tag 值做低门槛正则/文本变换；高级模式用 regex_replace。"""
+    params = params or {}
+    op = str(op or 'trim')
+    if op == 'trim':
+        return value.strip()
+    if op == 'strip_prefix':
+        sep = str(params.get('sep') or '')
+        if not sep:
+            return value
+        idx = value.find(sep)
+        return value[idx + len(sep):] if idx >= 0 else value
+    if op == 'strip_suffix':
+        sep = str(params.get('sep') or '')
+        if not sep:
+            return value
+        idx = value.rfind(sep)
+        return value[:idx] if idx >= 0 else value
+    if op == 'strip_brackets':
+        return re.sub(r'[\(\[（【].*?[\)\]）】]', '', value).strip()
+    if op == 'keep_brackets':
+        m = re.search(r'[\(\[（【](.*?)[\)\]）】]', value)
+        return m.group(1).strip() if m else value
+    if op == 'split_take':
+        sep = str(params.get('sep') or '')
+        if not sep:
+            return value
+        try:
+            idx = int(params.get('index') or 1)
+        except (TypeError, ValueError):
+            idx = 1
+        parts = value.split(sep)
+        if 1 <= idx <= len(parts):
+            return parts[idx - 1].strip()
+        return value
+    if op == 'replace_literal':
+        find = str(params.get('find') or '')
+        repl = str(params.get('repl') or '')
+        if not find:
+            return value
+        return value.replace(find, repl)
+    if op == 'regex_replace':
+        pattern = str(params.get('pattern') or '')
+        repl = str(params.get('repl') or '')
+        if not pattern:
+            return value
+        try:
+            return re.sub(pattern, repl, value)
+        except re.error as e:
+            raise ValueError('正则表达式无效: %s' % e)
+    raise ValueError('不支持的操作: %s' % op)
+
+
+def _meta_edits_for(f, mode, tags_fixed, regex, fields, skip_existing,
+                    regex_op=None, regex_params=None):
     detail = probe_file_detail(f)
     if detail.get('error'):
         raise ValueError(detail['error'])
@@ -414,6 +476,14 @@ def _meta_edits_for(f, mode, tags_fixed, regex, fields, skip_existing):
             if skip_existing and _meta_current(current, field):
                 continue
             edits[field] = value
+    elif mode == 'regex':
+        field = _meta_field(str((regex_params or {}).get('field') or ''))
+        if field not in META_FIELDS:
+            raise ValueError('不支持的字段: %s' % field)
+        old = _meta_raw(current, field)
+        new = _apply_regex_op(old, regex_op, regex_params)
+        if new != old:
+            edits[field] = new
     else:
         for field in META_FIELDS:
             value = _meta_normalize(field, (tags_fixed or {}).get(field, ''))
@@ -426,19 +496,21 @@ def _meta_edits_for(f, mode, tags_fixed, regex, fields, skip_existing):
 
 
 def preview_metadata(iopath, mode='fixed', tags=None, template=None,
-                     skip_existing=False, only_files=None, limit=30):
+                     skip_existing=False, only_files=None, limit=30,
+                     regex_op=None, regex_params=None):
     """只读预览：显示每个文件将会写入哪些字段，不改文件。"""
     only = expand_only_files(only_files)
     files = ([f for f in only if os.path.splitext(f)[1].lower() in MEDIA_EXTS]
              if only is not None else collect_media_recursive(iopath, MEDIA_EXTS))
-    mode = 'filename' if mode == 'filename' else 'fixed'
+    mode = 'filename' if mode == 'filename' else ('regex' if mode == 'regex' else 'fixed')
     regex, fields, resolved = (None, [], '')
     if mode == 'filename':
         regex, fields, resolved = resolve_meta_template(template, files)
     items, matched = [], 0
     for f in files[:max(1, int(limit or 30))]:
         try:
-            edits = _meta_edits_for(f, mode, tags or {}, regex, fields, bool(skip_existing))
+            edits = _meta_edits_for(f, mode, tags or {}, regex, fields, bool(skip_existing),
+                                    regex_op, regex_params)
             if mode == 'filename':
                 matched += 1
             items.append({'file': os.path.basename(f), 'tags': edits,
@@ -454,13 +526,14 @@ def preview_metadata(iopath, mode='fixed', tags=None, template=None,
 
 
 def edit_metadata_batch(iopath, mode='fixed', tags=None, template=None,
-                        skip_existing=False, only_files=None, progress_cb=None):
+                        skip_existing=False, only_files=None, progress_cb=None,
+                        regex_op=None, regex_params=None):
     """批量写标签，不重命名。留空字段不改；skip_existing=True 时只补空白字段。"""
     exts = MEDIA_EXTS
     only = expand_only_files(only_files)
     files = ([f for f in only if os.path.splitext(f)[1].lower() in exts]
              if only is not None else collect_media_recursive(iopath, exts))
-    mode = 'filename' if mode == 'filename' else 'fixed'
+    mode = 'filename' if mode == 'filename' else ('regex' if mode == 'regex' else 'fixed')
     regex, fields, resolved = (None, [], '')
     if mode == 'filename':
         regex, fields, resolved = resolve_meta_template(template, files)
@@ -473,7 +546,8 @@ def edit_metadata_batch(iopath, mode='fixed', tags=None, template=None,
     for idx, f in enumerate(files):
         cancel.check()
         try:
-            edits = _meta_edits_for(f, mode, tags or {}, regex, fields, bool(skip_existing))
+            edits = _meta_edits_for(f, mode, tags or {}, regex, fields, bool(skip_existing),
+                                    regex_op, regex_params)
             if not edits:
                 result['unchanged'] += 1
                 result['files'].append({'file': f, 'output': f, 'status': 'ok',

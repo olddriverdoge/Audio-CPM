@@ -168,13 +168,17 @@ async def api_stream(request: Request):
             raise HTTPException(415, str(e))
         return FileResponse(wav, media_type='audio/wav')
     if ext in ('.aif', '.aiff'):
-        # 纯 Python 重封装成 WAV（不重编码、不依赖 FFmpeg）
-        from ..aiff import to_wav, AiffError
+        # 纯 Python 重封装成 WAV（不重编码、不依赖 FFmpeg）。
+        # 大文件按 Range 分块惰性转换，写进稀疏缓存，支持无缝 seek。
+        from ..aiff import stream_response, AiffError
         try:
-            wav = to_wav(ref.path)
+            res = await run_in_threadpool(stream_response, ref.path, request.headers.get('range'))
         except AiffError as e:
             raise HTTPException(415, f"AIFF 暂不支持: {e}")
-        return FileResponse(wav, media_type='audio/wav')
+        if res['status'] == 206:
+            return Response(res['body'], status_code=206, media_type='audio/wav',
+                            headers=res['headers'])
+        return FileResponse(res['path'], media_type='audio/wav')
     mt = mimetypes.guess_type(ref.path)[0] or 'application/octet-stream'
     return FileResponse(ref.path, media_type=mt)
 
