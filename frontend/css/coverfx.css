@@ -1,0 +1,84 @@
+/* ---------------- 封面动效：三层 + CSS 关键帧 ----------------
+   只做合成层变换（transform / opacity），不逐帧重绘，不掉帧。
+   .pfx-pause 时不跑动画但保留当前相位（animation-play-state: paused），恢复不跳变。 */
+
+#pf-bg { position: relative; overflow: hidden; }
+
+#pf-bg .pfx-sub,
+#pf-bg .pfx-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .5s ease-out;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  will-change: transform, opacity;
+}
+
+/* 主体层：清晰小图，极缓视差 + 轻微缩放 */
+#pf-bg .pfx-sub {
+  transform: scale(var(--pfx-scale, 1.06));
+  filter: saturate(1.05) contrast(1.02);
+}
+
+/* 光晕层：96px 模糊图放大，做呼吸式明暗 */
+#pf-bg .pfx-glow {
+  filter: blur(var(--pfx-blur, 18px)) brightness(.9);
+  transform: scale(1.18);
+  mix-blend-mode: screen;
+}
+
+#pf-bg.pfx-on .pfx-sub { opacity: 1; }
+#pf-bg.pfx-on .pfx-glow { opacity: var(--pfx-light, .12); }
+
+/* 视差：位移幅度以百分比计，不同尺寸封面的观感一致 */
+#pf-bg.pfx-on .pfx-sub {
+  animation: pfx-drift var(--pfx-period, 12s) ease-in-out infinite alternate;
+}
+#pf-bg.pfx-on .pfx-glow {
+  animation: pfx-glow var(--pfx-period, 12s) ease-in-out infinite alternate;
+}
+
+/* 平面设计类（breath）：幅度更小，只做呼吸 */
+#pf-bg.pfx-breath .pfx-sub {
+  animation: pfx-breath var(--pfx-period, 10s) ease-in-out infinite alternate;
+}
+
+#pf-bg.pfx-pause .pfx-sub,
+#pf-bg.pfx-pause .pfx-glow {
+  animation-play-state: paused;
+}
+
+@keyframes pfx-drift {
+  from { transform: scale(var(--pfx-scale, 1.06)) translate3d(calc(var(--pfx-amp, 4) * -0.35%), calc(var(--pfx-amp, 4) * -0.2%), 0); }
+  to   { transform: scale(var(--pfx-scale, 1.06)) translate3d(calc(var(--pfx-amp, 4) * 0.35%), calc(var(--pfx-amp, 4) * 0.2%), 0); }
+}
+
+@keyframes pfx-breath {
+  from { transform: scale(var(--pfx-scale, 1.06)); }
+  to   { transform: scale(calc(var(--pfx-scale, 1.06) + 0.03)); }
+}
+
+@keyframes pfx-glow {
+  from { opacity: calc(var(--pfx-light, .12) * 0.55); transform: scale(1.14) translate3d(-1%, 0, 0); }
+  to   { opacity: calc(var(--pfx-light, .12) * 1.35); transform: scale(1.22) translate3d(1%, 0, 0); }
+}
+
+/* 56px 小封面：只做极轻呼吸，避免小图抖动 */
+#pf-cover.pfx-cover img {
+  animation: pfx-cover-breathe var(--pfx-period, 12s) ease-in-out infinite alternate;
+  animation-play-state: inherit;
+}
+#pf-cover.pfx-cover.pfx-pause img { animation-play-state: paused; }
+@keyframes pfx-cover-breathe {
+  from { transform: scale(1); }
+  to   { transform: scale(1.07); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #pf-bg.pfx-on .pfx-sub,
+  #pf-bg.pfx-on .pfx-glow,
+  #pf-cover.pfx-cover img { animation: none !important; }
+}

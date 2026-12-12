@@ -1,6 +1,7 @@
 package com.github.olddriverdoge.audiocpm;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.AlertDialog;
@@ -352,6 +353,26 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     try { finishAndRemoveTask(); } catch (Throwable t) { finish(); }
                 });
+            }
+
+            /** 设备档位：封面动效据此判断是否默认关闭（低端机不加载）。 */
+            @android.webkit.JavascriptInterface
+            public String deviceProfile() {
+                try {
+                    ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    if (am != null) am.getMemoryInfo(mi);
+                    long total = mi.totalMem;
+                    boolean low = (am != null && am.isLowRamDevice()) || total < 3584L * 1024 * 1024;
+                    JSONObject j = new JSONObject();
+                    j.put("lowRam", low);
+                    j.put("totalRamMb", total / (1024 * 1024));
+                    j.put("sdk", Build.VERSION.SDK_INT);
+                    j.put("abi", Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "");
+                    return j.toString();
+                } catch (Throwable t) {
+                    return "{\"lowRam\":false}";
+                }
             }
 
             @android.webkit.JavascriptInterface

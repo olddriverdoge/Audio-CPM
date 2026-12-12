@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""封面动效后端验收（不起 HTTP，直接调 coverfx 模块）。
+
+覆盖：
+ 1) 封面字节哈希稳定，同封面不同文件命中同一缓存
+ 2) 超过计算上限的封面先降采样（输出长边 ≤ max_px）
+ 3) 第二次调用 cached=True，不重复生成
+ 4) 专辑标记"无需动效"后返回 none
+ 5) 清除缓存后资产与记录都消失
+ 6) 低分辨率封面不会被放大（min(max_px, iw)）
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import shutil
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TMP = tempfile.mkdtemp(prefix='ac2fx_')
+os.environ['AC2_DATA_DIR'] = TMP
+sys.path.insert(0, ROOT)
+
+from backend import coverfx  # noqa: E402
+
+results = []
+
+
+def check(name, ok, extra=''):
+    results.append((bool(ok), name, extra))
+
+
+def make_flac(path, freq, cover, album='FX Test'):
+    subprocess.run(['ffmpeg', '-y', '-v', 'error',
+                    '-f', 'lavfi', '-i', 'sine=frequency=%d:duration=2' % freq,
+                    '-i', cover, '-map', '0:a', '-map', '1:v',
+                    '-c:a', 'flac', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic',
+                    '-metadata', 'album=' + album, path], check=True)
+
+
+def make_cover(path, size=1400):
+    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi',
+                    '-i', 'testsrc2=size=%dx%d:duration=1' % (size, size),
+                    '-frames:v', '1', path], check=True)
+
+
+def jpeg_size(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.size
+
+
+try:
+    cover = os.path.join(TMP, 'cover.jpg')
+    make_cover(cover, 1400)
+    t1 = os.path.join(TMP, 't1.flac')
+    t2 = os.path.join(TMP, 't2.flac')
+    make_flac(t1, 440, cover)
+    make_flac(t2, 660, cover)
+
+    r1 = coverfx.ensure(t1, 'FX Test', 720)
+    check('首次生成成功', r1.get('ok') and r1.get('mode') in ('parallax', 'breath'), str(r1.get('mode')))
+    check('返回主体资产路径', bool(r1.get('subject')), r1.get('subject', ''))
+
+    asset = os.path.join(coverfx.FX_DIR, r1['hash'][:2], r1['hash'], 'subject.jpg')
+    check('主体资产落盘', os.path.exists(asset), asset)
+    w, h = jpeg_size(asset)
+    check('已降采样到上限内', max(w, h) <= 720 and max(w, h) >= 240, '%dx%d' % (w, h))
+
+    r1b = coverfx.ensure(t1, 'FX Test', 720)
+    check('第二次命中缓存', r1b.get('cached') is True)
+
+    r2 = coverfx.ensure(t2, 'FX Test', 720)
+    check('同封面不同文件复用同一哈希', r2.get('hash') == r1.get('hash') and r2.get('cached') is True)
+
+    peek1 = coverfx.ensure(t1, 'FX Test', 720, coverfx.EFFECT_VER, True)
+    check('peek 命中返回模式', peek1.get('mode') in ('parallax', 'breath'), str(peek1.get('mode')))
+
+    coverfx.mark_skip('FX Test', True)
+    r3 = coverfx.ensure(t1, 'FX Test', 720)
+    check('标记专辑不动效 → none', r3.get('mode') == 'none' and r3.get('skipped') is True)
+    coverfx.mark_skip('FX Test', False)
+
+    st = coverfx.stats()
+    check('统计有记录', st.get('rows', 0) >= 1 and st.get('mb', -1) >= 0, str(st))
+
+    coverfx.clear('all')
+    st2 = coverfx.stats()
+    check('清除后无记录', st2.get('rows') == 0)
+    check('清除后资产目录消失', not os.path.exists(os.path.join(coverfx.FX_DIR, r1['hash'][:2], r1['hash'])))
+
+    # 小封面不放大
+    small = os.path.join(TMP, 'small.jpg')
+    make_cover(small, 200)
+    t3 = os.path.join(TMP, 't3.flac')
+    make_flac(t3, 300, small, 'Small')
+    r4 = coverfx.ensure(t3, 'Small', 1440)
+    a4 = os.path.join(coverfx.FX_DIR, r4['hash'][:2], r4['hash'], 'subject.jpg')
+    sw, sh = jpeg_size(a4)
+    check('小图不被放大', max(sw, sh) <= 240, '%dx%d' % (sw, sh))
+
+    # max_px 钳制
+    check('超范围钳制到 1440', coverfx._clamp_px(99999) == 1440)
+    check('超下限钳制到 240', coverfx._clamp_px(10) == 240)
+
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+ok = sum(1 for r in results if r[0])
+for r, name, extra in results:
+    print(('OK  ' if r else 'FAIL') + name + (('  → ' + extra) if (extra and not r) else ''))
+print('-----------------------------------------')
+print('RESULT: ' + ('PASS' if ok == len(results) else 'FAIL') +
+      ' (pass=%d fail=%d)' % (ok, len(results) - ok))
+sys.exit(0 if ok == len(results) else 1)

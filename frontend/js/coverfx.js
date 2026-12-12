@@ -1,0 +1,256 @@
+/* ---------------- CoverFx：封面动效（一次性计算，动画纯 CSS） ----------------
+ *
+ * 分工边界：
+ *   后端 /api/coverfx/*  只负责"算一次"——降采样、分类、生成 subject/bg 资产、写 SQLite
+ *   这里                  只负责"放动画"——三层（背景光晕 / 主体 / 光效）+ CSS keyframes
+ *   原生 AudioCpmHost     只提供设备档位（低端机判定）
+ *
+ * 三条硬约束（按需求定的）：
+ *   1. 只有"播放中 + 界面可见 + 开关打开 + 非低端机"才跑动画，其余一律暂停（paused，保留相位）
+ *   2. 切歌不触发计算；只有"播放无人工操作满 60s"才预计算下一首；手动播放/拖动进度不算
+ *   3. 计算过的结果按封面字节哈希缓存，同一张专辑换歌直接命中，不再解码
+ *
+ * 渲染层不碰模型、不碰解码：subject/bg 都是后端预生成的小图（≤720 / 96），
+ * 前端只做 background-image + transform，走合成器，不逐帧重绘。
+ */
+const CoverFx = (() => {
+  const KEY = 'ac3_coverfx';
+  const DEFAULTS = {on: false, tier: 'standard', maxPx: 720, forceLow: false};
+  const TIERS = {
+    calm: {period: 14, amp: 0.65},
+    standard: {period: 10, amp: 1.0},
+    lively: {period: 6, amp: 1.4}
+  };
+  const IDLE_MS = 60 * 1000;
+  const TICK_MS = 15 * 1000;
+
+  let cfg = load();
+  const st = {
+    path: '', album: '', next: '', mode: 'none',
+    playing: false, visible: !document.hidden, lastUser: 0,
+    computing: false, lowRam: false, tickTimer: 0, lastPeek: ''
+  };
+
+  function load() {
+    try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(KEY) || '{}')); }
+    catch (_) { return Object.assign({}, DEFAULTS); }
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (_) {}
+  }
+
+  function winEl() { return document.getElementById('play-float'); }
+  function bgEl() { return document.getElementById('pf-bg'); }
+  function panelOpen() {
+    const w = winEl();
+    return !!w && !w.classList.contains('hidden');
+  }
+
+  function layers() {
+    const bg = bgEl();
+    if (!bg) return null;
+    let sub = bg.querySelector('.pfx-sub');
+    let glow = bg.querySelector('.pfx-glow');
+    if (!sub) { sub = document.createElement('div'); sub.className = 'pfx-sub'; bg.appendChild(sub); }
+    if (!glow) { glow = document.createElement('div'); glow.className = 'pfx-glow'; bg.appendChild(glow); }
+    return {bg, sub, glow};
+  }
+
+  function enabled() {
+    if (!cfg.on) return false;
+    if (st.lowRam && !cfg.forceLow) return false;
+    return true;
+  }
+
+  /* 三层就位：bg 周期/幅度变量 → sub 主体图 → glow 光晕 */
+  function paint(d) {
+    const L = layers();
+    if (!L) return;
+    const p = (d && d.params) || {};
+    const tier = TIERS[cfg.tier] || TIERS.standard;
+    const period = Number(p.period || tier.period);
+    const amp = Number(p.amp || 3) * tier.amp;
+    L.bg.style.setProperty('--pfx-period', period + 's');
+    const w = winEl();
+    if (w) w.style.setProperty('--pfx-period', period + 's');
+    L.bg.style.setProperty('--pfx-amp', amp.toFixed(2));
+    L.bg.style.setProperty('--pfx-scale', (p.scale || 1.06).toFixed(3));
+    L.bg.style.setProperty('--pfx-light', (p.light || 0.12).toFixed(3));
+    L.bg.style.setProperty('--pfx-blur', (p.blur || 18) + 'px');
+    L.sub.style.backgroundImage = d.subject ? 'url("' + d.subject + '")' : '';
+    L.glow.style.backgroundImage = d.bg ? 'url("' + d.bg + '")' : '';
+    const on = !!d && d.mode && d.mode !== 'none';
+    L.bg.classList.toggle('pfx-on', on);
+    L.bg.classList.toggle('pfx-breath', on && d.mode === 'breath');
+    L.bg.dataset.pfxMode = on ? d.mode : '';
+    st.mode = on ? d.mode : 'none';
+    syncRun();
+  }
+
+  function clear() {
+    const L = layers();
+    if (!L) return;
+    L.bg.classList.remove('pfx-on', 'pfx-breath', 'pfx-pause');
+    L.bg.dataset.pfxMode = '';
+    L.sub.style.backgroundImage = '';
+    L.glow.style.backgroundImage = '';
+    st.mode = 'none';
+  }
+
+  /* 播放中 + 面板可见 + 开关 → 跑；否则 paused（保留当前相位，恢复不跳帧） */
+  function syncRun() {
+    const L = layers();
+    if (!L) return;
+    const visible = st.visible && panelOpen();
+    const run = enabled() && st.playing && visible && st.mode !== 'none';
+    L.bg.classList.toggle('pfx-pause', !run);
+  }
+
+  function apiUrl(path, album, peek) {
+    return '/api/coverfx/get?path=' + encodeURIComponent(path) +
+      '&album=' + encodeURIComponent(album || '') +
+      '&max_px=' + (cfg.maxPx || 720) + (peek ? '&peek=1' : '');
+  }
+
+  async function fetchFx(url, timeoutMs) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), timeoutMs || 20000);
+    try {
+      const r = await fetch(url, {signal: ac.signal});
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (_) {
+      return null;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  async function peek(path, album) {
+    const d = await fetchFx(apiUrl(path, album, true), 6000);
+    if (!d || !d.ok) return null;
+    return d.mode && d.mode !== 'none' ? d : null;
+  }
+
+  async function compute(path, album) {
+    if (st.computing) return null;
+    st.computing = true;
+    try { return await fetchFx(apiUrl(path, album, false), 30000); }
+    finally { st.computing = false; }
+  }
+
+  /* ---------- 对外：切歌 ---------- */
+  async function setTrack(path, album) {
+    st.path = path || '';
+    st.album = album || '';
+    st.lastPeek = '';
+    clear();
+    if (!path || !enabled()) { syncRun(); return; }
+    const d = await peek(path, st.album);
+    if (d && st.path === path) paint(d);
+    syncRun();
+  }
+
+  /* 用户任何播放控制：暂停/播放/seek/手动切歌。重置 60s 静默期 */
+  function userTouched() {
+    st.lastUser = Date.now();
+  }
+
+  function setPlaying(b) {
+    st.playing = !!b;
+    syncRun();
+  }
+
+  function setNext(path) { st.next = path || ''; }
+  function setVisible(v) { st.visible = !!v; syncRun(); }
+
+  /* ---------- 60s 空闲 → 预计算下一首 ---------- */
+  async function tick() {
+    if (!enabled() || !st.playing || !st.visible || !panelOpen()) return;
+    if (st.computing) return;
+    if (Date.now() - st.lastUser < IDLE_MS) return;
+    const next = st.next;
+    if (!next || next === st.path) return;
+    // 先 peek，已缓存就不用再算（也顺手把下一首预热好，切过去立即有）
+    const cached = await peek(next, st.album);
+    if (cached) { st.lastPeek = next; return; }
+    const d = await compute(next, st.album);
+    if (d && d.ok && d.mode !== 'none') st.lastPeek = next;
+  }
+
+  /* 手动点"计算动效"：忽略 60s，直接算当前曲并播放 */
+  async function force() {
+    if (!st.path) return null;
+    const d = await compute(st.path, st.album);
+    if (d && d.ok) { paint(d); syncRun(); }
+    return d;
+  }
+
+  /* ---------- 设置/维护 ---------- */
+  function options() { return Object.assign({}, cfg); }
+
+  function setOptions(patch) {
+    cfg = Object.assign({}, cfg, patch || {});
+    if (cfg.maxPx) cfg.maxPx = Math.max(240, Math.min(1440, parseInt(cfg.maxPx, 10) || 720));
+    save();
+    if (!cfg.on) { clear(); }
+    syncRun();
+    return Object.assign({}, cfg);
+  }
+
+  async function stats() { return (await fetchFx('/api/coverfx/stats', 6000)) || null; }
+
+  async function clearCache(scope, album) {
+    return postJson('/api/coverfx/clear', {scope: scope || 'all', album: album || ''});
+  }
+
+  async function postJson(url, data) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 15000);
+    try {
+      const r = await fetch(url, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(data || {}), signal: ac.signal
+      });
+      return await r.json();
+    } catch (_) { return null; }
+    finally { clearTimeout(t); }
+  }
+
+  async function skipAlbum(album, skip) {
+    return postJson('/api/coverfx/skip', {album: album, skip: skip !== false});
+  }
+
+  /* ---------- 设备档位 ---------- */
+  function detectDevice() {
+    try {
+      if (window.AudioCpmHost && typeof window.AudioCpmHost.deviceProfile === 'function') {
+        const j = JSON.parse(window.AudioCpmHost.deviceProfile() || '{}');
+        st.lowRam = !!j.lowRam;
+      }
+    } catch (_) { st.lowRam = false; }
+  }
+
+  function init() {
+    detectDevice();
+    const cb = document.getElementById('pf-cover');
+    if (cb) cb.classList.add('pfx-cover');
+    document.addEventListener('visibilitychange', () => setVisible(!document.hidden));
+    document.addEventListener('ac2:user-touch', () => userTouched());
+    st.tickTimer = setInterval(tick, TICK_MS);
+    // 面板开关也要同步"可不可见"
+    if (typeof MutationObserver !== 'undefined') {
+      const w = winEl();
+      if (w) new MutationObserver(() => syncRun()).observe(w, {attributes: true, attributeFilter: ['class']});
+    }
+    syncRun();
+  }
+
+  return {
+    init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
+    options, setOptions, stats, clearCache, skipAlbum, detectDevice,
+    get mode() { return st.mode; },
+    get config() { return Object.assign({}, cfg); },
+    _tickOnce: tick
+  };
+})();

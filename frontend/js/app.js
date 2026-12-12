@@ -1238,6 +1238,7 @@ const App = (() => {
     setUiScale(Store.get(K.uiScale, 1), false);
     initMods();
     initHandLock();
+    if (typeof CoverFx !== 'undefined') CoverFx.init();
     if (typeof SceneStore !== 'undefined') SceneStore.init();
     applyPlayMode();
 

@@ -1,0 +1,385 @@
+# -*- coding: utf-8 -*-
+"""封面动效：一次性分析 + 资产落盘 + SQLite 索引（0.6.0 起）。
+
+设计边界
+- **只做"切歌时算一次"**，动画阶段由前端纯 CSS 合成，后端不参与逐帧。
+- 不做模型推理（分类器是下一阶段）；本版用 16×16 采样的纯图像统计做启发式判定，
+  零新依赖、毫秒级。接口与字段已按将来接 TFLite 的形状预留（mode/params/mask/depth）。
+- 大图先降采样再算：`max_px` 由设置决定（渲染上限），任何超过的封面都会先缩到上限，
+  避免 3000px 原图直接 decode 把内存打满。
+- 缓存三层：
+  1. `cover_fx` 表：元数据（封面哈希、模式、参数、资产路径、尺寸、用量）
+  2. 资产文件：`cache/coverfx/<前2位>/<hash>/subject.jpg` 与 `bg.jpg`
+  3. 曲库索引：`album_key` 聚合一列，便于"整张专辑清除/标记无需动效"
+- `cover_hash` 用**封面图像字节**的 md5，不是文件路径：同一张专辑里每首歌内嵌同一封面，
+  哈希天然相同，换歌不重算；换封面/换文件自动失效。
+"""
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import threading
+import time
+from typing import Dict, Optional
+
+from . import ffbin
+from .config import CACHE_DIR
+from .ffmpeg import execute
+from .library import DB_FILE
+from .meta import cover_bytes
+
+FX_DIR = os.path.join(CACHE_DIR, "coverfx")
+try:
+    os.makedirs(FX_DIR, exist_ok=True)
+except Exception:
+    pass
+EFFECT_VER = "fx1"          # 渲染参数版本：改参数就换这个，旧缓存自动失效
+MIN_PX, MAX_PX = 240, 1440
+DEFAULT_PX = 720
+CACHE_LIMIT_BYTES = 300 * 1024 * 1024
+LOCK = threading.Lock()
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cover_fx (
+    cover_hash   TEXT NOT NULL,
+    effect_ver   TEXT NOT NULL,
+    album_key    TEXT DEFAULT '',
+    mode         TEXT NOT NULL,
+    params       TEXT DEFAULT '{}',
+    subject      TEXT DEFAULT '',
+    bg           TEXT DEFAULT '',
+    natural_score REAL DEFAULT 0,
+    width        INTEGER DEFAULT 0,
+    height       INTEGER DEFAULT 0,
+    bytes        INTEGER DEFAULT 0,
+    status       INTEGER DEFAULT 0,
+    last_used    REAL DEFAULT 0,
+    created_at   REAL DEFAULT 0,
+    PRIMARY KEY (cover_hash, effect_ver)
+);
+CREATE INDEX IF NOT EXISTS idx_cover_fx_album ON cover_fx(album_key);
+CREATE INDEX IF NOT EXISTS idx_cover_fx_used ON cover_fx(last_used);
+CREATE TABLE IF NOT EXISTS cover_fx_skip (
+    album_key  TEXT PRIMARY KEY,
+    created_at REAL NOT NULL
+);
+"""
+
+
+def _conn():
+    os.makedirs(os.path.dirname(DB_FILE) or '.', exist_ok=True)
+    c = sqlite3.connect(DB_FILE, timeout=5)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript(_SCHEMA)
+    return c
+
+
+def _clamp_px(v) -> int:
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return DEFAULT_PX
+    return max(MIN_PX, min(MAX_PX, v))
+
+
+def _asset_path(h: str, name: str) -> str:
+    return os.path.join(FX_DIR, h[:2], h, name)
+
+
+def _url_for(h: str, name: str) -> str:
+    # 静态缓存目录由 coverfx_api 挂载到 /coverfx
+    return f"/coverfx/{h[:2]}/{h}/{name}"
+
+
+def _skiplist(c) -> set:
+    return {r[0] for r in c.execute("SELECT album_key FROM cover_fx_skip")}
+
+
+def _stat_bytes(raw: bytes):
+    """16×16 RGB 统计：唯一色数 / 平均饱和度 / 相邻像素差（边缘密度）/ 平均亮度。
+
+    不引入 numpy 或 PIL：ffmpeg 缩到 16×16 rawvideo，768 字节，纯 Python 够用。
+    """
+    if len(raw) < 16 * 16 * 3:
+        return None
+    px = [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, 768, 3)]
+    quant = {(r >> 4, g >> 4, b >> 4) for r, g, b in px}
+    sat = sum((max(p) - min(p)) for p in px) / (255.0 * len(px))
+    lum = sum((r * 299 + g * 587 + b * 114) / 1000.0 for r, g, b in px) / len(px) / 255.0
+    edge = 0
+    n = 0
+    for y in range(16):
+        for x in range(15):
+            a = px[y * 16 + x]
+            b = px[y * 16 + x + 1]
+            edge += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+            n += 1
+    for y in range(15):
+        for x in range(16):
+            a = px[y * 16 + x]
+            b = px[(y + 1) * 16 + x]
+            edge += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+            n += 1
+    edge = edge / (n * 3.0) if n else 0
+    return {"colors": len(quant), "sat": sat, "edge": edge, "lum": lum}
+
+
+def _classify(st: Dict) -> Dict:
+    """启发式：平面设计图（少颜色 / 低边缘 / 高饱和色块）vs 照片。
+
+    返回 mode + natural_score + 依据。这里的阈值来自经验，后续接模型后
+    只替换这一段的打分来源，输出契约不变。
+    """
+    if not st:
+        return {"mode": "none", "score": 0.0, "why": "probe_failed"}
+    c, sat, edge = st["colors"], st["sat"], st["edge"]
+    # 平面图形：量化后颜色很少，或者边缘极弱、几乎无纹理
+    if c <= 40 or edge < 10:
+        score = 0.1
+    elif c >= 160 and edge >= 32:
+        score = 0.85
+    else:
+        score = min(0.9, max(0.1, (c / 220.0) * 0.6 + (edge / 60.0) * 0.4))
+    mode = "parallax" if score >= 0.5 else "breath"
+    return {"mode": mode, "score": round(score, 3),
+            "why": f"colors={c} edge={edge:.1f} sat={sat:.2f}"}
+
+
+def _params_for(mode: str, st: Optional[Dict]) -> Dict:
+    """动画参数：周期、幅度、背景放大、光效强度。周期单位秒。"""
+    if mode == "parallax":
+        return {"amp": 7, "period": 13, "scale": 1.06, "light": 0.10, "blur": 18}
+    if mode == "breath":
+        return {"amp": 2.5, "period": 10, "scale": 1.10, "light": 0.16, "blur": 22}
+    return {}
+
+
+def _ffmpeg_scale(src: str, dst: str, max_px: int, blur: int = 0) -> bool:
+    """长边缩到 max_px，短边等比；可选高斯模糊。输出 jpg。"""
+    vf = f"scale='min({max_px},iw)':-2"
+    if blur:
+        vf += f",gblur=sigma={blur}"
+    cmd = ffbin.cmd('-y', '-i', src, '-an', '-vframes', '1', '-vf', vf,
+                    '-q:v', '4', dst)
+    ok, err = execute(cmd, timeout=30)
+    return ok and os.path.exists(dst) and os.path.getsize(dst) > 0
+
+
+def _probe_raw(src: str) -> Optional[bytes]:
+    cmd = ffbin.cmd('-v', 'error', '-i', src, '-vf', 'scale=16:16',
+                    '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1')
+    try:
+        import subprocess
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=20, env=ffbin.ENV)
+        if r.returncode == 0:
+            return r.stdout
+    except Exception:
+        pass
+    return None
+
+
+def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
+           peek: bool = False) -> Dict:
+    """取（或生成）某首歌封面的动效数据。同步，调用方放线程池。"""
+    max_px = _clamp_px(max_px)
+    got = cover_bytes(path)
+    if not got:
+        return {"ok": False, "error": "no_cover", "mode": "none"}
+    data, mime = got
+    h = hashlib.md5(data).hexdigest()
+    album = (album or '').strip()
+
+    with LOCK:
+        c = _conn()
+        try:
+            if album and album in _skiplist(c):
+                return {"ok": True, "hash": h, "mode": "none", "skipped": True,
+                        "album": album, "params": {}}
+            row = c.execute(
+                "SELECT mode, params, subject, bg, natural_score, width, height "
+                "FROM cover_fx WHERE cover_hash=? AND effect_ver=?", (h, ver)).fetchone()
+            if row and row[2] and os.path.exists(row[2]):
+                c.execute("UPDATE cover_fx SET last_used=? WHERE cover_hash=? AND effect_ver=?",
+                          (time.time(), h, ver))
+                c.commit()
+                return {"ok": True, "hash": h, "mode": row[0], "params": json.loads(row[1] or '{}'),
+                        "subject": _url_for(h, 'subject.jpg'),
+                        "bg": _url_for(h, 'bg.jpg') if row[3] and os.path.exists(row[3]) else '',
+                        "score": row[4], "width": row[5], "height": row[6],
+                        "album": album, "cached": True, "max_px": max_px}
+        finally:
+            c.close()
+
+    if peek:
+        # 只查不生成：切换歌曲时先看有没有现成结果，没有就保持静态封面
+        return {"ok": True, "hash": h, "mode": "none", "params": {},
+                "album": album, "cached": False, "peek": True, "max_px": max_px}
+
+    # 未命中：落原图 → 统计 → 分类 → 生成资产
+    folder = os.path.dirname(_asset_path(h, 'subject.jpg'))
+    os.makedirs(folder, exist_ok=True)
+    src = os.path.join(folder, '.src')
+    with open(src, 'wb') as f:
+        f.write(data)
+
+    st = None
+    if ffbin.available():
+        raw = _probe_raw(src)
+        st = _stat_bytes(raw) if raw else None
+
+    cls = _classify(st)
+    mode = cls["mode"]
+    params = _params_for(mode, st)
+    subject_p = _asset_path(h, 'subject.jpg')
+    bg_p = _asset_path(h, 'bg.jpg')
+    ok_subject = False
+    ok_bg = False
+
+    if ffbin.available():
+        ok_subject = _ffmpeg_scale(src, subject_p, max_px, 0)
+        ok_bg = _ffmpeg_scale(src, bg_p, 96, 5)
+    if not ok_subject:
+        # 无 ffmpeg：直接复用原图（前端会用 CSS 限制显示尺寸）
+        shutil.copyfile(src, subject_p)
+        ok_subject = os.path.exists(subject_p)
+    try:
+        os.remove(src)
+    except Exception:
+        pass
+
+    w = hgt = 0
+    total = 0
+    for p in (subject_p, bg_p):
+        if os.path.exists(p):
+            total += os.path.getsize(p)
+    if ok_subject:
+        try:
+            from struct import unpack
+            with open(subject_p, 'rb') as f:
+                head = f.read(2)
+            if head == b'\xff\xd8':
+                # 交给浏览器解码后回报真实尺寸；这里先记 0，前端会用 naturalWidth 覆盖
+                w = hgt = 0
+        except Exception:
+            pass
+
+    with LOCK:
+        c = _conn()
+        try:
+            now = time.time()
+            c.execute(
+                "INSERT INTO cover_fx (cover_hash, effect_ver, album_key, mode, params, subject, bg,"
+                " natural_score, width, height, bytes, status, last_used, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(cover_hash, effect_ver) DO UPDATE SET"
+                " album_key=excluded.album_key, mode=excluded.mode, params=excluded.params,"
+                " subject=excluded.subject, bg=excluded.bg, natural_score=excluded.natural_score,"
+                " bytes=excluded.bytes, status=0, last_used=excluded.last_used",
+                (h, ver, album, mode, json.dumps(params, ensure_ascii=False),
+                 subject_p, bg_p if ok_bg else '', cls["score"], w, hgt, total, 0, now, now))
+            c.commit()
+        finally:
+            c.close()
+
+    return {"ok": True, "hash": h, "mode": mode, "params": params,
+            "subject": _url_for(h, 'subject.jpg'), "bg": _url_for(h, 'bg.jpg') if ok_bg else '',
+            "score": cls["score"], "why": cls.get("why", ''), "album": album,
+            "width": w, "height": hgt, "cached": False, "max_px": max_px}
+
+
+def stats() -> Dict:
+    with LOCK:
+        c = _conn()
+        try:
+            n, total, ok_n = 0, 0, 0
+            for mode, sz, st in c.execute("SELECT mode, bytes, status FROM cover_fx"):
+                n += 1
+                total += sz or 0
+                if mode != 'none':
+                    ok_n += 1
+            skipped = c.execute("SELECT COUNT(*) FROM cover_fx_skip").fetchone()[0]
+            return {"ok": True, "rows": n, "active": ok_n, "bytes": total,
+                    "mb": round(total / 1048576.0, 1), "skipped_albums": skipped,
+                    "limit_mb": CACHE_LIMIT_BYTES // 1048576}
+        finally:
+            c.close()
+
+
+def clear(scope: str = 'all', album: str = '', cover_hash: str = '') -> Dict:
+    """清除缓存。all=全部；album=某专辑；hash=单张封面。"""
+    scope = (scope or 'all').lower()
+    removed = 0
+    with LOCK:
+        c = _conn()
+        try:
+            if scope == 'hash' and cover_hash:
+                rows = c.execute("SELECT cover_hash FROM cover_fx WHERE cover_hash=?",
+                                 (cover_hash,)).fetchall()
+                c.execute("DELETE FROM cover_fx WHERE cover_hash=?", (cover_hash,))
+            elif scope == 'album' and album:
+                rows = c.execute("SELECT cover_hash FROM cover_fx WHERE album_key=?",
+                                 (album,)).fetchall()
+                c.execute("DELETE FROM cover_fx WHERE album_key=?", (album,))
+            else:
+                rows = c.execute("SELECT cover_hash FROM cover_fx").fetchall()
+                c.execute("DELETE FROM cover_fx")
+                c.execute("DELETE FROM cover_fx_skip")
+            c.commit()
+            for (h,) in rows:
+                d = os.path.join(FX_DIR, h[:2], h)
+                try:
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed += 1
+                except Exception:
+                    pass
+            if scope == 'all':
+                try:
+                    shutil.rmtree(FX_DIR, ignore_errors=True)
+                except Exception:
+                    pass
+        finally:
+            c.close()
+    return {"ok": True, "removed": removed, "scope": scope}
+
+
+def mark_skip(album: str, skip: bool = True) -> Dict:
+    album = (album or '').strip()
+    if not album:
+        return {"ok": False, "error": "album required"}
+    with LOCK:
+        c = _conn()
+        try:
+            if skip:
+                c.execute("INSERT OR REPLACE INTO cover_fx_skip (album_key, created_at) VALUES (?,?)",
+                          (album, time.time()))
+            else:
+                c.execute("DELETE FROM cover_fx_skip WHERE album_key=?", (album,))
+            c.commit()
+        finally:
+            c.close()
+    return {"ok": True, "album": album, "skip": bool(skip)}
+
+
+def prune(limit_bytes: int = CACHE_LIMIT_BYTES) -> Dict:
+    """按 last_used 淘汰，直到总字节低于上限。"""
+    with LOCK:
+        c = _conn()
+        try:
+            total = c.execute("SELECT COALESCE(SUM(bytes),0) FROM cover_fx").fetchone()[0]
+            if total <= limit_bytes:
+                return {"ok": True, "removed": 0, "bytes": total}
+            rows = c.execute("SELECT cover_hash, bytes FROM cover_fx ORDER BY last_used ASC").fetchall()
+            removed = 0
+            for h, sz in rows:
+                if total <= limit_bytes:
+                    break
+                c.execute("DELETE FROM cover_fx WHERE cover_hash=?", (h,))
+                total -= (sz or 0)
+                removed += 1
+                shutil.rmtree(os.path.join(FX_DIR, h[:2], h), ignore_errors=True)
+            c.commit()
+            return {"ok": True, "removed": removed, "bytes": total}
+        finally:
+            c.close()

@@ -1,0 +1,124 @@
+/* 封面动效前端验收（jsdom，不做截图）
+ *   node coverfx_ui_test.mjs
+ * 需要服务在 127.0.0.1:8000；接口用 fetch 桩，不真的跑生成。
+ *
+ * 覆盖：
+ *  1) 默认关闭：不请求、不加动效类
+ *  2) 开启后切歌：peek 命中即渲染（pfx-on）
+ *  3) 暂停立即停帧（pfx-pause），恢复不重建
+ *  4) 用户刚操作过 → 空闲调度不预计算
+ *  5) 静默 60s 后 → 预计算下一首（发 peek）
+ *  6) 计算上限设置被钳制在 240~1440
+ *  7) 关闭开关立刻移除动效层
+ */
+import { JSDOM } from 'jsdom';
+
+const BASE = process.env.AC2_BASE || 'http://127.0.0.1:8000';
+const results = [];
+const check = (name, ok, extra = '') => results.push([ok ? 'OK  ' : 'FAIL', name, extra]);
+const calls = [];
+
+const dom = await JSDOM.fromURL(BASE + '/', {
+  resources: 'usable', runScripts: 'dangerously', pretendToBeVisual: true,
+  beforeParse(window) {
+    window.matchMedia = window.matchMedia || (q => ({matches: false, media: q, addEventListener() {}, removeEventListener() {}}));
+    window.IntersectionObserver = class { constructor(cb) { this.cb = cb; } observe() {} unobserve() {} disconnect() {} };
+    window.EventSource = class { constructor() { this.readyState = 0; } close() {} addEventListener() {} };
+    window.fetch = async (u, o) => {
+      const url = String(u).startsWith('http') ? String(u) : BASE + String(u);
+      calls.push(url);
+      if (url.includes('/api/coverfx/stats')) {
+        return {ok: true, status: 200, json: async () => ({ok: true, rows: 1, active: 1, mb: 1.2, limit_mb: 300, skipped_albums: 0})};
+      }
+      if (url.includes('/api/coverfx/get')) {
+        const peek = url.includes('peek=1');
+        return {ok: true, status: 200, json: async () => ({
+          ok: true, hash: 'aa', mode: 'parallax',
+          params: {amp: 4, period: 12, scale: 1.06, light: 0.1, blur: 16},
+          subject: '/coverfx/aa/subject.jpg', bg: '/coverfx/aa/bg.jpg',
+          cached: peek, peek
+        })};
+      }
+      return fetch(url, o);
+    };
+    window.HTMLCanvasElement.prototype.getContext = function () {
+      return {createLinearGradient: () => ({addColorStop() {}}), beginPath() {}, moveTo() {}, lineTo() {},
+        closePath() {}, fill() {}, stroke() {}, clearRect() {}, fillRect() {},
+        measureText: () => ({width: 10}), fillText() {}, fillStyle: '', strokeStyle: ''};
+    };
+    window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/png;base64,AAAA';
+    window.alert = () => {}; window.confirm = () => true;
+    window.HTMLMediaElement.prototype.play = () => Promise.resolve();
+    window.HTMLMediaElement.prototype.pause = () => {};
+    window.HTMLMediaElement.prototype.load = () => {};
+  },
+});
+await new Promise(r => dom.window.document.readyState === 'complete' ? r() : dom.window.addEventListener('load', r));
+const w = dom.window, d = w.document;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+await sleep(1500);
+
+const CoverFx = w.eval('CoverFx');
+check('CoverFx 已挂载', !!CoverFx);
+
+const bg = d.getElementById('pf-bg');
+const panel = d.getElementById('play-float');
+panel.classList.remove('hidden');
+
+/* 1) 默认关闭 */
+CoverFx.setOptions({on: false});
+check('默认关闭', CoverFx.config.on === false, JSON.stringify(CoverFx.config));
+calls.length = 0;
+await CoverFx.setTrack('/x/a.flac', 'A');
+await sleep(120);
+check('关闭时不发请求', calls.length === 0, calls.join(','));
+check('关闭时无动效层', !bg.classList.contains('pfx-on'));
+
+/* 2) 开启 + 命中即渲染 */
+CoverFx.setOptions({on: true});
+calls.length = 0;
+await CoverFx.setTrack('/x/a.flac', 'A');
+await sleep(200);
+check('开启后发 peek', calls.some(u => u.includes('peek=1')), calls.join(','));
+check('命中即加 pfx-on', bg.classList.contains('pfx-on'), bg.className);
+check('模式为 parallax', bg.dataset.pfxMode === 'parallax', bg.dataset.pfxMode || '');
+check('主体层有背景图', (bg.querySelector('.pfx-sub') || {}).style.backgroundImage.includes('/coverfx/aa/subject.jpg'));
+check('周期写入 CSS 变量', bg.style.getPropertyValue('--pfx-period') === '12s', bg.style.getPropertyValue('--pfx-period'));
+
+/* 3) 播放状态 → 暂停 */
+CoverFx.setPlaying(true);
+check('播放中不暂停', !bg.classList.contains('pfx-pause'));
+CoverFx.setPlaying(false);
+check('暂停立即停帧', bg.classList.contains('pfx-pause'));
+
+/* 4) 用户刚操作过，空闲调度不预计算 */
+CoverFx.setPlaying(true);
+CoverFx.setNext('/x/next.flac');
+CoverFx.userTouched();
+calls.length = 0;
+await CoverFx._tickOnce();
+await sleep(120);
+check('刚操作过不预计算', !calls.some(u => u.includes('next.flac')), calls.join(','));
+
+/* 5) 静默 60s 后预计算下一首 */
+w.eval('window.__t0 = Date.now(); Date.now = () => window.__t0 + 61000;');
+calls.length = 0;
+await CoverFx._tickOnce();
+await sleep(150);
+check('静默 60s 后请求下一首', calls.some(u => u.includes('next.flac')), calls.join(','));
+
+/* 6) 分辨率上限钳制 */
+check('上限 >1440 被钳制', CoverFx.setOptions({maxPx: 99999}).maxPx === 1440);
+check('上限 <240 被钳制', CoverFx.setOptions({maxPx: 10}).maxPx === 240);
+CoverFx.setOptions({maxPx: 720});
+
+/* 7) 关闭开关立刻移除动效 */
+CoverFx.setOptions({on: false});
+await sleep(60);
+check('关闭后移除动效层', !bg.classList.contains('pfx-on'), bg.className);
+
+const ok = results.filter(r => r[0] === 'OK  ').length;
+for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
+console.log('-----------------------------------------');
+console.log('RESULT: ' + (ok === results.length ? 'PASS' : 'FAIL') + ' (pass=' + ok + ' fail=' + (results.length - ok) + ')');
+process.exit(ok === results.length ? 0 : 1);

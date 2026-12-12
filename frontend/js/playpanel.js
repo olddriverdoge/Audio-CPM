@@ -192,6 +192,16 @@ function createPlayPanel() {
         coverBox.classList.remove('on');
         coverImg.src = coverSrc;
         setCoverBackground(coverSrc);
+        /* 动态封面：切歌先 peek 缓存（命中即出，未命中保持静态，不在这里算） */
+        if (typeof CoverFx !== 'undefined') {
+          CoverFx.setTrack(p, m.album || '');
+          /* 队列里的下一首：60s 空闲后预计算它，切过去直接有动效 */
+          try {
+            const list = (typeof App !== 'undefined' && App.playbackQueueList) ? App.playbackQueueList() : [];
+            const i = list.findIndex(x => x && (x.path === p || String(x.path).replace(/^local:/, '') === stripUri(p)));
+            CoverFx.setNext(i >= 0 && i + 1 < list.length ? String(list[i + 1].path).replace(/^local:/, '') : '');
+          } catch (_) { CoverFx.setNext(''); }
+        }
       }
     } else {
       coverPath = '';
@@ -200,6 +210,7 @@ function createPlayPanel() {
       coverImg.removeAttribute('src');
       coverBox.classList.remove('on');
       setCoverBackground('');
+      if (typeof CoverFx !== 'undefined') CoverFx.setTrack('', '');
     }
   }
 
@@ -554,6 +565,8 @@ function createPlayPanel() {
     if (playing && !lastPlaying) armIdleTimer();
     if (!playing) { clearIdleTimer(); if (idleDimmed) wakeFromIdle(); }
     lastPlaying = playing;
+    /* 动效跟随播放状态：暂停/停止立即停帧，恢复从当前相位继续 */
+    if (typeof CoverFx !== 'undefined') CoverFx.setPlaying(playing);
   }
 
   coverImg.addEventListener('load', () => {
@@ -601,6 +614,7 @@ function createPlayPanel() {
   }
 
   playBtn.addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     // 播放管理第一次打开时不一定已经选中过文件。以前这里直接 Player.toggle()，
     // cur 为空会立即 return，看起来就是“点播放没反应”。
     if (!Player.current) {
@@ -611,8 +625,14 @@ function createPlayPanel() {
     }
     Player.toggle();
   });
-  document.getElementById('pf-prev').addEventListener('click', () => { if (App.playPrev) App.playPrev({quiet: true}); });
-  document.getElementById('pf-next').addEventListener('click', () => { if (App.playNext) App.playNext(false, {quiet: true}); });
+  document.getElementById('pf-prev').addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
+    if (App.playPrev) App.playPrev({quiet: true});
+  });
+  document.getElementById('pf-next').addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
+    if (App.playNext) App.playNext(false, {quiet: true});
+  });
   document.getElementById('pf-stop').addEventListener('click', () => {
     try { Player.close(); } catch (_) {}
     queueView = 'browse';
@@ -627,12 +647,14 @@ function createPlayPanel() {
 
   seek.addEventListener('input', () => {
     seeking = true;
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     const d = Player.duration();
     curEl.textContent = fmt(Number(seek.value));
     seek.max = String(d || 0);
   });
   const commitSeek = () => {
     if (!seeking) return;
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     seeking = false;
     const d = Player.duration();
     if (d > 0) Player.seekSec(Number(seek.value));

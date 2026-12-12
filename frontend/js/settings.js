@@ -53,8 +53,66 @@ const Settings = (() => {
         hint('列表字号已切换：' + (Typography.LABELS[den.value] || den.value));
       };
     }
-    const langLink = document.getElementById('lang-hint-open');
-    if (langLink) {
+    /* ---------------- 封面动效 ---------------- */
+    if (typeof CoverFx !== 'undefined') {
+      const on = document.getElementById('fx-on');
+      const tier = document.getElementById('fx-tier');
+      const maxPx = document.getElementById('fx-max');
+      const status = document.getElementById('fx-status');
+      const badge = document.getElementById('fx-badge');
+      const paintFx = () => {
+        const o = CoverFx.options();
+        if (on) on.checked = !!o.on;
+        if (tier) tier.value = o.tier || 'standard';
+        if (maxPx) maxPx.value = String(o.maxPx || 720);
+        if (badge) badge.textContent = o.on ? '已开启' : '默认关闭';
+      };
+      const refreshStats = async () => {
+        const st = await CoverFx.stats();
+        if (!status) return;
+        if (!st) { status.textContent = '统计读取失败'; return; }
+        status.textContent = (CoverFx.options().on ? '已开启' : '默认关闭') +
+          ' · 已缓存 ' + (st.active || 0) + ' 张 / ' + (st.mb || 0) + 'MB' +
+          ' · 上限 ' + (st.limit_mb || 300) + 'MB' +
+          (st.skipped_albums ? ' · ' + st.skipped_albums + ' 张专辑已标记不动效' : '');
+      };
+      paintFx();
+      refreshStats();
+      if (on) on.onchange = () => {
+        CoverFx.setOptions({on: !!on.checked});
+        paintFx(); refreshStats();
+        hint(on.checked ? '动态封面已开启：只在播放中且界面可见时运行' : '动态封面已关闭');
+      };
+      if (tier) tier.onchange = () => { CoverFx.setOptions({tier: tier.value}); paintFx(); };
+      if (maxPx) maxPx.onchange = () => {
+        CoverFx.setOptions({maxPx: parseInt(maxPx.value, 10) || 720});
+        hint('超过 ' + maxPx.value + 'px 的封面会先降采样再计算');
+        paintFx();
+      };
+      const cp = document.getElementById('fx-compute');
+      if (cp) cp.onclick = async () => {
+        hint('正在计算当前封面…');
+        const d = await CoverFx.force();
+        hint(d && d.ok && d.mode !== 'none' ? '已生成动效：' + d.mode : '当前曲目没有可用封面');
+        refreshStats();
+      };
+      const sk = document.getElementById('fx-skip');
+      if (sk) sk.onclick = async () => {
+        const album = (Player && Player.meta && Player.meta.album) || '';
+        if (!album) { hint('当前曲目没有专辑标签'); return; }
+        await CoverFx.skipAlbum(album, true);
+        hint('已标记《' + album + '》不动效');
+        refreshStats();
+      };
+      const cl = document.getElementById('fx-clear');
+      if (cl) cl.onclick = async () => {
+        await CoverFx.clearCache('all');
+        hint('动效缓存已清除');
+        refreshStats();
+      };
+    }
+
+    const langLink = document.getElementById('lang-hint-open');    if (langLink) {
       langLink.addEventListener('click', e => {
         const b = window.AudioCpmNative;
         if (!b || typeof b.openExternalUrl !== 'function') return;
