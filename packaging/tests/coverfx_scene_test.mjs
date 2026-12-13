@@ -446,6 +446,61 @@ check('自定义元素按 tint 渲染出暖色（明显多于未染色）',
   `tint=${customRender.warm} plain=${customRender.plain}`);
 
 
+/* 微光层（shimmer）：从封面自身高光长出点/线羽化层，不依赖光场与元素也能自己动 */
+const shim = await p.evaluate(async () => {
+  // 合成一张"深底 + 若干亮散景点 + 一条亮边"的封面，避免依赖外部图片
+  const make = () => {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0b1018'; g.fillRect(0, 0, 512, 512);
+    const cols = ['#ffcf6a', '#ff8fb0', '#6fe3ff', '#fff2c8'];
+    for (let i = 0; i < 26; i++) {
+      const x = 30 + (i * 97) % 452, y = 40 + (i * 143) % 432, r = 10 + (i % 5) * 6;
+      const rg = g.createRadialGradient(x, y, 0, x, y, r);
+      rg.addColorStop(0, cols[i % 4]); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
+    }
+    g.strokeStyle = '#ffd9a0'; g.lineWidth = 3;
+    g.beginPath(); g.arc(256, 256, 150, 0.4, 3.6); g.stroke();
+    return c.toDataURL('image/jpeg', 0.92);
+  };
+  const url = make();
+  const sc = {v: '1.3', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'ground', type: 'base', src: url, text_boxes: [],
+              params: {shimmer: 0.62},
+              bindings: {light_x: '0.5', light_y: '0.5', relight: '0', spec_amt: '0',
+                         shadow_bass: '0', glint_high: '0', glint_onset: '0',
+                         subject_breath: '0', shimmer: '0.62'}}],
+    pool: []};
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  await r.load(sc, url, {seed: 5, shimmer: true});
+  const info = Scene2D.shimmerOf(r);
+  r.setAudio({bass: 0.3, mid: 0.3, high: 0.3, onset: 0.1});
+  const grab = (t) => { r.drawAt(t); return r.ctx.getImageData(0, 0, 720, 720).data; };
+  const diff = (a, b) => {
+    let s = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) { s += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]); n += 3; }
+    return s / n;
+  };
+  const d0 = grab(0);
+  const d1 = grab(5.5);
+  const moving = diff(d0, d1);
+  r.setShimmer(false);
+  const s0 = grab(0), s1 = grab(5.5);
+  const frozen = diff(s0, s1);
+  r.setShimmer(true);
+  const back = diff(grab(0), grab(5.5));
+  return {info, moving, frozen, back};
+});
+check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.layers === 3 && shim.info.glints >= 8,
+  JSON.stringify(shim.info));
+check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 1.2, 'diff=' + shim.moving.toFixed(2));
+check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,
+  `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
+check('微光层：再打开能恢复运动', shim.back > 1.2, 'diff=' + shim.back.toFixed(2));
+
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 

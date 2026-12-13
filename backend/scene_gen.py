@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.2"
+SCENE_VER = "1.3"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -93,6 +93,18 @@ RECIPES = {
         {"role": "atmosphere", "element": "smoke", "count": "low", "motion": "rise",
          "region": [0.05, 0.20, 0.95, 0.95], "color": [0.86, 0.84, 0.82], "audio": "low",
          "size_mul": 1.3},
+    ],
+    # 花/绽放（深底特写 + 暖金散景）：花瓣下落 + 金火星 + 浮尘，粉与金对撞
+    "bloom": [
+        {"role": "foreground", "element": "petal", "count": "low", "motion": "fall",
+         "region": [0.0, -0.04, 1.0, 1.0], "color": [1.0, 0.80, 0.86], "audio": "mid",
+         "size_mul": 1.1},
+        {"role": "ambient", "element": "spark", "count": "mid", "motion": "rise",
+         "region": [0.04, 0.30, 0.96, 1.0], "color": [1.0, 0.84, 0.44], "audio": "onset",
+         "size_mul": 0.8},
+        {"role": "atmosphere", "element": "pollen", "count": "mid", "motion": "drift",
+         "region": [0.02, 0.10, 0.98, 0.95], "color": [1.0, 0.95, 0.78], "audio": "high",
+         "size_mul": 0.85},
     ],
     # 人物/机甲：尘、花瓣、雾，克制
     "character": [
@@ -185,6 +197,26 @@ POOL = {
         {"element": "ember", "count": "low", "motion": "rise",
          "region": [0.15, 0.50, 0.85, 1.0], "color": [1.0, 0.66, 0.30], "audio": "onset"},
     ],
+    "bloom": [
+        {"element": "feather", "count": "low", "motion": "fall",
+         "region": [0.0, 0.02, 1.0, 1.0], "color": [1.0, 0.92, 0.94], "audio": "mid"},
+        {"element": "ember", "count": "low", "motion": "rise",
+         "region": [0.10, 0.45, 0.90, 1.0], "color": [1.0, 0.74, 0.40], "audio": "onset"},
+        {"element": "bubble", "count": "low", "motion": "rise",
+         "region": [0.05, 0.40, 0.95, 1.0], "color": [0.82, 0.96, 1.0], "audio": "high",
+         "size_mul": 0.9},
+        {"element": "dust", "count": "mid", "motion": "drift",
+         "region": [0.0, 0.05, 1.0, 0.95], "color": [1.0, 0.96, 0.86], "audio": "high"},
+        {"element": "moth", "count": "low", "motion": "wander",
+         "region": [0.05, 0.25, 0.95, 0.85], "color": [1.0, 0.94, 0.84], "audio": "mid"},
+        {"element": "star", "count": "low", "motion": "wander",
+         "region": [0.02, 0.02, 0.98, 0.45], "color": [1.0, 0.96, 0.90], "audio": "high",
+         "size_mul": 0.6},
+        {"element": "petal", "count": "low", "motion": "fall",
+         "region": [0.0, -0.05, 1.0, 1.0], "color": [1.0, 0.84, 0.90], "audio": "mid"},
+        {"element": "smoke", "count": "low", "motion": "rise",
+         "region": [0.0, 0.55, 1.0, 1.0], "color": [0.90, 0.88, 0.92], "audio": "low"},
+    ],
     "character": [
         {"element": "ember", "count": "low", "motion": "rise",
          "region": [0.15, 0.55, 0.85, 1.0], "color": [1.0, 0.80, 0.52], "audio": "onset"},
@@ -230,9 +262,11 @@ def _ffmpeg_pixels(path: str, w: int, h: int, gray: bool = False) -> Optional[by
         return None
 
 
-def detect_text_boxes(path: str, w: int = 128, h: int = 128) -> List[List[float]]:
-    """启发式文字框：高亮 + 局部高对比 + 位于下三分之一或顶部条带。
+def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]]:
+    """启发式文字框：高亮 + 局部高对比 → 连通块 → 同基线合并成行。
 
+    合并这一步是为了抓住"大字距标题"：每个字母单独成块，不合并就只剩零碎笔画，
+    会被面积阈值全丢掉（LOTUS AWAKENINGS 这类封面就是这种情况）。
     返回归一化 [x0,y0,x1,y1]，y 向下。找不到返回 []。
     """
     raw = _ffmpeg_pixels(path, w, h, gray=True)
@@ -276,25 +310,59 @@ def detect_text_boxes(path: str, w: int = 128, h: int = 128) -> List[List[float]
                         if 0 <= nx < w and 0 <= ny < h and bright[ny][nx] and not seen[ny][nx]:
                             seen[ny][nx] = True
                             stack.append((nx, ny))
-            if n < 26:                        # 太小的噪点丢掉
+            if n < 12:                        # 太小的噪点丢掉（细笔画在缩略图上只有几个像素）
                 continue
             bx0, bx1 = min(xs), max(xs)
             by0, by1 = min(ys), max(ys)
-            bw = (bx1 - bx0) / w
-            bh = (by1 - by0) / h
-            if bw < 0.05 or bh < 0.010:
+            if bx1 - bx0 < 1 or by1 - by0 < 2:
                 continue
-            if bw > 0.80 and bh > 0.50:      # 过大，多半是背景块
-                continue
-            if bw * bh > 0.26:               # 单块占面积太大，是背景不是文字
-                continue
-            boxes.append([bx0 / w, by0 / h, (bx1 + 1) / w, (by1 + 1) / h])
+            boxes.append([bx0, by0, bx1 + 1, by1 + 1])
 
-    boxes.sort(key=lambda b: -(b[2] - b[0]) * (b[3] - b[1]))
-    boxes = boxes[:4]
-    pad = 0.008
+    # 同基线合并：高度相近、纵向重叠过半、横向间隙很小 → 视为同一行文字
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    merged = []
+    cnt = []                                   # 每行由几个笔画块合并而来
+    for b in boxes:
+        hh = b[3] - b[1]
+        drop = False
+        for mi, m in enumerate(merged):
+            mh = m[3] - m[1]
+            if min(hh, mh) < 0.55 * max(hh, mh):
+                continue                       # 字高差太多，不是一行
+            ov = min(b[3], m[3]) - max(b[1], m[1])
+            if ov < 0.45 * min(hh, mh):
+                continue                       # 纵向不重叠
+            gap = max(b[0], m[0]) - min(b[2], m[2])
+            if gap > 0.022 * w:                # 字距允许的横向空隙
+                continue
+            m[0] = min(m[0], b[0]); m[1] = min(m[1], b[1])
+            m[2] = max(m[2], b[2]); m[3] = max(m[3], b[3])
+            cnt[mi] += 1
+            drop = True
+            break
+        if not drop:
+            merged.append(list(b))
+            cnt.append(1)
+
+    out = []
+    for mi, b in enumerate(merged):
+        bw = (b[2] - b[0]) / w
+        bh = (b[3] - b[1]) / h
+        if bw < 0.10 or bh < 0.010 or bh > 0.22:
+            continue                          # 文字行是"宽而扁"的
+        if bw / max(bh, 1e-3) < 2.0:
+            continue                          # 方形块是散景/主体，不是文字行
+        if cnt[mi] < 3:
+            continue                          # 至少 3 个笔画块才像一行字
+        if bw * bh > 0.20:
+            continue
+        out.append([b[0] / w, b[1] / h, b[2] / w, b[3] / h])
+
+    out.sort(key=lambda b: -(b[2] - b[0]) * (b[3] - b[1]))
+    out = out[:4]
+    pad = 0.010
     return [[max(0.0, b[0] - pad), max(0.0, b[1] - pad),
-             min(1.0, b[2] + pad), min(1.0, b[3] + pad)] for b in boxes]
+             min(1.0, b[2] + pad), min(1.0, b[3] + pad)] for b in out]
 
 
 def _mean_rgb(path: str) -> tuple:
@@ -317,8 +385,11 @@ def colour_ratios(path: str, n: int = 32) -> Optional[Dict]:
     green = sum(1 for r, g, b in px if g > r * 1.08 and g > b * 1.08) / N
     blue = sum(1 for r, g, b in px if b > r * 1.05 and b > g * 1.01) / N
     warm = sum(1 for r, g, b in px if r > g * 1.12 and g > b * 1.02) / N
+    # 粉/品红（花瓣、霓虹）与金色（散景、金属）——用来把"深底花朵特写"从森林/夜景里分出来
+    rose = sum(1 for r, g, b in px if r > 140 and r > g * 1.28 and b > g * 1.02 and b > 90) / N
+    gold = sum(1 for r, g, b in px if r > 170 and g > 130 and b < g * 0.86) / N
     lums = [(0.299 * r + 0.587 * g + 0.114 * b) / 255.0 for r, g, b in px]
-    return {"green": green, "blue": blue, "warm": warm,
+    return {"green": green, "blue": blue, "warm": warm, "rose": rose, "gold": gold,
             "dark": sum(1 for l in lums if l < 0.28) / N,
             "bright": sum(1 for l in lums if l > 0.68) / N,
             "lum": sum(lums) / N}
@@ -333,7 +404,14 @@ def classify(mean_rgb: tuple, stats: Optional[Dict] = None,
     dark = rr.get("dark", 0.4)
     bright = rr.get("bright", 0.1)
     lum = rr.get("lum", 0.35)
+    rose = rr.get("rose", 0.0)
+    gold = rr.get("gold", 0.0)
 
+    # 深底花朵特写（粉/品红主体 + 金色散景）优先，否则会被 warm+dark 判成逆光森林
+    if rose > 0.02 and dark > 0.40 and green < 0.20:
+        return "bloom"
+    if gold > 0.06 and dark > 0.55 and green < 0.10 and blue < 0.20:
+        return "bloom"                        # 金调散景特写
     if green > 0.35 and blue > 0.18 and dark < 0.5:
         return "minimal"                      # 青绿平缓渐变，抽象封面
     if green > 0.25:
@@ -405,7 +483,9 @@ def build_scene(cover_path: str, stats: Optional[Dict] = None,
             # 幅度/镜面/暗面再叠音频，保证"随旋律起伏"和"一直在动"两件事同时成立
             "params": {"spot_k": 3.0, "relight": 0.34, "spec_amt": 0.07,
                        "shadow_bass": 0.16, "glint_high": 0.05,
-                       "glint_onset": 0.08, "subject_breath": 0.14},
+                       "glint_onset": 0.08, "subject_breath": 0.14,
+                       # 微光层：封面自身点状/线状高光的三层羽化漂移，独立于光场和元素
+                       "shimmer": 0.52},
             "bindings": {
                 "light_x": "0.5+0.31*sin(t*0.35)+0.05*sin(t*1.9)",
                 "light_y": "0.46+0.22*sin(t*0.27+1.2)+0.04*sin(t*1.4+0.7)",
@@ -415,6 +495,7 @@ def build_scene(cover_path: str, stats: Optional[Dict] = None,
                 "glint_onset": "0.04+0.14*a.onset",
                 "glint_high": "0.03+0.06*a.high",
                 "subject_breath": "0.12+0.16*a.mid+0.06*a.bass",
+                "shimmer": "0.34+0.18*a.high+0.14*a.mid+0.10*a.onset",
             },
         }]
         for i, s in enumerate(slots):

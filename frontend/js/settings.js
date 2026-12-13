@@ -58,6 +58,7 @@ const Settings = (() => {
       const on = document.getElementById('fx-on');
       const tier = document.getElementById('fx-tier');
       const maxPx = document.getElementById('fx-max');
+      const shimmer = document.getElementById('fx-shimmer');
       const status = document.getElementById('fx-status');
       const badge = document.getElementById('fx-badge');
       const paintFx = () => {
@@ -65,6 +66,7 @@ const Settings = (() => {
         if (on) on.checked = !!o.on;
         if (tier) tier.value = o.tier || 'standard';
         if (maxPx) maxPx.value = String(o.maxPx || 720);
+        if (shimmer) shimmer.checked = o.shimmer !== false;
         if (badge) badge.textContent = o.on ? '已开启' : '默认关闭';
       };
       const refreshStats = async (suffix) => {
@@ -85,6 +87,11 @@ const Settings = (() => {
         hint(on.checked ? '动态封面已开启：只在播放中且界面可见时运行' : '动态封面已关闭');
       };
       if (tier) tier.onchange = () => { CoverFx.setOptions({tier: tier.value}); paintFx(); };
+      if (shimmer) shimmer.onchange = () => {
+        CoverFx.setOptions({shimmer: !!shimmer.checked});
+        paintFx();
+        hint(shimmer.checked ? '微光层已开启：封面高光会自己流动闪烁' : '微光层已关闭：封面完全静止，只剩光场与元素');
+      };
       if (maxPx) maxPx.onchange = () => {
         CoverFx.setOptions({maxPx: parseInt(maxPx.value, 10) || 720});
         hint('超过 ' + maxPx.value + 'px 的封面会先降采样再计算');

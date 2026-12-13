@@ -183,6 +183,23 @@ CoverFx.setOptions({on: true});
 await sleep(400);
 check('同一首重新开启效果恢复', bg.classList.contains('pfx-on'), bg.className);
 
+/* ---------- 微光层开关（默认开，可关可回） ---------- */
+const shimEl = d.getElementById('fx-shimmer');
+check('设置页有微光层开关', !!shimEl);
+check('微光层默认开启', !!shimEl && shimEl.checked === true && CoverFx.options().shimmer !== false,
+  JSON.stringify(CoverFx.options()));
+if (shimEl) {
+  shimEl.checked = false;
+  shimEl.dispatchEvent(new w.Event('change', {bubbles: true}));
+  await sleep(30);
+  check('可关闭微光层并持久化', CoverFx.options().shimmer === false,
+    JSON.stringify(CoverFx.options()));
+  shimEl.checked = true;
+  shimEl.dispatchEvent(new w.Event('change', {bubbles: true}));
+  await sleep(30);
+  check('可重新开启微光层', CoverFx.options().shimmer === true);
+}
+
 /* ---------- 频谱/声谱默认收起 ---------- */
 const sfSec = d.getElementById('pf-sf-sec');
 check('频谱/声谱默认收起（不被自动展开）', !!sfSec && sfSec.classList.contains('collapsed'),

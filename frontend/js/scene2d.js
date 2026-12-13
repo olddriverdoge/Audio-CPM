@@ -444,6 +444,7 @@
     this._last = 0;
     this.bind = null;      // base.params.bindings 编译后的光照绑定
     this.shades = null;    // 8 个方向的光照烘焙（软光叠加）
+    this.shim = null;      // 封面自高光的三层羽化微光（点/线）
     this.light = {x: 0.5, y: 0.45};
   }
 
@@ -453,6 +454,7 @@
     if (!this.ok || !scene) return Promise.reject(new Error('no 2d ctx or scene'));
     this.scene = scene;
     this.seed = (opts.seed === undefined) ? 0 : (opts.seed >>> 0);
+    this.shimOn = opts.shimmer !== false;
     var build = (root.SceneRenderer && root.SceneRenderer.buildLayers) || null;
     var layers = build ? build(scene, this.seed) : (scene.layers || []);
     this.layers = layers.filter(function (l) { return l.type === 'particle'; });
@@ -473,6 +475,9 @@
           });
           self.shades = self._bakeShades(im, 256);
         } catch (e) { self.shades = null; }
+        try {
+          self.shim = self._bakeShimmer(im);
+        } catch (e) { self.shim = null; }
         res(self);
       };
       im.onerror = function () { rej(new Error('cover load failed')); };
@@ -553,6 +558,175 @@
     return out;
   };
 
+  /* 微光层（shimmer）：从封面自身的高对比度像素里"长"出可运动的点状/线状高光。
+     做法：亮度做高通 → 点状（散景光斑，高亮 + 局部高对比 + 有彩度）
+           与线状（叶片边缘、金属环、逆光轮廓，梯度大且偏亮）两张权重图，
+     再叠成远/中/近三层羽化图层。每层独立漂移、独立呼吸，叠加（lighter）回画面。
+     这样即使把光场和元素全关掉，封面本身也会自己闪、自己流动。 */
+  Scene2D.prototype._bakeShimmer = function (im) {
+    var RW = 320;
+    var c = document.createElement('canvas');
+    c.width = RW; c.height = RW;
+    var g = c.getContext('2d');
+    g.drawImage(im, 0, 0, RW, RW);
+    var d = g.getImageData(0, 0, RW, RW).data;
+    var N = RW * RW;
+    var lum = new Float32Array(N), r0 = new Float32Array(N),
+        g0 = new Float32Array(N), b0 = new Float32Array(N);
+    for (var i = 0, p = 0; i < d.length; i += 4, p++) {
+      r0[p] = d[i] / 255; g0[p] = d[i + 1] / 255; b0[p] = d[i + 2] / 255;
+      lum[p] = r0[p] * 0.299 + g0[p] * 0.587 + b0[p] * 0.114;
+    }
+    // 两遍 3x3 均值 → 低频底（用于算局部对比与梯度）。
+    // 注意别让 low 和 lum 指向同一个数组，否则 lc 恒为 0，点状权重会整片失效。
+    var low = new Float32Array(N), tmpB = new Float32Array(N), src = lum;
+    for (var pass = 0; pass < 2; pass++) {
+      for (var y = 0; y < RW; y++) {
+        for (var x = 0; x < RW; x++) {
+          var s = 0, n = 0;
+          for (var dy = -1; dy <= 1; dy++) {
+            var yy = y + dy; if (yy < 0 || yy >= RW) continue;
+            for (var dx = -1; dx <= 1; dx++) {
+              var xx = x + dx; if (xx < 0 || xx >= RW) continue;
+              s += src[yy * RW + xx]; n++;
+            }
+          }
+          tmpB[y * RW + x] = s / n;
+        }
+      }
+      low.set(tmpB);
+      src = low;
+      tmpB = new Float32Array(N);
+    }
+    var mag = new Float32Array(N);
+    for (var y2 = 0; y2 < RW; y2++) {
+      for (var x2 = 0; x2 < RW; x2++) {
+        var xl = low[y2 * RW + Math.max(0, x2 - 1)], xr = low[y2 * RW + Math.min(RW - 1, x2 + 1)];
+        var yu = low[Math.max(0, y2 - 1) * RW + x2], yd = low[Math.min(RW - 1, y2 + 1) * RW + x2];
+        mag[y2 * RW + x2] = Math.sqrt((xr - xl) * (xr - xl) + (yd - yu) * (yd - yu)) * 0.5;
+      }
+    }
+    // 点状 / 线状权重
+    var dot = new Float32Array(N), line = new Float32Array(N);
+    var sumR = 0, sumG = 0, sumB = 0, wsum = 0;
+    for (var q = 0; q < N; q++) {
+      var L = lum[q], lc = Math.abs(lum[q] - low[q]);
+      var mx = Math.max(r0[q], g0[q], b0[q]), mn = Math.min(r0[q], g0[q], b0[q]);
+      var sat = mx > 0.001 ? (mx - mn) / mx : 0;
+      var wd = smooth(0.30, 0.66, L) * smooth(0.010, 0.060, lc) * (0.55 + 0.45 * smooth(0.10, 0.45, sat));
+      var wl = smooth(0.040, 0.135, mag[q]) * (0.30 + 0.70 * smooth(0.12, 0.52, L));
+      dot[q] = wd; line[q] = wl;
+      var w = Math.max(wd, wl);
+      if (w > 0.35) { sumR += r0[q] * w; sumG += g0[q] * w; sumB += b0[q] * w; wsum += w; }
+    }
+    var palette = wsum > 0.5
+      ? [(sumR / wsum), (sumG / wsum), (sumB / wsum)] : [1, 1, 1];
+
+    // 远/中/近三层：权重配比与羽化半径不同 → 叠在一起有视差，不像一张贴图在平移
+    var plans = [
+      {wd: 0.60, wl: 0.22, blurPx: 1.4, gain: 0.62, amp: 0.0110, sp: 0.055, phase: 0.0},
+      {wd: 0.80, wl: 0.55, blurPx: 3.4, gain: 0.56, amp: 0.0200, sp: 0.083, phase: 2.1},
+      {wd: 0.40, wl: 0.90, blurPx: 6.5, gain: 0.48, amp: 0.0300, sp: 0.115, phase: 4.4}
+    ];
+    var out = [];
+    for (var k = 0; k < plans.length; k++) {
+      var pl = plans[k];
+      var cv = document.createElement('canvas');
+      cv.width = RW; cv.height = RW;
+      var cg = cv.getContext('2d');
+      var img = cg.createImageData(RW, RW);
+      var o = img.data;
+      var any = 0;
+      for (var q2 = 0, j = 0; q2 < N; q2++, j += 4) {
+        var w0 = dot[q2] * pl.wd + line[q2] * pl.wl;
+        if (w0 <= 0.004) { o[j + 3] = 0; continue; }
+        // 抬高对比：高光要"亮得起来"，否则整层叠上去只有一两个灰阶的变化
+        var a = Math.min(1, Math.pow(Math.min(1, w0), 0.68) * 1.85) * pl.gain;
+        // 颜色跟随封面本身：拉一点饱和度并抬亮度，才能在 lighter 下亮起来
+        var rr = r0[q2], gg = g0[q2], bb = b0[q2];
+        var lu = rr * 0.299 + gg * 0.587 + bb * 0.114;
+        rr = Math.min(1, 0.5 * lu + 1.15 * (rr - lu) + 0.14);
+        gg = Math.min(1, 0.5 * lu + 1.15 * (gg - lu) + 0.14);
+        bb = Math.min(1, 0.5 * lu + 1.15 * (bb - lu) + 0.14);
+        var sc2 = 1 / Math.max(rr, gg, bb, 0.18);
+        if (sc2 < 1) { rr *= sc2; gg *= sc2; bb *= sc2; }
+        o[j] = rr * 255; o[j + 1] = gg * 255; o[j + 2] = bb * 255; o[j + 3] = a * 255;
+        any += a;
+      }
+      cg.putImageData(img, 0, 0);
+      // 羽化：整层再模糊一次，边缘不会有硬块
+      try {
+        var tmpc = document.createElement('canvas');
+        tmpc.width = RW; tmpc.height = RW;
+        tmpc.getContext('2d').drawImage(cv, 0, 0);
+        cg.clearRect(0, 0, RW, RW);
+        cg.filter = 'blur(' + pl.blurPx + 'px)';
+        cg.drawImage(tmpc, 0, 0);
+        cg.filter = 'none';
+        // 模糊会摊薄峰值，补一次自叠加把亮度找回来（仍是同一条羽化边缘）
+        cg.globalCompositeOperation = 'lighter';
+        cg.globalAlpha = 0.85;
+        cg.drawImage(cv, 0, 0);
+        cg.globalAlpha = 1;
+        cg.globalCompositeOperation = 'source-over';
+      } catch (e) { /* 无 filter 时保留原样 */ }
+      out.push({c: cv, base: pl.gain, amp: pl.amp, sp: pl.sp, phase: pl.phase,
+                rot: 0.012 + 0.008 * k, pulse: 0.014 + 0.010 * k,
+                brSp: 0.19 + 0.11 * k, tw: 2.1 + 0.6 * k, density: any / N});
+    }
+
+    // 点状高光：把散景/灯点抽成一个个独立光点，各自漂移、各自闪——
+    // 只有这样"点"才看得出来在动；整层平移只会整体变亮，看不出闪。
+    var cand = [];
+    for (var y3 = 1; y3 < RW - 1; y3++) {
+      for (var x3 = 1; x3 < RW - 1; x3++) {
+        var q3 = y3 * RW + x3;
+        // 光点候选：散景本身就是"亮而平滑"的一块，所以亮度峰值也算，不能只看局部对比
+        var mxs = Math.max(r0[q3], g0[q3], b0[q3]), mns = Math.min(r0[q3], g0[q3], b0[q3]);
+        var sats = mxs > 0.001 ? (mxs - mns) / mxs : 0;
+        var w3 = Math.max(dot[q3] * 1.25, smooth(0.30, 0.68, lum[q3]) * (0.62 + 0.38 * sats));
+        if (w3 < 0.30) continue;
+        // 3x3 局部极大：只看亮度平台（散景中心），dot 只当加权
+        var lq = lum[q3];
+        if (lq < lum[q3 - 1] || lq < lum[q3 + 1] ||
+            lq < lum[q3 - RW] || lq < lum[q3 + RW]) continue;
+        cand.push([w3, x3, y3]);
+      }
+    }
+    cand.sort(function (a, b) { return b[0] - a[0]; });
+    var glints = [], taken = [];
+    for (var ci = 0; ci < cand.length && glints.length < 90; ci++) {
+      var cw = cand[ci], cx2 = cw[1], cy2 = cw[2], okc = true;
+      for (var gi = 0; gi < taken.length; gi++) {
+        var tdx = taken[gi][0] - cx2, tdy = taken[gi][1] - cy2;
+        if (tdx * tdx + tdy * tdy < 36) { okc = false; break; }   // 6px 内只留最亮的一个
+      }
+      if (!okc) continue;
+      taken.push([cx2, cy2]);
+      var gq = cy2 * RW + cx2;
+      var gr = r0[gq], gg2 = g0[gq], gb = b0[gq];
+      var glu = gr * 0.299 + gg2 * 0.587 + gb * 0.114;
+      gr = Math.min(1, 0.40 * glu + 1.30 * (gr - glu) + 0.22);
+      gg2 = Math.min(1, 0.40 * glu + 1.30 * (gg2 - glu) + 0.20);
+      gb = Math.min(1, 0.40 * glu + 1.30 * (gb - glu) + 0.16);
+      var hs = h11(cx2 * 0.37 + cy2 * 1.13);
+      glints.push({
+        x: cx2 / RW, y: cy2 / RW,
+        r: 0.0045 + 0.0130 * cw[0] * (0.7 + 0.6 * hs),
+        col: [gr, gg2, gb],
+        w: cw[0],
+        ph: hs * 6.283,
+        tw: 0.55 + 1.55 * h11(cx2 * 1.7 + cy2 * 0.61),   // 有的慢闪、有的快闪
+        dr: 0.004 + 0.016 * h11(cx2 * 2.3 + cy2 * 0.9),  // 各自漂移半径
+        sp: 0.040 + 0.075 * h11(cx2 * 0.7 + cy2 * 2.1)
+      });
+    }
+
+    var info = {layers: out.length, glints: glints.length, cand: cand.length,
+                palette: palette, version: 'shimmer-2'};
+    return {layers: out, glints: glints, palette: palette, info: info};
+  };
+
   Scene2D.prototype.setAudio = function (a) {
     if (!a) return;
     this.audio.bass = a.bass || 0;
@@ -562,11 +736,98 @@
     this.audio.level = Math.max(this.audio.bass, this.audio.mid * 0.85, this.audio.onset * 0.6);
   };
 
+  var glintCache = {};
+  function glintSprite(col) {
+    var key = ((col[0] * 7 | 0)) + '-' + ((col[1] * 7 | 0)) + '-' + ((col[2] * 7 | 0));
+    if (glintCache[key]) return glintCache[key];
+    var S2 = 64, c = document.createElement('canvas');
+    c.width = S2; c.height = S2;
+    var g = c.getContext('2d');
+    var rg = g.createRadialGradient(S2 / 2, S2 / 2, 0, S2 / 2, S2 / 2, S2 / 2);
+    var cr = Math.round(col[0] * 255), cg = Math.round(col[1] * 255), cb = Math.round(col[2] * 255);
+    rg.addColorStop(0, 'rgba(255,255,255,1)');
+    rg.addColorStop(0.18, 'rgba(' + cr + ',' + cg + ',' + cb + ',0.92)');
+    rg.addColorStop(0.55, 'rgba(' + cr + ',' + cg + ',' + cb + ',0.26)');
+    rg.addColorStop(1, 'rgba(' + cr + ',' + cg + ',' + cb + ',0)');
+    g.fillStyle = rg;
+    g.fillRect(0, 0, S2, S2);
+    try { g.filter = 'blur(1.2px)'; g.drawImage(c, 0, 0); g.filter = 'none'; } catch (e) {}
+    glintCache[key] = c;
+    return c;
+  }
+
+  Scene2D.prototype._glintsDraw = function (g, W, H) {
+    var SH = this.shim, A = this.audio, t = this.t;
+    if (!SH || this.shimOn === false || !SH.glints || !SH.glints.length) return 0;
+    var amt = this._bind('shimmer', t, A, 0.50);
+    if (!(amt > 0.02)) return 0;
+    var G = SH.glints, base = Math.min(W, H), drawn = 0;
+    g.globalCompositeOperation = 'lighter';
+    for (var i = 0; i < G.length; i++) {
+      var D = G[i];
+      // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
+      var tw = Math.max(0, Math.sin(t * D.tw + D.ph));
+      var tw2 = tw * tw * Math.sqrt(tw);
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w);
+      if (a < 0.02) continue;
+      var px = D.x * W + D.dr * W * (0.65 * Math.sin(t * D.sp + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 + D.ph * 1.7));
+      var py = D.y * H + D.dr * H * (0.60 * Math.cos(t * D.sp * 0.87 + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 + D.ph * 0.6));
+      var size = D.r * base * (0.62 + 0.80 * tw2) * (1.06 + 0.10 * A.high + 0.08 * A.onset);
+      g.globalAlpha = Math.min(0.92, a);
+      g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
+      drawn++;
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    return drawn;
+  };
+
+  Scene2D.prototype._shimmerDraw = function (g, W, H) {
+    var SH = this.shim, A = this.audio, t = this.t;
+    if (!SH || this.shimOn === false || !SH.layers || !SH.layers.length) return 0;
+    var amt = this._bind('shimmer', t, A, 0.50);
+    if (!(amt > 0.02)) return 0;
+    var Ls = SH.layers;
+    g.globalCompositeOperation = 'lighter';
+    for (var k = 0; k < Ls.length; k++) {
+      var L = Ls[k], ph = L.phase;
+      // 每层自己的漂移：两组不同周期的正弦合成，看起来是随机游走而不是整齐平移
+      var dx = L.amp * W * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
+      var dy = L.amp * H * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
+      var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
+      var sc = 1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7);
+      // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
+      var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
+      // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
+      var tw = 0.78 + 0.22 * Math.sin(t * L.tw + ph * 1.7);
+      var a = amt * L.base * (0.26 + 0.74 * br) * tw *
+              (0.72 + 0.34 * A.high + 0.30 * A.onset);
+      if (a <= 0.004) continue;
+      g.save();
+      g.globalAlpha = Math.min(1, a);
+      g.translate(W * 0.5 + dx, H * 0.5 + dy);
+      if (rot) g.rotate(rot);
+      if (sc !== 1) g.scale(sc, sc);
+      var dw = W * 1.10, dh = H * 1.10;
+      g.drawImage(L.c, -dw / 2, -dh / 2, dw, dh);
+      g.restore();
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    return amt;
+  };
+
   Scene2D.prototype._base = function (g, W, H) {
     var A = this.audio, t = this.t;
     g.globalCompositeOperation = 'source-over';
     g.globalAlpha = 1;
     g.drawImage(this.img, 0, 0, W, H);
+
+    // 微光层：封面自身高光的点/线羽化层在漂移闪烁（不依赖光场与元素）
+    try {
+      this._shimmerDraw(g, W, H);     // 整体羽化层：随视差缓慢流动
+      this._glintsDraw(g, W, H);      // 点状高光：一颗颗自己闪、自己漂
+    } catch (e) { /* 遮罩构建失败时静默降级 */ }
 
     // 光源位置与各项强度：优先走 scene.json 的 bindings（和 WebGL 同一套表达式）
     var lx = this._bind('light_x', t, A, 0.5 + 0.30 * Math.sin(t * 0.35));
@@ -578,6 +839,10 @@
     var glintH = this._bind('glint_high', t, A, 0.03 + 0.06 * A.high);
     var glintO = this._bind('glint_onset', t, A, 0.04 + 0.12 * A.onset);
     var breath = this._bind('subject_breath', t, A, 0.10 + 0.14 * A.mid);
+
+    var lightOff = relight <= 0.001 && spec <= 0.001 && shadow <= 0.001 &&
+                   breath <= 0.001 && glintH <= 0.001 && glintO <= 0.001;
+    if (lightOff) return;          // 光场全关（只想看微光层/元素）时不画任何泛光
 
     // ① 表面光照：按光源方位混合两张烘焙软光图（这张是"立体感"的来源）
     if (this.shades && this.shades.length) {
@@ -754,7 +1019,13 @@
     this.raf = 0;
   };
   Scene2D.prototype.pause = function (p) { this.paused = !!p; };
-  Scene2D.prototype.destroy = function () { this.stop(); this.img = null; };
+  Scene2D.prototype.setShimmer = function (on) { this.shimOn = on !== false; };
+  Scene2D.prototype.destroy = function () {
+    this.stop(); this.img = null; this.shades = null; this.shim = null;
+  };
+  Scene2D.shimmerOf = function (inst) {
+    return (inst && inst.shim && inst.shim.info) ? inst.shim.info : null;
+  };
   Scene2D.elements = Object.keys(SHAPE);
   Scene2D.motionTable = MOVE;   // 供自动化测试校验每个元素的物理轨迹
   Scene2D.shapeTable = SHAPE;

@@ -15,7 +15,7 @@
  */
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
-  const DEFAULTS = {on: true, tier: 'standard', maxPx: 720, forceLow: false, v: 3};
+  const DEFAULTS = {on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 4};
   const TIERS = {
     calm: {period: 14, amp: 0.65},
     standard: {period: 10, amp: 1.0},
@@ -38,7 +38,8 @@ const CoverFx = (() => {
     catch (_) { o = Object.assign({}, DEFAULTS); }
     // 0.7.4 起 VFX 成为播放管理里的常驻选项，默认开启：老配置里 on=false 是旧的"默认关"，
     // 迁移一次（之后用户在播放管理里关掉就会按用户的选择保存）
-    if (!o.v) { o.on = true; o.v = 3; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
+    if (!o.v) { o.on = true; o.v = 4; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
+    if (o.shimmer === undefined) { o.shimmer = true; o.v = 4; }
     return o;
   }
   function save() {
@@ -283,7 +284,7 @@ const CoverFx = (() => {
       }
       if (!st.renderer.ok) { report({webgl2: kind === 'scene', rendered: false, why: 'renderer_not_ok'}); return false; }
       var seed = window.SceneRenderer.fnv((st.path || '') + '|' + (scene.tag || ''));
-      st.renderer.load(scene, scene.layers[0].src, {seed: seed}).then(function () {
+      st.renderer.load(scene, scene.layers[0].src, {seed: seed, shimmer: cfg.shimmer !== false}).then(function () {
         if (token !== st.sceneToken) return;          // 已被更新的请求取代
         st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
         paintScene.live = true;
@@ -465,6 +466,9 @@ const CoverFx = (() => {
     cfg = Object.assign({}, cfg, patch || {});
     if (cfg.maxPx) cfg.maxPx = Math.max(240, Math.min(1440, parseInt(cfg.maxPx, 10) || 720));
     save();
+    if (st.renderer && typeof st.renderer.setShimmer === 'function' && patch && patch.shimmer !== undefined) {
+      try { st.renderer.setShimmer(cfg.shimmer !== false); } catch (_) {}
+    }
     if (!cfg.on) { st.forcedOnce = false; clear(); }
     else if (st.path) {
       // 同一首里关掉再打开：scene 已经被 clear() 拆掉了，必须重新装载，否则永远回不来

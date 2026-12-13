@@ -159,7 +159,7 @@ try:
         check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
         # 光场：版本号用于让设备端旧缓存失效；绑定必须真的带时间/音频项
         base = sc['layers'][0]
-        check('scene 版本为 1.2（旧缓存失效）', str(sc.get('v')) == '1.2', str(sc.get('v')))
+        check('scene 版本为 1.3（旧缓存失效）', str(sc.get('v')) == '1.3', str(sc.get('v')))
         bd = base.get('bindings') or {}
         check('光照绑定齐备', all(k in bd for k in
               ('light_x', 'light_y', 'relight', 'spec_amt', 'shadow_bass',
@@ -167,6 +167,10 @@ try:
         check('光源按时间扫动（静音也动）', 't*0.35' in bd.get('light_x', ''), bd.get('light_x'))
         check('强度绑定接音频', 'a.mid' in bd.get('relight', '') and 'a.bass' in bd.get('shadow_bass', ''),
               bd.get('relight', '') + ' | ' + bd.get('shadow_bass', ''))
+        check('微光层参数与绑定齐备',
+              float(base['params'].get('shimmer') or 0) > 0.1 and 'shimmer' in bd,
+              str(base['params'].get('shimmer')) + ' | ' + str(bd.get('shimmer')))
+        check('微光层绑定接音频', 'a.high' in (bd.get('shimmer') or ''), bd.get('shimmer', ''))
         check('暗面强度有可见量级', float(base['params'].get('shadow_bass') or 0) >= 0.10,
               str(base['params'].get('shadow_bass')))
         # 前端按曲目 seed 抽层：同一 scene 不同 seed 应给出不同组合
@@ -174,6 +178,18 @@ try:
               [l.get('element') for l in coverfx._scene_for(
                   r4['hash'], os.path.join(coverfx.FX_DIR, r4['hash'][:2], r4['hash'], 'subject.jpg'), None)['layers']]
               == [l.get('element') for l in sc['layers']])
+
+    # 分类：深底花朵特写（粉主体 + 金散景）不能被判成逆光森林
+    from backend.scene_gen import classify, RECIPES, POOL
+    bloom = classify(None, None, {'rose': 0.05, 'gold': 0.05, 'warm': 0.49, 'dark': 0.73,
+                                  'bright': 0.03, 'green': 0.002, 'blue': 0.12, 'lum': 0.24})
+    check('深底花朵特写分类为 bloom', bloom == 'bloom', bloom)
+    forest = classify(None, None, {'rose': 0.0, 'gold': 0.10, 'warm': 0.30, 'dark': 0.55,
+                                   'bright': 0.05, 'green': 0.30, 'blue': 0.05, 'lum': 0.30})
+    check('暖调森林仍是 forest（不被 bloom 抢）', forest == 'forest', forest)
+    check('bloom 有整套 recipe', len(RECIPES.get('bloom') or []) >= 3)
+    check('bloom 元素池足够多', len(POOL.get('bloom') or []) >= 6,
+          str(len(POOL.get('bloom') or [])))
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
