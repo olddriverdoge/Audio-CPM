@@ -16,9 +16,10 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 5,
-    // 效果总闸与单项：全部关掉 = 原封不动的封面（这是"白雾去不掉"的根治）
-    fx: {light: true, relight: true, bands: true, gust: true, contrast: true, elements: true},
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 6,
+    // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
+    fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
+         elements: false, shimAuto: true},
     // 自发光参数
     shim: {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1}
   };
@@ -46,6 +47,14 @@ const CoverFx = (() => {
     // 迁移一次（之后用户在播放管理里关掉就会按用户的选择保存）
     if (!o.v) { o.on = true; o.v = 4; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
     if (o.shimmer === undefined) { o.shimmer = true; o.v = 4; }
+    // v<6：老配置里打光/分层/阵风/元素都是"全开"（早期默认），实测不如只留自发光，
+    // 迁移一次成"只开自发光"，之后用户自己改了会按 v=6 保存，不再覆盖
+    if ((o.v || 0) < 6) {
+      o.fx = Object.assign({}, DEFAULTS.fx, {shimAuto: (o.fx && o.fx.shimAuto) === undefined ? true : !!o.fx.shimAuto});
+      o.v = 6;
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
+    }
+    o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});
     return o;
   }
   function save() {
@@ -474,6 +483,7 @@ const CoverFx = (() => {
       shimmer: (st.renderer && window.Scene2D && Scene2D.shimmerOf) ? Scene2D.shimmerOf(st.renderer) : null,
       fx: (st.renderer && st.renderer.fxOf) ? st.renderer.fxOf() : (cfg.fx || {}),
       shimP: (st.renderer && st.renderer.shimP) ? st.renderer.shimP : (cfg.shim || {}),
+      auto: (st.renderer && typeof st.renderer.autoOf === 'function') ? st.renderer.autoOf() : null,
       layers: ls.filter(function (L) { return L && L.type === 'particle'; }).map(function (L) {
         var p = L.params || {};
         return {element: L.element, custom: L.custom || '', count: L.count || 0,

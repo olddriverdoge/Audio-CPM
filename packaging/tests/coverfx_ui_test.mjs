@@ -173,6 +173,18 @@ check('打开 VFX 时声谱/频谱自动收起', !!sfSecVfx && sfSecVfx.classLis
   sfSecVfx ? sfSecVfx.className : 'missing');
 const fxRows = d.querySelectorAll('#vfx-tab-fx .vfx-row');
 check('效果页列出总开关+六项效果+自发光', fxRows.length >= 8, 'rows=' + fxRows.length);
+const fxDefaults = w.eval(`(() => {
+  const o = CoverFx.options();
+  const on = id => { const cb = document.querySelector('#vfx-tab-fx .vfx-row[data-kind="' + id + '"] input[type=checkbox]'); return cb ? cb.checked : null; };
+  return {fx: o.fx, light: on('light'), bands: on('bands'), gust: on('gust'), shimAuto: on('shimAuto'),
+          shimmer: on('shimmer')};
+})()`);
+check('默认只开"主体自发光"，打光/分层/阵风/元素都关',
+  fxDefaults.fx && fxDefaults.fx.light === false && fxDefaults.fx.bands === false &&
+  fxDefaults.fx.gust === false && fxDefaults.fx.elements === false &&
+  fxDefaults.light === false && fxDefaults.shimmer === true,
+  JSON.stringify(fxDefaults));
+check('自发光有"跟随节奏"开关且默认开', fxDefaults.shimAuto === true, String(fxDefaults.shimAuto));
 const shimRanges = d.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]');
 check('自发光有 5 个可调参数（强度/速度/尺寸/密度/闪烁）', shimRanges.length === 5, 'n=' + shimRanges.length);
 

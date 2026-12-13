@@ -222,6 +222,13 @@
       change: function (v) { root.CoverFx && CoverFx.setOptions({shimmer: v}); }
     }));
 
+    host.appendChild(row({
+      kind: 'shimAuto', label: '自发光跟随节奏',
+      desc: 'BPM/拍点/声音变化率自动调强度·速度·密度·闪烁（手调值仍然乘在上面）',
+      on: F.shimAuto !== false,
+      change: function (v) { root.CoverFx && CoverFx.setFx({shimAuto: v}); }
+    }));
+
     // 自发光参数（5 项）
     var sp = document.createElement('div');
     sp.className = 'vfx-subparams';
@@ -382,7 +389,13 @@
         ' · 分层' + (c.fx && c.fx.bands === false ? '关' : '开') +
         ' · 阵风' + (c.fx && c.fx.gust === false ? '关' : '开') +
         ' · 元素' + (c.fx && c.fx.elements === false ? '关' : '开') +
-        ' · 自发光' + (c.shimmer ? '开' : '关'));
+        ' · 自发光' + (c.shimmer ? '开' : '关') +
+        (c.fx && c.fx.shimAuto === false ? '（手动）' : '（跟随节奏）'));
+      if (c.auto) {
+        lines.push('节奏：BPM ' + (c.auto.bpm ? c.auto.bpm.toFixed(1) : '—') +
+          '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
+          '   拍点 ' + (c.auto.beat || 0).toFixed(2));
+      }
       if (c.bands && c.bands.cov) {
         lines.push('三层覆盖率：近 ' + (c.bands.cov[0] * 100).toFixed(1) + '% / 中 ' +
           (c.bands.cov[1] * 100).toFixed(1) + '% / 远 ' + (c.bands.cov[2] * 100).toFixed(1) + '%');

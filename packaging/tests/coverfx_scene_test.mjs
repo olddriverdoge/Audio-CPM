@@ -506,6 +506,58 @@ check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）'
   `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
 check('微光层：再打开能恢复运动', shim.back > 1.2, 'diff=' + shim.back.toFixed(2));
 
+/* 自发光跟随节奏（0.7.10）：拍点/变化率抬亮度与闪烁；关掉 shimAuto 回到手调值 */
+const auto = await p.evaluate(async () => {
+  const make = () => {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0b1018'; g.fillRect(0, 0, 512, 512);
+    for (let i = 0; i < 24; i++) {
+      const x = 30 + (i * 97) % 452, y = 40 + (i * 143) % 432, r = 10 + (i % 5) * 6;
+      const rg = g.createRadialGradient(x, y, 0, x, y, r);
+      rg.addColorStop(0, ['#ffcf6a', '#ff8fb0', '#6fe3ff'][i % 3]);
+      rg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
+    }
+    return c.toDataURL('image/jpeg', 0.92);
+  };
+  const url = make();
+  const sc = {v: '1.3', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base', src: url, text_boxes: [], params: {shimmer: 0.62},
+      bindings: {shimmer: '0.62', relight: '0', near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}],
+    pool: []};
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  await r.load(sc, url, {seed: 5, shimmer: true});
+  const mean = () => { const d = r.ctx.getImageData(0, 0, 720, 720).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i]; return s / (d.length / 4); };
+  r.setAudio({bass: 0.2, mid: 0.2, high: 0.2, onset: 0.05});
+  r.drawAt(4.0);
+  const quiet = mean();
+  // 直接给定节奏分析结果（等价于 128BPM、有明显起伏、刚踩到拍点），避免测试依赖真实时钟
+  r._auto = {bpm: 128, flux: 0.9, beat: 1};
+  r.drawAt(4.0);
+  const loud = mean();
+  r.setFx({shimAuto: false});
+  r.drawAt(4.0);
+  const manual = mean();
+  r.setFx({shimAuto: true});
+  const AU = r.autoOf();
+  const mulOn = r._autoMul();
+  r.setFx({shimAuto: false});
+  const mulOff = r._autoMul();
+  return {quiet, loud, manual, auto: AU, mulOn, mulOff};
+});
+check('节奏分析可用：autoOf 返回 bpm/flux/beat',
+  !!auto.auto && typeof auto.auto.bpm === 'number' && typeof auto.auto.flux === 'number', JSON.stringify(auto.auto));
+check('自发光跟随节奏：有拍点时乘子 > 1（强度和闪烁一起抬）',
+  auto.mulOn.amt > 1.1 && auto.mulOn.twinkle > 1.1 && auto.mulOn.speed > 1.0,
+  JSON.stringify(auto.mulOn));
+check('自发光跟随节奏：响的时候整体更亮（微光层通透度上升）',
+  auto.loud / auto.quiet > 1.005, `quiet=${auto.quiet.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
+check('关掉"跟随节奏"：乘子回到 1，画面回落到手调值',
+  auto.mulOff.amt === 1 && auto.mulOff.speed === 1 && auto.manual < auto.loud,
+  `manual=${auto.manual.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
 
 /* 分层打光（0.7.7）：清晰度=对焦切近/中/远，各自一盏灯；阵风只虚化背景 */
 const bands = await p.evaluate(async () => {
@@ -695,6 +747,7 @@ const offSwitch = await p.evaluate(async () => {
               bindings: {shimmer: '0', relight: '0.6', near_gain: '0.7', far_gain: '0.5',
                          gust: '0.9', contrast: '0.4'}}], pool: []};
   await r.load(sc, '/packaging/tests/.tex.jpg', {seed: 3});
+  r.setFx({light: true, relight: true, bands: true, gust: true, contrast: true});  // 0.7.10 默认只开自发光，这里显式开
   r.setAudio({bass: 0.9, mid: 0.9, high: 0.9, onset: 0.9});
   r.drawAt(5);
   const lit = r.ctx.getImageData(0, 0, 720, 720).data;
@@ -725,6 +778,7 @@ const tintCheck = await p.evaluate(async () => {
     layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [], params: {},
               bindings: {shimmer: '0', relight: '0', near_gain: '1.2', far_gain: '0', gust: '0', contrast: '0'}}], pool: []};
   await r.load(sc, '/packaging/tests/.tex.jpg', {seed: 3});
+  r.setFx({light: true, relight: true, bands: true, gust: false, contrast: true});
   r.setAudio({bass: 0, mid: 0, high: 0, onset: 0});
   r.drawAt(5);
   const lit = r.ctx.getImageData(0, 0, 720, 720).data;

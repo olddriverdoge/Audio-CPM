@@ -891,7 +891,55 @@
     this.audio.high = a.high || 0;
     this.audio.onset = a.onset || 0;
     this.audio.level = Math.max(this.audio.bass, this.audio.mid * 0.85, this.audio.onset * 0.6);
+    this._analyze();
   };
+
+  /* 节奏分析：只做三件事，全部低开销、无需 FFT——
+   *   bpm    onset 间隔的稳健中位数（50~180 归一到常用拍号区间），慢速平滑
+   *   flux   电平的一阶差分（"声音变化率"），平滑后 0~1
+   *   beat   每次 onset 拉一个指数衰减脉冲，用来做"拍点一亮"
+   * 自发光用它自动调参；关掉 shimAuto 就退回手调值。 */
+  Scene2D.prototype._analyze = function () {
+    var A = this.audio;
+    var now = (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) / 1000;
+    var dt = this._aLast ? Math.min(0.25, Math.max(0.005, now - this._aLast)) : 0.016;
+    this._aLast = now;
+
+    var prev = (this._aPrev === undefined) ? A.level : this._aPrev;
+    this._aPrev = A.level;
+    var fluxT = Math.min(1, Math.abs(A.level - prev) / dt * 0.55);
+    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * 0.22;
+
+    if (A.onset > 0.52 && (!this._lastOn || now - this._lastOn > 0.22)) {
+      if (this._lastOn) {
+        var iv = now - this._lastOn;
+        if (iv > 0.28 && iv < 2.2) {
+          this._ioi = this._ioi || [];
+          this._ioi.push(iv);
+          if (this._ioi.length > 12) this._ioi.shift();
+        }
+      }
+      this._lastOn = now;
+      this._beatT = now;
+    }
+    var bpm = 0;
+    if (this._ioi && this._ioi.length >= 3) {
+      var s = this._ioi.slice().sort(function (x, y) { return x - y; });
+      var med = s[Math.floor(s.length / 2)];
+      if (med > 0) {
+        bpm = 60 / med;
+        while (bpm < 70) bpm *= 2;
+        while (bpm > 180) bpm /= 2;
+      }
+    }
+    this._bpm = (this._bpm && bpm) ? this._bpm + (bpm - this._bpm) * 0.12 : (bpm || this._bpm || 0);
+    var since = this._beatT ? (now - this._beatT) : 9;
+    var pulse = Math.exp(-since * 5.2);
+    this._beat = (this._beat === undefined) ? pulse : this._beat + (pulse - this._beat) * 0.40;
+    this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0};
+  };
+
+  Scene2D.prototype.autoOf = function () { return this._auto || {bpm: 0, flux: 0, beat: 0}; };
 
   var glintCache = {};
   function glintSprite(col) {
@@ -920,12 +968,13 @@
     var amt = this._bind('shimmer', t, A, 0.50) * (P.amt === undefined ? 1 : P.amt);
     if (!(amt > 0.02)) return 0;
     var G = SH.glints, base = Math.min(W, H), drawn = 0;
-    var dens = Math.max(0.1, P.density === undefined ? 1 : P.density);
+    var AU = this._autoMul();
+    var dens = Math.max(0.1, (P.density === undefined ? 1 : P.density) * AU.density);
     var keep = Math.max(1, Math.min(G.length, Math.round(G.length * Math.min(1, dens))));
     var stride = Math.max(1, Math.floor(G.length / keep));
-    var sMul = P.size === undefined ? 1 : P.size;
-    var spMul = P.speed === undefined ? 1 : P.speed;
-    var twMul = P.twinkle === undefined ? 1 : P.twinkle;
+    var sMul = (P.size === undefined ? 1 : P.size) * AU.size;
+    var spMul = (P.speed === undefined ? 1 : P.speed) * AU.speed;
+    var twMul = (P.twinkle === undefined ? 1 : P.twinkle) * AU.twinkle;
     g.globalCompositeOperation = 'lighter';
     for (var i = 0; i < G.length; i += stride) {
       var D = G[i];
@@ -946,14 +995,34 @@
     return drawn;
   };
 
+  /* 自动调参：拍点给亮度/闪烁，变化率给密度，BPM 给速度。
+   * 一律做成"围绕 1 的乘子"，所以手动滑杆仍然有效（手调值 × 自动系数）。 */
+  Scene2D.prototype._autoMul = function () {
+    var one = {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1};
+    if (this.fx && this.fx.shimAuto === false) return one;
+    var AU = this._auto;
+    if (!AU) return one;
+    var beat = Math.max(0, Math.min(1, AU.beat || 0));
+    var flux = Math.max(0, Math.min(1, AU.flux || 0));
+    var bpmN = Math.max(0, Math.min(1, (AU.bpm || 0) / 140));
+    return {
+      amt: 1 + 0.52 * beat + 0.22 * flux,
+      speed: 1 + 0.50 * bpmN + 0.28 * beat,
+      size: 1 + 0.16 * beat,
+      density: 1 + 0.45 * flux,
+      twinkle: 1 + 0.75 * beat
+    };
+  };
+
   Scene2D.prototype._shimmerDraw = function (g, W, H) {
     var SH = this.shim, A = this.audio, t0 = this.t;
     if (!SH || this.shimOn === false || !SH.layers || !SH.layers.length) return 0;
     var P = this.shimP || {};
-    var amt = this._bind('shimmer', t0, A, 0.50) * (P.amt === undefined ? 1 : P.amt);
+    var AU = this._autoMul();
+    var amt = this._bind('shimmer', t0, A, 0.50) * (P.amt === undefined ? 1 : P.amt) * AU.amt;
     if (!(amt > 0.02)) return 0;
-    var t = t0 * (P.speed === undefined ? 1 : P.speed);
-    var sMul = P.size === undefined ? 1 : P.size;
+    var t = t0 * (P.speed === undefined ? 1 : P.speed) * AU.speed;
+    var sMul = (P.size === undefined ? 1 : P.size) * AU.size;
     var Ls = SH.layers;
     g.globalCompositeOperation = 'lighter';
     for (var k = 0; k < Ls.length; k++) {
@@ -1416,7 +1485,9 @@
   Scene2D.prototype.setFx = function (m) {
     this.fx = this.fx || {};
     m = m || {};
-    var DEF = {light: true, relight: true, bands: true, gust: true, contrast: true, shimmer: true, elements: true};
+    // 默认只留"主体自发光"：打光/分层/阵风/元素都关，等后续单独优化后再开
+    var DEF = {light: false, relight: false, bands: false, gust: false, contrast: false,
+               shimmer: true, elements: false, shimAuto: true};
     Object.keys(DEF).forEach(function (k) {
       this.fx[k] = (m[k] === undefined) ? (this.fx[k] === undefined ? DEF[k] : this.fx[k]) : (m[k] !== false);
     }, this);
