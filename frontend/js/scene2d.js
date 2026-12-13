@@ -409,6 +409,16 @@
     star: [0.20, 0.30], bubble: [0.08, 0.18], butterfly: [0.16, 0.30], bird: [0.12, 0.25]
   };
 
+  // 微光遮罩按封面 URL 复用：同专辑切曲共用同一张封面，不必每次重烘（约 0.3~0.6s）
+  var shimCache = {}, shimOrder = [];
+  function shimGet(url) { return url ? shimCache[url] : null; }
+  function shimPut(url, v) {
+    if (!url) return;
+    shimCache[url] = v;
+    shimOrder.push(url);
+    while (shimOrder.length > 3) { delete shimCache[shimOrder.shift()]; }
+  }
+
   var spriteCache = {};
   function sprite(el, tint) {
     var key = el + (tint ? '|' + tint : '');
@@ -476,7 +486,8 @@
           self.shades = self._bakeShades(im, 256);
         } catch (e) { self.shades = null; }
         try {
-          self.shim = self._bakeShimmer(im);
+          self.shim = shimGet(imageUrl) || self._bakeShimmer(im);
+          if (self.shim) shimPut(imageUrl, self.shim);
         } catch (e) { self.shim = null; }
         res(self);
       };
