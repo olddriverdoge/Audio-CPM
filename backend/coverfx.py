@@ -295,6 +295,55 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
             "width": w, "height": hgt, "cached": False, "max_px": max_px}
 
 
+def album_of(path: str) -> str:
+    """从曲库索引取专辑名（只用于 skip 判定与展示，取不到就空串）。"""
+    ref = parse_ref(path)
+    if ref.kind != 'local':
+        return ''
+    try:
+        c = _conn()
+        try:
+            row = c.execute("SELECT album FROM tracks WHERE path=? LIMIT 1", (ref.path,)).fetchone()
+            return (row[0] if row and row[0] else '')
+        finally:
+            c.close()
+    except Exception:
+        return ''
+
+
+def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True) -> Dict:
+    """一站式诊断：路径解析、有没有内嵌封面、ffmpeg、动效结果/失败原因。
+
+    直接给 /api/playback/diag 用，用户不用自己拼 path 参数。
+    """
+    out = {"ok": True, "input": path, "ffmpeg": ffbin.available(),
+           "max_px": _clamp_px(max_px), "compute": bool(compute)}
+    if not path:
+        out.update({"ok": False, "error": "no_playing"})
+        return out
+    ref = parse_ref(path)
+    out["kind"] = ref.kind
+    out["path"] = ref.path
+    out["exists"] = os.path.isfile(ref.path) if ref.kind == 'local' else None
+    if ref.kind != 'local':
+        out.update({"ok": False, "error": "unsupported_source"})
+        return out
+    got = cover_bytes(ref.path)
+    out["has_cover"] = bool(got)
+    out["cover_bytes"] = len(got[0]) if got else 0
+    if not got:
+        out.update({"ok": False, "error": "no_cover"})
+        return out
+    album = album or album_of(ref.path)
+    out["album"] = album
+    d = ensure(path, album, max_px, EFFECT_VER, not compute)
+    for k in ("mode", "cached", "score", "why", "subject", "bg", "skipped", "error"):
+        if k in d:
+            out[k] = d[k]
+    out["ok"] = bool(d.get("ok"))
+    return out
+
+
 def stats() -> Dict:
     with LOCK:
         c = _conn()

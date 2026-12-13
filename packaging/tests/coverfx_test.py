@@ -85,6 +85,21 @@ try:
     check('标记专辑不动效 → none', r3.get('mode') == 'none' and r3.get('skipped') is True)
     coverfx.mark_skip('FX Test', False)
 
+    # 一站式诊断（/api/playback/diag 用的那个）：不传 path 也要给人读的错误
+    d0 = coverfx.diag('', '', 720, False)
+    check('diag 未播放 → no_playing', d0.get('error') == 'no_playing')
+    d1 = coverfx.diag('local:' + t1, 'FX Test', 720, True)
+    check('diag 路径解析为 local', d1.get('kind') == 'local' and d1.get('exists') is True)
+    check('diag 报告内嵌封面', d1.get('has_cover') is True and d1.get('cover_bytes', 0) > 0)
+    check('diag 直接给出模式', d1.get('mode') in ('parallax', 'breath'), str(d1.get('mode')))
+
+    # 无内嵌封面的音频（AIFF 常见）
+    bare = os.path.join(TMP, 'bare.flac')
+    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i',
+                    'sine=frequency=500:duration=1', bare], check=True)
+    d2 = coverfx.diag(bare, '', 720, True)
+    check('diag 无封面 → no_cover', d2.get('error') == 'no_cover', str(d2))
+
     st = coverfx.stats()
     check('统计有记录', st.get('rows', 0) >= 1 and st.get('mb', -1) >= 0, str(st))
 
