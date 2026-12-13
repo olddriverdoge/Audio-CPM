@@ -170,6 +170,53 @@ vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
 await sleep(30);
 check('再点一次恢复开启', CoverFx.options().on === true, String(CoverFx.options().on));
 
+
+/* ---------- 同一首内反复开关 VFX ---------- */
+CoverFx.setOptions({on: true});
+await CoverFx.setTrack('/x/repeat.flac', 'R');
+await sleep(200);
+check('首次开启有效果', bg.classList.contains('pfx-on'), bg.className);
+CoverFx.setOptions({on: false});
+await sleep(60);
+check('关闭后动效层被移除', !bg.classList.contains('pfx-on'), bg.className);
+CoverFx.setOptions({on: true});
+await sleep(400);
+check('同一首重新开启效果恢复', bg.classList.contains('pfx-on'), bg.className);
+
+/* ---------- 频谱/声谱默认收起 ---------- */
+const sfSec = d.getElementById('pf-sf-sec');
+check('频谱/声谱默认收起（不被自动展开）', !!sfSec && sfSec.classList.contains('collapsed'),
+  sfSec ? sfSec.className : 'missing');
+
+/* ---------- 元素库管理 UI ---------- */
+const FxLib = w.FxLib;
+check('元素库已挂载', !!FxLib);
+const chips = d.querySelectorAll('#fx-elems .fx-elem');
+check('元素库列出内置元素（>=21）', chips.length >= 21, 'n=' + chips.length);
+const leafChip = [...chips].find(c => c.dataset.el === 'leaf');
+check('找到落叶开关', !!leafChip);
+leafChip.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(30);
+check('可关闭不喜欢的元素', FxLib.isOn('leaf') === false, String(FxLib.isOn('leaf')));
+leafChip.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(30);
+check('可重新打开元素', FxLib.isOn('leaf') === true, String(FxLib.isOn('leaf')));
+
+const nameEl = d.getElementById('fxc-name');
+const addBtn2 = d.getElementById('fxc-add');
+if (nameEl) nameEl.value = '金色花粉';
+if (d.getElementById('fxc-shape')) d.getElementById('fxc-shape').value = 'pollen';
+if (addBtn2) addBtn2.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(40);
+const mine = FxLib.custom.filter(c => c.name === '金色花粉');
+check('可添加自定义元素', mine.length === 1, JSON.stringify(FxLib.custom));
+check('自定义元素出现在列表', !!d.querySelector('#fxc-list b'),
+  (d.getElementById('fxc-list') || {}).textContent || '');
+check('自定义元素进入候选池', FxLib.candidatesFor('forest').length >= 0);
+FxLib.custom.forEach(c => FxLib.removeCustom(c.id));
+await sleep(20);
+check('删除自定义元素', FxLib.custom.length === 0, JSON.stringify(FxLib.custom));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');

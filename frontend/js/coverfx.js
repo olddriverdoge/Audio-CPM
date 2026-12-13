@@ -131,8 +131,10 @@ const CoverFx = (() => {
   }
 
   function pickRenderer() {
-    if (typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports()) return 'scene';
+    // 默认走 Canvas2D：元素形状/轨迹与预览完全一致（WebGL 路径只做形状族近似，
+    // 在手机上反而"预览好看、本地变差"）。WebGL 只在 2D 不可用时顶替。
     if (typeof window.Scene2D === 'function' && window.Scene2D.supports()) return 'scene2d';
+    if (typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports()) return 'scene';
     return '';
   }
 
@@ -151,6 +153,19 @@ const CoverFx = (() => {
     report(p);
   }
 
+  /* 任意长度数组重采样到 96 段，用于 bands 全 0 时回退到 bars/linbars */
+  function resample(arr, n) {
+    const out = new Array(n);
+    const m = arr.length;
+    for (let i = 0; i < n; i++) {
+      const a = Math.floor(i / n * m), b = Math.max(a + 1, Math.floor((i + 1) / n * m));
+      let mx = 0;
+      for (let j = a; j < b && j < m; j++) mx = Math.max(mx, Number(arr[j]) || 0);
+      out[i] = mx;
+    }
+    return out;
+  }
+
   /* 音频特征：优先原生桥（本地播放），其次 WebAudio analyser（WebDAV），都没有则 0 */
   function audioTap() {
     const out = {bass: 0, mid: 0, high: 0, onset: 0};
@@ -159,7 +174,23 @@ const CoverFx = (() => {
                   && typeof window.AudioCpmNative.spectrum === 'function');
       if (nat) {
         const r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
-        const bands = r && r.ok !== false && r.bands;
+        let bands = r && r.ok !== false && r.bands;
+        if (bands && bands.length) {
+          // HiFi/AAudio 直出时 bands 可能是全 0（音频没过 ExoPlayer 的 processor），
+          // 用 bars/linbars 顶上，别让光场彻底失去音频响应
+          let sum = 0;
+          for (let i = 0; i < bands.length; i++) sum += Math.abs(bands[i] || 0);
+          if (sum < 0.004) {
+            const alt = (r.linbars && r.linbars.length) ? r.linbars
+                      : ((r.bars && r.bars.length) ? r.bars : null);
+            if (alt) {
+              bands = resample(alt, 96);
+              st.audioBandsSrc = 'bars';
+            } else st.audioBandsSrc = 'zero';
+          } else st.audioBandsSrc = 'bands';
+          // seq 不变说明处理器没在推进（停播/直出），保持上次值即可
+          if (typeof r.seq === 'number') st.audioSeq = r.seq;
+        }
         if (bands && bands.length >= 32) {
           const n = bands.length;
           const avg = (a, b) => {
@@ -413,6 +444,15 @@ const CoverFx = (() => {
     return d;
   }
 
+  /* 元素库变更后重装当前曲目（不重新计算后端，只重跑 buildLayers） */
+  function reload() {
+    if (!st.path || !enabled()) return false;
+    const p = st.path, a = st.album;
+    stopScene();
+    setTrack(p, a);
+    return true;
+  }
+
   /* 当前曲目信息（给设置页展示诊断） */
   function current() {
     return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam, scene: st.sceneTag};
@@ -426,6 +466,11 @@ const CoverFx = (() => {
     if (cfg.maxPx) cfg.maxPx = Math.max(240, Math.min(1440, parseInt(cfg.maxPx, 10) || 720));
     save();
     if (!cfg.on) { st.forcedOnce = false; clear(); }
+    else if (st.path) {
+      // 同一首里关掉再打开：scene 已经被 clear() 拆掉了，必须重新装载，否则永远回不来
+      var p = st.path, a = st.album;
+      setTimeout(function () { if (st.path === p && enabled()) setTrack(p, a); }, 0);
+    }
     syncRun();
     try {
       document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: Object.assign({}, cfg)}));
@@ -490,7 +535,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current,
+    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current, reload,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

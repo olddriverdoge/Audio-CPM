@@ -531,12 +531,8 @@ const App = (() => {
        从播放管理内部选曲走 quiet，不再二次弹窗。 */
     const quiet = !!(opts && opts.quiet);
     if (!quiet && Player.current && Player.current === path) {
-      /* 独立频谱/声谱浮窗已移除：起播时展开播放管理的内嵌声谱即可 */
+      /* 起播只拉起播放管理；频谱/声谱默认收起，用户自己点才展开（VFX 自动生效） */
       openModule('play');
-      const panel = MODULE_REGISTRY.play && MODULE_REGISTRY.play.fw;
-      if (panel && panel.showSpectrum) {
-        try { panel.showSpectrum('waterfall'); } catch (_) {}
-      }
     }
   }
 

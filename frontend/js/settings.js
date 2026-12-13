@@ -110,6 +110,81 @@ const Settings = (() => {
         await refreshStats(' · 已生成 ' + d.mode + (d.cached ? '（缓存命中）' : '') +
             (d.params && d.params.period ? ' · ' + d.params.period + 's' : ''));
       };
+      /* ---------- 元素库管理 ---------- */
+      if (typeof FxLib !== 'undefined') {
+        const elems = document.getElementById('fx-elems');
+        const cnt = document.getElementById('fx-elem-count');
+        const shapeSel = document.getElementById('fxc-shape');
+        const sceneSel = document.getElementById('fxc-scene');
+        const motionSel = document.getElementById('fxc-motion');
+        const listEl = document.getElementById('fxc-list');
+        if (shapeSel) {
+          shapeSel.innerHTML = FxLib.builtinIds().map(id =>
+            '<option value="' + id + '">' + Utils.escapeHtml(FxLib.labelOf(id)) + '</option>').join('');
+        }
+        if (sceneSel) {
+          sceneSel.innerHTML = '<option value="any">全部场景</option>' +
+            FxLib.SCENES.map(t => '<option value="' + t + '">' + t + '</option>').join('');
+        }
+        const paintLib = () => {
+          if (elems) {
+            elems.innerHTML = FxLib.builtinIds().map(id =>
+              '<button type="button" class="fx-elem ' + (FxLib.isOn(id) ? 'on' : 'off') +
+              '" data-el="' + id + '">' + Utils.escapeHtml(FxLib.labelOf(id)) + '</button>').join('');
+            elems.querySelectorAll('.fx-elem').forEach(b => {
+              b.onclick = () => {
+                const on = !FxLib.isOn(b.dataset.el);
+                FxLib.setOn(b.dataset.el, on);
+                paintLib();
+                if (typeof CoverFx !== 'undefined') CoverFx.reload();
+              };
+            });
+          }
+          const total = FxLib.builtinIds().length + FxLib.custom.length;
+          const on = FxLib.builtinIds().filter(FxLib.isOn).length +
+            FxLib.custom.filter(c => FxLib.customOn(c)).length;
+          if (cnt) cnt.textContent = '已启用 ' + on + ' / ' + total + ' 种';
+          if (listEl) {
+            listEl.innerHTML = FxLib.custom.map(c =>
+              '<div class="fx-custom-item"><b>' + Utils.escapeHtml(c.name) + '</b>' +
+              '<span>' + Utils.escapeHtml(FxLib.labelOf(c.shape)) + ' · ' + c.motion +
+              ' · ' + (c.scenes.indexOf('any') >= 0 ? '全部场景' : c.scenes.join('/')) + '</span>' +
+              '<button type="button" class="small" data-del="' + c.id + '">删除</button></div>').join('') ||
+              '<div class="hint">还没有自定义元素</div>';
+            listEl.querySelectorAll('[data-del]').forEach(b => {
+              b.onclick = () => {
+                FxLib.removeCustom(b.dataset.del);
+                paintLib();
+                if (typeof CoverFx !== 'undefined') CoverFx.reload();
+              };
+            });
+          }
+        };
+        paintLib();
+        const addBtn = document.getElementById('fxc-add');
+        if (addBtn) addBtn.onclick = () => {
+          const nameEl = document.getElementById('fxc-name');
+          const colorEl = document.getElementById('fxc-color');
+          const sizeEl = document.getElementById('fxc-size');
+          const scenes = sceneSel && sceneSel.value !== 'any' ? [sceneSel.value] : ['any'];
+          const c = FxLib.addCustom({
+            name: (nameEl && nameEl.value) || (shapeSel ? FxLib.labelOf(shapeSel.value) : '自定义'),
+            shape: shapeSel ? shapeSel.value : 'petal',
+            motion: motionSel ? motionSel.value : undefined,
+            color: colorEl ? colorEl.value : '#ffd9a0',
+            size: sizeEl ? parseFloat(sizeEl.value) : 0.032,
+            scenes
+          });
+          if (nameEl) nameEl.value = '';
+          paintLib();
+          const cand = FxLib.candidatesFor((CoverFx.current().scene || '').split('/')[0] || 'minimal');
+          say('已添加「' + c.name + '」，进入候选池' +
+              (cand.some(x => x.id === c.id) ? '（当前场景可用）' : '（当前场景不匹配，换到 ' + c.scenes.join('/') + ' 场景才会出现）'));
+          if (typeof CoverFx !== 'undefined') CoverFx.reload();
+        };
+        document.addEventListener('ac2:fxlib', paintLib);
+      }
+
       const sk = document.getElementById('fx-skip');
       if (sk) sk.onclick = async () => {
         const album = (Player && Player.meta && Player.meta.album) || '';

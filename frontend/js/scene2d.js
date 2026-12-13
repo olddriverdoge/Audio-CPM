@@ -410,11 +410,21 @@
   };
 
   var spriteCache = {};
-  function sprite(el) {
-    if (spriteCache[el]) return spriteCache[el];
+  function sprite(el, tint) {
+    var key = el + (tint ? '|' + tint : '');
+    if (spriteCache[key]) return spriteCache[key];
     var c = mk(), g = c.getContext('2d');
     (SHAPE[el] || SHAPE.dust)(g);
-    spriteCache[el] = c;
+    if (tint) {
+      // 保形染色：只改色相，保留原 sprite 的 alpha 边缘
+      g.globalCompositeOperation = 'source-atop';
+      g.fillStyle = tint;
+      g.globalAlpha = 1.0;
+      g.fillRect(0, 0, S, S);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'source-over';
+    }
+    spriteCache[key] = c;
     return c;
   }
 
@@ -448,7 +458,7 @@
     this.layers = layers.filter(function (l) { return l.type === 'particle'; });
     var w = (scene.canvas && scene.canvas[0]) || 720;
     this.canvas.width = w; this.canvas.height = w;
-    this.layers.forEach(function (l) { sprite(l.element); });
+    this.layers.forEach(function (l) { sprite(l.element, l.tint); });
     return new Promise(function (res, rej) {
       var im = new Image();
       im.crossOrigin = 'anonymous';
@@ -648,7 +658,7 @@
       var band = A[L.audio || 'mid'] || 0;
       var r = L.region || [0, 0, 1, 1];
       var ls = ((li + 1) * 0.6180339 + (this.seed % 997) * 0.001) % 1;
-      var spr = sprite(el);
+      var spr = sprite(el, L.tint);
       var box = BOX[el] || 2.0;
       var fade = FADE[el] || [0.16, 0.22];
       var lat = (0.02 + 0.03 * ls) * Math.sin(t * (0.03 + 0.02 * ls) + ls * 3.0);
@@ -678,7 +688,7 @@
         var spd = 0.85 + 0.30 * band;
         var envIn = smooth(0, fade[0], age), envOut = 1 - smooth(1 - fade[1], 1, age);
         var alpha = (aFar + (aBase - aFar) * dep) * envIn * envOut *
-                    (0.15 + 1.0 * gate) * (0.68 + 0.55 * band) * (0.55 + 0.45 * dep);
+                    (0.45 + 0.75 * gate) * (0.72 + 0.50 * band) * (0.62 + 0.38 * dep);
         if (alpha <= 0.005) continue;
 
         // 气泡/烟/雾随年龄长大

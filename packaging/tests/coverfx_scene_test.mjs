@@ -41,6 +41,7 @@ if (!fs.existsSync(gray)) {
 
 const page_html = `<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000">
 <canvas id="c"></canvas>
+<script src="/frontend/js/fxlib.js"></script>
 <script src="/frontend/js/scene-renderer.js"></script>
 <script src="/frontend/js/scene2d.js"></script><script>
 window.__scene = (els) => ({v:"1.1",canvas:[720,720],tag:"forest",layers:[
@@ -367,6 +368,82 @@ check('光扫过的区域在移动（亮区质心位移 > 12px）',
 check('整体亮度随光位起伏（不是静止图层）',
   Math.abs(light.meanA - light.meanB) / Math.max(1, light.meanA) > 0.004,
   `a=${light.meanA.toFixed(2)} b=${light.meanB.toFixed(2)}`);
+
+
+/* ---------- 元素库管理：关闭 / 自定义元素立即参与选型 ---------- */
+const libMgmt = await p.evaluate(() => {
+  const R = window.SceneRenderer, FX = window.FxLib;
+  const mk = (tag) => ({v: '1.2', canvas: [720, 720], tag,
+    layers: [{id: 'g', type: 'base', element: 'x', params: {}, bindings: {}},
+      {id: 'a', type: 'particle', element: 'leaf', count: 10, motion: 'fall',
+       region: [0, 0, 1, 1], params: {}, bindings: {}},
+      {id: 'b', type: 'particle', element: 'firefly', count: 10, motion: 'wander',
+       region: [0, 0, 1, 1], params: {}, bindings: {}}],
+    pool: [{element: 'petal'}]});
+  const before = R.buildLayers(mk('forest'), 12345).map(l => l.element);
+  FX.setOn('leaf', false);
+  const afterDisable = R.buildLayers(mk('forest'), 12345).map(l => l.element);
+  FX.setOn('leaf', true);
+  const restored = R.buildLayers(mk('forest'), 12345).map(l => l.element);
+
+  const c = FX.addCustom({name: '金色花粉', shape: 'pollen', motion: 'rise',
+    color: '#ffcc33', scenes: ['forest'], size: 0.03, count: 14});
+  let hit = 0, sample = null, tinted = null;
+  for (let k = 1; k <= 12; k++) {
+    const ls = R.buildLayers(mk('forest'), k * 7919).filter(l => l.type === 'particle');
+    const mine = ls.filter(l => l.custom === '金色花粉');
+    if (mine.length) { hit++; if (!sample) sample = mine[0]; }
+  }
+  const otherScene = R.buildLayers(mk('water'), 12345).filter(l => l.custom === '金色花粉').length;
+  const removed = (FX.removeCustom(c.id), R.buildLayers(mk('forest'), 12345).filter(l => l.custom).length);
+  FX.addCustom({name: '临时', shape: 'star', scenes: ['any']});
+  FX.custom.forEach(x => FX.removeCustom(x.id));
+  FX.disabled.slice().forEach(id => FX.setOn(id, true));
+  return {before, afterDisable, restored, hit, sample: sample ? {element: sample.element, tint: sample.tint} : null,
+          otherScene, removed, on: FX.isOn('leaf')};
+});
+check('可关闭不喜欢的元素', !libMgmt.afterDisable.includes('leaf') && libMgmt.afterDisable.includes('firefly'),
+  libMgmt.afterDisable.join(','));
+check('重新开启后元素回到场景', libMgmt.restored.includes('leaf'), libMgmt.restored.join(','));
+check('自定义元素进入候选池并被抽中', libMgmt.hit > 0, 'hits=' + libMgmt.hit);
+check('自定义元素带颜色（tint）', !!libMgmt.sample && libMgmt.sample.tint === '#ffcc33',
+  JSON.stringify(libMgmt.sample));
+check('自定义元素遵循场景限制', libMgmt.otherScene === 0, 'water=' + libMgmt.otherScene);
+check('删除自定义元素后不再注入', libMgmt.removed === 0, String(libMgmt.removed));
+
+/* 自定义元素实际渲染出画面 */
+const customRender = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.2', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg',
+              text_boxes: [], params: {}, bindings: {}}],
+    pool: []};
+  await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 3});
+  const mk = (tint) => ({id: 'cu', type: 'particle', element: 'pollen', custom: '金色花粉', tint,
+    motion: 'rise', count: 1, region: [0.3, 0.3, 0.7, 0.8],
+    params: {size: 0.075, size_depth: 0, life: 9, sway: 0.04, alpha: 1, alpha_far: 1}, bindings: {}});
+  r.setAudio({bass: 0.6, mid: 0.6, high: 0.6, onset: 0.4});
+  const score = (tint) => {
+    r.layers = [mk(tint)];
+    let best = 0;
+    for (const t of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      r.drawAt(t);
+      const d = r.ctx.getImageData(0, 0, 720, 720).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i] - d[i + 2] > 30 && d[i] > 60) n++;
+      }
+      if (n > best) best = n;
+    }
+    return best;
+  };
+  return {warm: score('#ffcc33'), plain: score(null)};
+});
+check('自定义元素按 tint 渲染出暖色（明显多于未染色）',
+  customRender.warm > 50 && customRender.warm > Math.max(15, customRender.plain * 3 + 5),
+  `tint=${customRender.warm} plain=${customRender.plain}`);
 
 
 check('无页面异常', errs.length === 0, errs.join(';'));

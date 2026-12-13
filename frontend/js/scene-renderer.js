@@ -272,7 +272,11 @@
     };
   }
   function buildLayers(scene, seed) {
-    if (!seed) return (scene.layers || []).slice();
+    var FX = root.FxLib;
+    if (!seed) {
+      var raw = (scene.layers || []).slice();
+      return FX ? FX.apply(raw, scene.tag, 1) : raw;
+    }
     var rng = mulberry(seed);
     var out = [], used = {};
     var parts = (scene.layers || []).filter(function (l) { return l.type === 'particle'; });
@@ -302,7 +306,7 @@
       L2.id = L2.id + 'v' + n;
       out.push(L2);
     }
-    return out;
+    return FX ? FX.apply(out, scene.tag, seed) : out;
   }
 
   function jitter(L, rng) {

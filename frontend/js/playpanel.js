@@ -39,7 +39,8 @@ function createPlayPanel() {
   let timer = 0, seeking = false;
   let coverPath = '', coverSrc = '', coverFailed = '', coverFolderTried = false;
   let queueCollapsed = Store.get('ac3_play_queue_collapsed', false) === true;
-  let sfCollapsed = Store.get('ac3_play_sf_collapsed', false) === true;
+  // 默认收起：只有用户自己点 频谱/声谱 才展开（VFX 才是自动生效的那个）
+  let sfCollapsed = Store.get('ac3_play_sf_collapsed', true) !== false;
   let favHold = null, favHoldEl = null, favHoldStart = null, suppressFavClickUntil = 0;
   let idleTimer = 0, idleDimmed = false, lastPlaying = false, wakeSuppressUntil = 0;
   /* 沉浸式记忆：上次待在哪个曲库目录、看的是目录还是专辑页。
