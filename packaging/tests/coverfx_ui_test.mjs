@@ -367,6 +367,60 @@ const vfxPlay = w.eval(`(() => {
 check('播放管理里的 VFX 开关与当前状态一致（默认开）',
   vfxPlay.has && vfxPlay.on === vfxPlay.lib, JSON.stringify(vfxPlay));
 
+
+/* ---------- 0.7.12 调参台 ---------- */
+const vtBuild = w.eval(`(() => {
+  VfxPanel.open(); VfxPanel.showTab('tune');
+  const inp = document.querySelectorAll('#vfx-tab-tune #vt-in input[data-in]');
+  const outs = document.querySelectorAll('#vfx-tab-tune #vt-out .vt-out');
+  return {inN: inp.length, outN: outs.length,
+          hasObs: !!document.getElementById('vt-obs-btn'),
+          hasJson: !!document.getElementById('vt-json'),
+          defaults: !!(window.Scene2D && Scene2D.tuneDefaults)};
+})()`);
+check('调参台渲染出全部输入系数与 5 个输出参数', vtBuild.inN >= 18 && vtBuild.outN === 5, JSON.stringify(vtBuild));
+check('调参台提供一键标定与导出口', vtBuild.hasObs && vtBuild.hasJson, JSON.stringify(vtBuild));
+
+const vtExport = w.eval(`(() => {
+  const txt = VfxTune.exportJson();
+  const p = JSON.parse(txt);
+  return {kind: p.kind, inKeys: Object.keys(p.tune.in).length, outKeys: Object.keys(p.tune.out).length,
+          peak: p.tune.in.peakDecay};
+})()`);
+check('导出的预设包含完整 in/out 表', vtExport.kind === 'vfx-tune' && vtExport.inKeys >= 18 && vtExport.outKeys === 5,
+  JSON.stringify(vtExport));
+
+const vtImport = w.eval(`(() => {
+  const pack = JSON.parse(VfxTune.exportJson());
+  pack.tune.out.amt.min = 0.5; pack.tune.out.amt.max = 1.9;
+  pack.tune.in.trigRatio = 0.62;
+  const r = VfxTune.importJson(JSON.stringify(pack));
+  const opt = CoverFx.options();
+  return {ok: r.ok, stored: !!(opt.tune && opt.tune.out), amtMax: opt.tune && opt.tune.out.amt.max,
+          trig: opt.tune && opt.tune.in.trigRatio};
+})()`);
+await sleep(120);
+check('导入预设后写入配置并生效（可回传做预设）',
+  vtImport.ok && vtImport.stored && Math.abs(vtImport.amtMax - 1.9) < 1e-6 && Math.abs(vtImport.trig - 0.62) < 1e-6,
+  JSON.stringify(vtImport));
+
+const vtInput = w.eval(`(() => {
+  const el = document.querySelector('#vfx-tab-tune input[data-in="fluxGain"]');
+  el.value = '1.40';
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return CoverFx.options().tune.in.fluxGain;
+})()`);
+check('输入侧数值可直接改并落盘', Math.abs(vtInput - 1.4) < 1e-6, String(vtInput));
+
+const vtReset = w.eval(`(() => {
+  VfxTune.applyPreset(1.0);
+  const t = VfxTune.tune;
+  return {amtMin: t.out.amt.min, amtMax: t.out.amt.max};
+})()`);
+await sleep(80);
+check('预设档位能覆盖回出厂范围', Math.abs(vtReset.amtMin - 0.34) < 0.02 && Math.abs(vtReset.amtMax - 1.46) < 0.02,
+  JSON.stringify(vtReset));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');

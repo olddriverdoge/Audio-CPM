@@ -16,7 +16,8 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 6,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 7,
+    tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
          elements: false, shimAuto: true},
@@ -487,6 +488,7 @@ const CoverFx = (() => {
       fx: (st.renderer && st.renderer.fxOf) ? st.renderer.fxOf() : (cfg.fx || {}),
       shimP: (st.renderer && st.renderer.shimP) ? st.renderer.shimP : (cfg.shim || {}),
       auto: (st.renderer && typeof st.renderer.autoOf === 'function') ? st.renderer.autoOf() : null,
+      tune: (st.renderer && typeof st.renderer.tuneOf === 'function') ? st.renderer.tuneOf() : (cfg.tune || null),
       layers: ls.filter(function (L) { return L && L.type === 'particle'; }).map(function (L) {
         var p = L.params || {};
         return {element: L.element, custom: L.custom || '', count: L.count || 0,
@@ -508,6 +510,7 @@ const CoverFx = (() => {
     try {
       if (typeof st.renderer.setFx === 'function') st.renderer.setFx(cfg.fx || {});
       if (typeof st.renderer.setShimmerParams === 'function') st.renderer.setShimmerParams(cfg.shim || {});
+      if (typeof st.renderer.setTune === 'function') st.renderer.setTune(cfg.tune);
       if (typeof st.renderer.setShimmer === 'function') st.renderer.setShimmer(cfg.shimmer !== false);
     } catch (_) {}
   }
@@ -517,6 +520,13 @@ const CoverFx = (() => {
     save(); applyFx();
     try { document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: {fx: cfg.fx, shim: cfg.shim}})); } catch (_) {}
     return Object.assign({}, cfg.fx);
+  }
+
+  function setTune(t) {
+    cfg.tune = t ? JSON.parse(JSON.stringify(t)) : null;
+    save(); applyFx();
+    try { document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: {tune: cfg.tune}})); } catch (_) {}
+    return cfg.tune;
   }
 
   function setShimParams(patch) {
@@ -603,7 +613,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, setFx, setShimParams, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, setTune, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

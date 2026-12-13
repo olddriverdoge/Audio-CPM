@@ -454,7 +454,7 @@
   /* ---------- 收尾：标签切换 / 同步 ---------- */
   function showTab(t) {
     curTab = t;
-    ['fx', 'elems', 'diag'].forEach(function (k) {
+    ['fx', 'elems', 'diag', 'tune'].forEach(function (k) {
       var el = $('vfx-tab-' + k);
       if (el) el.classList.toggle('hidden', k !== t);
     });
@@ -464,6 +464,10 @@
     if (t === 'fx') paintFx();
     if (t === 'elems') paintElems();
     if (t === 'diag') paintDiag();
+    if (t === 'tune') {
+      var el = $('vfx-tab-tune');
+      if (el && root.VfxTune) root.VfxTune.build(el);
+    }
   }
 
   function syncAll() {

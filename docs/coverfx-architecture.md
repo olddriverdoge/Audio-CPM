@@ -458,3 +458,48 @@ Canvas2D 与 WebGL2 两条渲染路径共用同一份 scene.json 契约。
 **实测**（Lotus，合成包络 12fps/96 帧）：BPM 120，amt 0.59~1.18、speed 0.84~1.80、twinkle 0.83~2.13；帧均亮度 52.8~63.8（spread 11.0，原图 60.2），清晰度 0.63~0.83。同一条渲染在 `_auto` 抬满时帧差是安静时的 1.4 倍以上，说明确实由音频而非滑杆决定。
 
 **面板**：跟随节奏时 5 个滑杆置灰、提示改为"全部由 BPM/拍点/变化率决定"；诊断页输出实时 BPM/变化率/拍点/响度 以及这 5 个生效值。
+
+## 0.7.12 调参台：整条链路的系数全部可调
+
+问题：0.7.11 已经改成"音频绝对值驱动"，但驱动公式里的常数仍写在代码里（onset 阈值、包络跟随、
+BPM 归一区间、各参数的权重与上下界、微光总增益……）。用户只能看结果猜参数，无法在真机上把
+"淡/糊/不明显"这类主观问题一次调到位，也没法把调好的手感带回来做预设。
+
+做法：把常数集中成一张 `TUNE` 表，分三组，UI 全量暴露，且**导出的 JSON 就是这个表的完整快照**。
+
+```js
+TUNE = {
+  in:  { peakDecay, peakFloor, trigRatio, minGap, ioiMin, ioiMax, bpmLo, bpmHi,
+         bpmRef, bpmSmooth, fluxGain, fluxSmooth, dynLevel, dynBass, dynOnset,
+         dynSmooth, beatDecay, beatSmooth },            // 18 项：怎么读音频
+  vis: { gain, base, high, onset, zoom },                //  5 项：微光怎么呈现
+  out: { amt|speed|size|density|twinkle: {min,max,dyn,beat,flux,bpm} }  // 5×6：参数怎么给
+}
+```
+
+### 输出公式
+
+```
+value = min + (max - min) * Σ(w_i · feat_i) / Σw_i
+feat = { dyn: 响度, beat: 拍点脉冲, flux: 变化率, bpm: BPM/bpmRef }
+```
+
+默认让 `max - min == Σw`，于是它和 0.7.11 的加法式逐项等价——改参数不会突然跑飞，
+"加一个大权重"就等于"多给这个特征 0.02 的可见幅度"。
+
+### 现场读数 / 一键标定 / 预设
+
+- 现场读数：响度、拍点、变化率、BPM 四个条 + 五个参数的当前生效值（160ms 刷新）。
+- 一键标定：在正在播放的 8s 上采 dyn/beat/flux，按 p5~p95 重排各参数 min/max，
+  解决"永远只用到半程"（音乐动态范围小于公式假设时，效果看起来就恒定、不跟歌）。
+- 预设三档：克制/标准/强烈，同时缩放 out 的范围与 vis.gain（只放大范围会被总增益压住，
+  观感还是"不明显"）。
+- 导出/导入：`{kind:'vfx-tune', tune, shim}` 整包 JSON，可直接复制回传做正式预设。
+
+### 关键实现点
+
+- `Scene2D.setTune(patch)` 做深合并 + 数值兜底；`Scene2D.tuneDefaults` 是出厂值，
+  `tuneOf()` 返回当前表（诊断页/导出都读它）。
+- `CoverFx` 增加 `cfg.tune`（`DEFAULTS.v = 7`），`applyFx` 时下发 `setTune`，
+  跟着 localStorage 走，重启仍在；`composition().tune` 供面板与导出读取。
+- `vis.gain` 是"再明显一点"最直接的旋钮：0.20~3.00，实测 1.45 时帧差 +22%、清晰度不变。
