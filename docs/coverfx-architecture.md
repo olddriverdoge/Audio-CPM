@@ -291,3 +291,19 @@ env = fadeIn · fadeOut
 1. **P1 是否先只做 base pass（纯光场），粒子延后？** 这样风险最小，但观感"只有光在动"。
 2. **文字框用启发式还是 OCR？** 启发式（高亮 + 高梯度 + 下三分之一）够用，OCR 更准但要带模型。
 3. **是否保留 `breath/drift` 两套 CSS 作为永久降级**，还是彻底删掉。
+
+## 程序化元素库（0.7.3）
+
+21 种元素，每个元素有一套独立的物理轨迹（不再共用 fall/rise/drift 五档通用运动），
+Canvas2D 与 WebGL2 两条渲染路径共用同一份 scene.json 契约。
+
+| 类别 | 元素 | 物理轨迹 |
+| --- | --- | --- |
+| 下落 | leaf / petal / feather / snow / rain | 螺旋下坠 + 翻滚 / 慢旋 + 摆振 / 钟摆横摆 / 缓降漂移 / 直落 |
+| 上升 | ember / spark / bubble / dandelion / smoke | 卷曲上窜并衰减 / 斜向冲刺 / 摇摆上浮并膨胀 / 之字上升 / 上升扩散 |
+| 横向 | bird / butterfly / mist / filament / foam | 掠飞起伏 / 之字横飞爬升 / 极慢横移 / 电丝游走 / 水面漂移 |
+| 悬浮 | dust / pollen / star / moth / firefly / ripple | 几乎悬停 / 慢速湍流 / 原地闪烁 / 无序盘旋 / 萤火游走 / 原位微漾 |
+
+场景选型：`scene_gen.RECIPES[tag]` 给每类场景固定 3 层基调（必留），`POOL[tag]` 给 4~8 个候选，
+前端 `SceneRenderer.buildLayers(scene, fnv(曲目路径|tag))` 保留基调 + 按 seed 抽 2~3 个池元素，
+并对 size/life/sway/alpha/count 做 0.8~1.2 抖动、45% 概率水平镜像。

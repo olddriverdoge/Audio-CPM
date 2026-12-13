@@ -132,35 +132,37 @@ for (const sd of [11, 22, 33, 44, 55]) {
 }
 check('不同曲目 seed 组合不同', sets.size >= 3, [...sets].join(' | '));
 /* ---------- Canvas2D 兜底（无 WebGL2 的设备走这条） ---------- */
+// 统一用「与无粒子基准帧做差」来测元素，避免底图亮度淹没粒子
 const d2 = await p.evaluate(async (l) => {
   document.querySelectorAll('canvas').forEach(c => c.remove());
-  const cv = document.createElement('canvas'); cv.id = 'c2'; document.body.appendChild(cv);
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
   const r = new Scene2D(cv);
   const sc = {v: '1.1', canvas: [720, 720], tag: 'forest',
     layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [], params: {}, bindings: {}}]
       .concat(l), pool: []};
   await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 424242});
-  window.__r2 = r;
-  const count = (t) => {
-    r.setAudio({bass: 0.5, mid: 0.55, high: 0.5, onset: 0.3}); r.drawAt(t);
-    const g = r.ctx, W = cv.width, H = cv.height;
-    const d = g.getImageData(0, 0, W, H).data;
-    let n = 0, sy = 0;
-    for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
-      const i = (y * W + x) * 4;
-      const l2 = d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1;
-      if (l2 > 70 && d[i] > d[i + 2] * 1.15) { n++; sy += y; }
+  r.setAudio({bass: 0.5, mid: 0.55, high: 0.5, onset: 0.3});
+  const parts = r.layers.slice();
+  const diff = (t) => {
+    r.layers = []; r.drawAt(t);
+    const base = r.ctx.getImageData(0, 0, cv.width, cv.height).data;
+    r.layers = parts;
+    r.drawAt(t);
+    const d = r.ctx.getImageData(0, 0, cv.width, cv.height).data;
+    let n = 0, sx = 0, sy = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const dv = Math.abs(d[i] - base[i]) + Math.abs(d[i+1] - base[i+1]) + Math.abs(d[i+2] - base[i+2]);
+      if (dv > 26) { const q = i / 4; sx += q % cv.width; sy += (q / cv.width) | 0; n++; }
     }
-    return {n, cy: n ? sy / n : 0};
+    return {n, cx: n ? sx / n : 0, cy: n ? sy / n : 0};
   };
   const fract = v => v - Math.floor(v);
   const h = (a, b) => fract(Math.sin(a * 127.1 + b * 311.7) * 43758.5453);
-  const life = window.__r.layers[0].params.life, off = h(0.5, 7.31) * life;
+  const life = r.layers[0].params.life, off = h(0.5, 7.31) * life;
   const k = Math.floor((3 + off) / life) + 1;
-  const t1 = life * (k + 0.30) - off, t2 = t1 + 0.22 * life;
-  const a = count(t1), b = count(t2), c = count(6);
-  return {n: c.n, y1: a.cy, y2: b.cy, n1: a.n, n2: b.n,
-          layers: r.layers.map(x => x.element)};
+  const t1 = life * (k + 0.10) - off, t2 = life * (k + 0.42) - off;
+  const a1 = diff(t1), a2 = diff(t2);
+  return {n: a1.n, y1: a1.cy, y2: a2.cy, n1: a1.n, n2: a2.n};
 }, LEAF.map(o => Object.assign({}, o, {count: 1})));
 check('Canvas2D 有元素覆盖', d2.n > 150, 'px=' + d2.n);
 check('Canvas2D 落叶向下', d2.n1 > 20 && d2.n2 > 20 && d2.y2 - d2.y1 > 6,
@@ -188,7 +190,112 @@ check('Canvas2D 随音频变化（打光+丰度）',
   Math.abs(d2multi.loud - d2multi.quiet) / Math.max(1, d2multi.quiet) > 0.02,
   `q=${Math.round(d2multi.quiet)} l=${Math.round(d2multi.loud)}`);
 
+// ---- 元素库：规模 / 独立物理轨迹 / 场景多元选型 ----
+const libN = await p.evaluate(() => (window.Scene2D.elements || []).length);
+check('程序化元素库规模 >= 18', libN >= 18, 'n=' + libN);
+
+const traj = await p.evaluate(() => {
+  const M = window.Scene2D.motionTable, out = {};
+  const region = [0.0, 0.0, 1.0, 1.0];
+  for (const el of Object.keys(M)) {
+    const f = M[el];
+    let best = {dy: 0, dx: 0};
+    for (const ph of [0.7, 1.7, 2.9, 4.3]) {
+      const p1 = f(0.15, ph, 0.7, region, 0.06);
+      const p2 = f(0.85, ph, 0.7, region, 0.06);
+      const c = {dy: p2.y - p1.y, dx: p2.x - p1.x};
+      if (Math.abs(c.dx) > Math.abs(best.dx)) best = c;
+      if (Math.abs(c.dy) > Math.abs(best.dy)) best = {dy: c.dy, dx: best.dx};
+    }
+    const p1 = f(0.15, 1.7, 0.7, region, 0.06);
+    const p2 = f(0.85, 1.7, 0.7, region, 0.06);
+    out[el] = {dy: p2.y - p1.y, dx: best.dx};
+  }
+  return out;
+});
+const sigs = new Set(Object.values(traj).map(v =>
+  Math.round(v.dx * 1000) + ':' + Math.round(v.dy * 1000)));
+check('每个元素的轨迹参数互不相同（独立物理）', sigs.size === Object.keys(traj).length,
+  `${sigs.size}/${Object.keys(traj).length}`);
+check('下落类元素向下（leaf/petal/feather/snow/rain）',
+  ['leaf', 'petal', 'feather', 'snow', 'rain'].every(e => traj[e].dy > 0.2),
+  ['leaf', 'petal', 'feather', 'snow', 'rain'].map(e => e + ':' + traj[e].dy.toFixed(2)).join(' '));
+check('上升类元素向上（ember/spark/bubble/dandelion/smoke）',
+  ['ember', 'spark', 'bubble', 'dandelion', 'smoke'].every(e => traj[e].dy < -0.05),
+  ['ember', 'spark', 'bubble', 'dandelion', 'smoke'].map(e => e + ':' + traj[e].dy.toFixed(2)).join(' '));
+check('横向类元素以横移为主（bird/butterfly/mist/filament/foam）',
+  ['bird', 'butterfly', 'mist', 'filament', 'foam'].every(e => Math.abs(traj[e].dx) >= Math.abs(traj[e].dy)),
+  ['bird', 'butterfly', 'mist', 'filament', 'foam'].map(e => e + ':' + traj[e].dx.toFixed(2)).join(' '));
+check('星点几乎静止（star 位移 < 尘埃）',
+  Math.hypot(traj.star.dx, traj.star.dy) < Math.hypot(traj.dust.dx, traj.dust.dy),
+  `star=${Math.hypot(traj.star.dx, traj.star.dy).toFixed(3)} dust=${Math.hypot(traj.dust.dx, traj.dust.dy).toFixed(3)}`);
+
+const renderTrack = await p.evaluate(async () => {
+  const mkScene = (el) => ({v: '1.1', canvas: [720, 720], tag: 'x',
+    layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg',
+              text_boxes: [], params: {}, bindings: {}},
+             {id: 'p', type: 'particle', element: el, count: 1, motion: 'fall',
+              region: [0.30, 0.15, 0.70, 0.85], params: {life: 9, size: 0.05,
+              size_depth: 0.0, sway: 0.05, alpha: 0.9, alpha_far: 0.9}, bindings: {}}],
+    pool: []});
+  const out = {};
+  for (const el of ['leaf', 'ember']) {
+    document.querySelectorAll('canvas').forEach(c => c.remove());
+    const cv = document.createElement('canvas'); document.body.appendChild(cv);
+    const r = new Scene2D(cv);
+    await r.load(mkScene(el), '/packaging/tests/.gray.jpg', {seed: 11});
+    r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: 0.3});
+    const parts = r.layers.slice();
+    const at = (t) => {
+      r.layers = []; r.drawAt(t);
+      const base = r.ctx.getImageData(0, 0, 720, 720).data;
+      r.layers = parts; r.drawAt(t);
+      const d = r.ctx.getImageData(0, 0, 720, 720).data;
+      let n = 0, sy = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const dv = Math.abs(d[i] - base[i]) + Math.abs(d[i+1] - base[i+1]) + Math.abs(d[i+2] - base[i+2]);
+        if (dv > 20) { const q = i / 4; sy += (q / 720) | 0; n++; }
+      }
+      return {n, cy: n ? sy / n : 0};
+    };
+    const life = r.layers[0].params.life;
+    const off = Math.sin(0.5 * 127.1 + 7.31 * 311.7) * 43758.5453;
+    const o = (off - Math.floor(off)) * life;
+    const a = at(life * 0.15 - o + life), b = at(life * 0.40 - o + life);
+    out[el] = {dy: b.cy - a.cy, n: Math.max(a.n, b.n)};
+  }
+  return out;
+});
+check('Canvas2D 落叶实际向下渲染', renderTrack.leaf.n > 100 && renderTrack.leaf.dy > 20,
+  `dy=${renderTrack.leaf.dy.toFixed(1)} n=${renderTrack.leaf.n}`);
+check('Canvas2D 余烬实际向上渲染', renderTrack.ember.n > 60 && renderTrack.ember.dy < -20,
+  `dy=${renderTrack.ember.dy.toFixed(1)} n=${renderTrack.ember.n}`);
+
+const tagsets = await p.evaluate(() => {
+  const R = window.SceneRenderer, fnv = R.fnv;
+  const mk = (tag, names, pool) => ({tag, layers: [{id: 'ground', type: 'base', element: 'x',
+     params: {}, bindings: {}}].concat(names.map((e, i) => ({id: 'l' + i, type: 'particle',
+     element: e, count: 10, motion: 'fall', region: [0,0,1,1], params: {}, bindings: {}}))), pool});
+  const out = {};
+  for (const [tag, core, pool] of [
+      ['forest', ['leaf', 'firefly', 'pollen'], ['petal', 'feather', 'dandelion', 'butterfly']],
+      ['water', ['bubble', 'foam', 'mist'], ['ripple', 'spark', 'moth', 'bird']],
+      ['night', ['star', 'moth', 'mist'], ['firefly', 'dust', 'ember', 'snow']]]) {
+    const s = new Set();
+    for (let k = 1; k <= 3; k++) {
+      R.buildLayers(mk(tag, core, pool.map(e => ({element: e}))), fnv(tag + k))
+        .forEach(l => l.element && s.add(l.element));
+    }
+    out[tag] = [...s].sort().join(',');
+  }
+  return out;
+});
+check('不同场景 tag 选出的元素集合互不相同',
+  new Set([tagsets.forest, tagsets.water, tagsets.night]).size === 3,
+  JSON.stringify(tagsets));
+
 check('无页面异常', errs.length === 0, errs.join(';'));
+
 
 await b.close();
 srv.close();

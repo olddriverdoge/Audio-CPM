@@ -74,6 +74,27 @@
     '  float body=1.0-smoothstep(0.05,0.13,length(q*vec2(3.2,1.0)));',
     '  return vec4(vec3(0.14,0.13,0.12),max(wing*0.95,body)*0.92);',
     '}',
+    'vec4 eBubble(vec2 q,float seed,float age,float t,float flip,float soft){',
+    '  float d=length(q);',
+    '  float ring=1.0-smoothstep(0.008,0.030,abs(d-0.82));',
+    '  float glow=exp(-d*d*3.2)*0.22;',
+    '  float hl=1.0-smoothstep(0.010,0.040,abs(d-0.55))*smoothstep(-0.2,0.4,-q.x+q.y);',
+    '  return vec4(vec3(0.86,0.94,1.0),(ring*0.85+glow+hl*0.35)*(1.0-smoothstep(0.9,1.0,d)));',
+    '}',
+    'vec4 eSmoke(vec2 q,float seed,float age,float t,float flip,float soft){',
+    '  float d=length(q*vec2(1.0,0.85));',
+    '  float a=(1.0-smoothstep(0.15,0.95,d))*0.30;',
+    '  a*=smoothstep(0.0,0.25,age)*(1.0-smoothstep(0.55,1.0,age));',
+    '  return vec4(mix(vec3(0.82,0.84,0.88),vec3(0.95,0.96,0.98),h11(seed*3.1)),a);',
+    '}',
+    'vec4 eStar(vec2 q,float seed,float age,float t,float flip,float soft){',
+    '  float d=length(q);',
+    '  float cross=exp(-abs(q.y)*38.0)*exp(-abs(q.x)*3.2);',
+    '  cross=max(cross,exp(-abs(q.x)*38.0)*exp(-abs(q.y)*3.2));',
+    '  float core=exp(-d*d*26.0);',
+    '  float tw=0.55+0.45*sin(t*(1.4+h11(seed)*1.6)+h11(seed*5.7)*6.283);',
+    '  return vec4(vec3(0.94,0.97,1.0),(cross*0.55+core*0.75)*tw);',
+    '}',
     'vec4 eFilament(vec2 q,float seed,float age,float t,float flip,float soft){',
     '  float ph=seed*6.283;',
     '  float y=0.20*sin(q.x*6.0+t*0.7+ph);',
@@ -188,7 +209,18 @@
     ].join('\n');
   }
 
-  var ELEM_ID = {leaf: 0, firefly: 1, mote: 2, spark: 3, rain: 4, snow: 5, bird: 6, filament: 7};
+  // 形态近似：新元素按"形状族"落到已实现的 GLSL 函数（细节以 Canvas2D 为准）
+  var ELEM_ID = {
+    leaf: 0, petal: 0, feather: 0,
+    firefly: 1, moth: 1,
+    mote: 2, dandelion: 2, pollen: 2, dust: 2,
+    spark: 3, ember: 3,
+    rain: 4,
+    snow: 5, foam: 5,
+    bird: 6, butterfly: 6,
+    filament: 7, ripple: 7,
+    bubble: 8, smoke: 9, mist: 9, star: 10
+  };
 
   function particleFS() {
     var disp = [
@@ -200,7 +232,10 @@
       '  else if(uElem==4) EL=eRain(q,vSeed,vAge,uT,vFlip,soft);',
       '  else if(uElem==5) EL=eSnow(q,vSeed,vAge,uT,vFlip,soft);',
       '  else if(uElem==6) EL=eBird(q,vSeed,vAge,uT,vFlip,soft);',
-      '  else EL=eFilament(q,vSeed,vAge,uT,vFlip,soft);'
+      '  else if(uElem==7) EL=eFilament(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==8) EL=eBubble(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==9) EL=eSmoke(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else EL=eStar(q,vSeed,vAge,uT,vFlip,soft);'
     ].join('\n');
     return [
       PFS_HEAD,
