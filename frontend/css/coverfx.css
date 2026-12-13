@@ -2,7 +2,9 @@
    只做合成层变换（transform / opacity），不逐帧重绘，不掉帧。
    .pfx-pause 时不跑动画但保留当前相位（animation-play-state: paused），恢复不跳变。 */
 
-#pf-bg { position: relative; overflow: hidden; }
+/* 注意：.pf-bg 自己就是 position:absolute; inset:0; z-index:0，
+   这里绝不能改成 relative —— 那会让背景层塌成 0 高，看起来就是"播放管理黑底"。 */
+#pf-bg { position: absolute; inset: 0; overflow: hidden; }
 
 #pf-bg .pfx-sub,
 #pf-bg .pfx-glow {

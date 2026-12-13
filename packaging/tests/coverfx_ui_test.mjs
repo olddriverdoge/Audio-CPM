@@ -65,6 +65,13 @@ const bg = d.getElementById('pf-bg');
 const panel = d.getElementById('play-float');
 panel.classList.remove('hidden');
 
+/* 布局回归：背景层必须仍是 absolute 铺满；被改成 relative 会让它塌成 0 高 → 播放管理黑底 */
+const bgStyle = w.getComputedStyle(bg);
+check('背景层保持绝对定位', bgStyle.position === 'absolute', bgStyle.position);
+check('背景层 z-index 仍为 0', bgStyle.zIndex === '0', bgStyle.zIndex);
+/* jsdom 不展开 inset 简写，top 可能为空；为空时不判失败 */
+check('背景层未被挤离顶部', bgStyle.top === '0px' || bgStyle.top === '', bgStyle.top);
+
 /* 1) 默认关闭 */
 CoverFx.setOptions({on: false});
 check('默认关闭', CoverFx.config.on === false, JSON.stringify(CoverFx.config));
