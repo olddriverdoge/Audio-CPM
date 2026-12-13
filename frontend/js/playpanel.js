@@ -40,7 +40,8 @@ function createPlayPanel() {
   let coverPath = '', coverSrc = '', coverFailed = '', coverFolderTried = false;
   let queueCollapsed = Store.get('ac3_play_queue_collapsed', false) === true;
   // 默认收起：只有用户自己点 频谱/声谱 才展开（VFX 才是自动生效的那个）
-  let sfCollapsed = Store.get('ac3_play_sf_collapsed', true) !== false;
+  // 声谱/频谱每次打开播放管理都从收起开始：只有用户主动点，或打开 VFX 面板时才展开
+  let sfCollapsed = true;
   let favHold = null, favHoldEl = null, favHoldStart = null, suppressFavClickUntil = 0;
   let idleTimer = 0, idleDimmed = false, lastPlaying = false, wakeSuppressUntil = 0;
   /* 沉浸式记忆：上次待在哪个曲库目录、看的是目录还是专辑页。
@@ -711,6 +712,10 @@ function createPlayPanel() {
   });
 
   /* VFX：与 频谱/声谱 平级的常驻开关，默认开；状态与 CoverFx 配置双向同步 */
+  document.addEventListener('ac2:sfcollapse', () => {
+    if (!sfCollapsed) { sfCollapsed = true; Store.set('ac3_play_sf_collapsed', true); paintSfState(); }
+  });
+
   const vfxBtn = document.getElementById('pf-vfx-btn');
   function syncVfxBtn() {
     if (!vfxBtn || typeof CoverFx === 'undefined') return;
@@ -719,16 +724,32 @@ function createPlayPanel() {
     vfxBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
   if (vfxBtn) {
+    // 点 VFX = 打开/收起播放管理里的动效面板（总开关在面板里），不再一按就整个关掉
     vfxBtn.addEventListener('click', e => {
       e.stopPropagation();
-      if (typeof CoverFx === 'undefined') return;
-      CoverFx.setOptions({on: CoverFx.options().on === false});
+      if (typeof VfxPanel !== 'undefined') VfxPanel.open();
       syncVfxBtn();
       wake();
     });
-    document.addEventListener('ac2:coverfx', syncVfxBtn);
+    // 长按 = 快速开关动效（保留肌肉记忆）
+    let holdTimer = null, held = false;
+    vfxBtn.addEventListener('pointerdown', () => {
+      held = false;
+      holdTimer = setTimeout(() => {
+        held = true;
+        if (typeof CoverFx === 'undefined') return;
+        CoverFx.setOptions({on: CoverFx.options().on === false});
+        syncVfxBtn();
+        if (typeof VfxPanel !== 'undefined') VfxPanel.sync();
+      }, 550);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev =>
+      vfxBtn.addEventListener(ev, () => { clearTimeout(holdTimer); if (held) e_stopNext = true; }));
+    vfxBtn.addEventListener('click', e => { if (e_stopNext) { e_stopNext = false; e.stopPropagation(); } }, true);
+    document.addEventListener('ac2:coverfx', () => { syncVfxBtn(); if (typeof VfxPanel !== 'undefined') VfxPanel.sync(); });
     syncVfxBtn();
   }
+  let e_stopNext = false;
 
   /* 频谱/声谱展开时，在画布上左右滑切换两种模式；长按配置仍归 Spectrum 自己处理。 */
   let sfSwipe = null;
@@ -915,7 +936,7 @@ function createPlayPanel() {
      不再走 showSpectrum()（那会把列表收起、只剩声谱）。 */
   function showFloatLayout() {
     queueCollapsed = false;
-    sfCollapsed = false;
+    sfCollapsed = true;   // 声谱默认收起，只有用户点开、或打开 VFX 面板时才出现
     // 上次停在专辑页就继续停在专辑页；其余情况回目录（默认入口）。
     if (restoreAlbumOnOpen && Player.current) {
       restoreAlbumOnOpen = false;

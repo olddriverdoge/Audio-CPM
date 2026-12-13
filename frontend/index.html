@@ -565,6 +565,25 @@
       <div class="pf-sf-body" id="pf-sf-body"><div class="pf-sf-host" id="pf-sf-host"></div></div>
     </div>
   </div>
+  <div class="pf-sf-sec pf-vfx-sec hidden" id="pf-vfx-sec">
+    <div class="pf-sf-head">
+      <button type="button" class="pf-sf-toggle" id="pf-vfx-toggle" aria-expanded="true" title="收起 VFX 面板">
+        <span>封面动效 VFX</span>
+        <span class="pf-sf-meta" id="pf-vfx-meta">未播放</span>
+        <span class="pf-sf-caret" aria-hidden="true">⌃</span>
+      </button>
+      <span class="pf-sf-tabs">
+        <button type="button" class="pf-sf-mode active" data-vfx-tab="fx">效果</button>
+        <button type="button" class="pf-sf-mode" data-vfx-tab="elems">元素</button>
+        <button type="button" class="pf-sf-mode" data-vfx-tab="diag">诊断</button>
+      </span>
+    </div>
+    <div class="pf-sf-body vfx-body" id="pf-vfx-body">
+      <div id="vfx-tab-fx"></div>
+      <div id="vfx-tab-elems" class="hidden"></div>
+      <div id="vfx-tab-diag" class="hidden"></div>
+    </div>
+  </div>
   <div class="pf-idle-guard" id="pf-idle-guard" aria-hidden="true"></div>
   <b class="fw-resize" id="pf-resize" title="拖动调整大小（或双指捏合）"></b>
 </div>
@@ -689,27 +708,6 @@
         <div class="fx-custom-list" id="fxc-list"></div>
         <div class="hint" data-i18n-skip>自定义元素和内置元素走同一条选型链路：按场景 tag + 曲目 seed 参与抽取，不会每次都出现。加完点“计算当前”即可当场验证。</div>
       </details>
-    </div>
-
-    <div class="upd-section" id="vfx-section">
-      <div class="upd-head">
-        <h3>VFX 管理</h3>
-        <span id="vfx-now" class="upd-badge" data-i18n-skip>未播放</span>
-      </div>
-      <div class="hint" id="vfx-comp" data-i18n-skip>在这里逐项调尺寸/数量/透明度/寿命，改完立刻生效；“本场景”一列表示这一层此刻真的在画。</div>
-      <div class="vfx-wrap">
-        <table class="vfx-table">
-          <thead><tr>
-            <th>元素</th><th>轨迹</th><th>尺寸</th><th>数量</th><th>透明</th><th>寿命</th>
-            <th>本场景</th><th>启用</th><th></th>
-          </tr></thead>
-          <tbody id="vfx-rows"></tbody>
-        </table>
-      </div>
-      <div class="row upd-actions" style="justify-content:flex-start">
-        <button type="button" class="small" id="vfx-refresh">刷新当前</button>
-        <span class="hint" id="vfx-tip" data-i18n-skip></span>
-      </div>
     </div>
 
     <div class="hint lang-hint" data-i18n-skip lang="en">
@@ -853,6 +851,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/filepicker.js"></script>
 <script src="/js/player.js"></script>
 <script src="/js/playpanel.js"></script>
+<script src="/js/vfxpanel.js"></script>
 <script src="/js/library.js"></script>
 <script src="/js/audiopanel.js"></script>
 <script src="/js/playmgr.js"></script>

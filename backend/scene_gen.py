@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.4"
+SCENE_VER = "1.5"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -296,6 +296,17 @@ POOL = {
          "region": [0.05, 0.40, 0.95, 1.0], "color": [0.90, 0.97, 1.0], "audio": "mid"},
         {"element": "mist", "count": "low", "motion": "drift",
          "region": [0.0, 0.50, 1.0, 1.0], "color": [0.92, 0.96, 1.0], "audio": "low"},
+        # 极简封面也要有"可换的元素"：以前只有 7 个候选，抽两次就总是同几样
+        {"element": "dust", "count": "mid", "motion": "drift",
+         "region": [0.0, 0.05, 1.0, 0.95], "color": [1.0, 0.99, 0.96], "audio": "high",
+         "size_mul": 0.7},
+        {"element": "star", "count": "low", "motion": "wander",
+         "region": [0.02, 0.05, 0.98, 0.9], "color": [0.95, 0.98, 1.0], "audio": "mid",
+         "size_mul": 0.75},
+        {"element": "leaf", "count": "low", "motion": "fall",
+         "region": [0.05, -0.05, 0.95, 1.0], "color": [0.98, 0.94, 0.86], "audio": "mid"},
+        {"element": "feather", "count": "low", "motion": "fall",
+         "region": [0.0, -0.05, 0.9, 1.0], "color": [0.97, 0.96, 0.93], "audio": "mid"},
     ],
 }
 

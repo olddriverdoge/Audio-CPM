@@ -15,7 +15,13 @@
  */
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
-  const DEFAULTS = {on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 4};
+  const DEFAULTS = {
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 5,
+    // 效果总闸与单项：全部关掉 = 原封不动的封面（这是"白雾去不掉"的根治）
+    fx: {light: true, relight: true, bands: true, gust: true, contrast: true, elements: true},
+    // 自发光参数
+    shim: {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1}
+  };
   const TIERS = {
     calm: {period: 14, amp: 0.65},
     standard: {period: 10, amp: 1.0},
@@ -287,6 +293,7 @@ const CoverFx = (() => {
       st.seed = seed;
       st.renderer.load(scene, scene.layers[0].src, {seed: seed, shimmer: cfg.shimmer !== false}).then(function () {
         if (token !== st.sceneToken) return;          // 已被更新的请求取代
+        applyFx();
         st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
         paintScene.live = true;
         syncRun();
@@ -465,6 +472,8 @@ const CoverFx = (() => {
       on: enabled(),
       bands: (st.renderer && window.Scene2D && Scene2D.bandsOf) ? Scene2D.bandsOf(st.renderer) : null,
       shimmer: (st.renderer && window.Scene2D && Scene2D.shimmerOf) ? Scene2D.shimmerOf(st.renderer) : null,
+      fx: (st.renderer && st.renderer.fxOf) ? st.renderer.fxOf() : (cfg.fx || {}),
+      shimP: (st.renderer && st.renderer.shimP) ? st.renderer.shimP : (cfg.shim || {}),
       layers: ls.filter(function (L) { return L && L.type === 'particle'; }).map(function (L) {
         var p = L.params || {};
         return {element: L.element, custom: L.custom || '', count: L.count || 0,
@@ -481,13 +490,36 @@ const CoverFx = (() => {
   /* ---------- 设置/维护 ---------- */
   function options() { return Object.assign({}, cfg); }
 
+  function applyFx() {
+    if (!st.renderer) return;
+    try {
+      if (typeof st.renderer.setFx === 'function') st.renderer.setFx(cfg.fx || {});
+      if (typeof st.renderer.setShimmerParams === 'function') st.renderer.setShimmerParams(cfg.shim || {});
+      if (typeof st.renderer.setShimmer === 'function') st.renderer.setShimmer(cfg.shimmer !== false);
+    } catch (_) {}
+  }
+
+  function setFx(patch) {
+    cfg.fx = Object.assign({}, cfg.fx || {}, patch || {});
+    save(); applyFx();
+    try { document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: {fx: cfg.fx, shim: cfg.shim}})); } catch (_) {}
+    return Object.assign({}, cfg.fx);
+  }
+
+  function setShimParams(patch) {
+    cfg.shim = Object.assign({}, cfg.shim || {}, patch || {});
+    save(); applyFx();
+    try { document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: {fx: cfg.fx, shim: cfg.shim}})); } catch (_) {}
+    return Object.assign({}, cfg.shim);
+  }
+
   function setOptions(patch) {
     cfg = Object.assign({}, cfg, patch || {});
+    if (patch && patch.fx) cfg.fx = Object.assign({}, (cfg.fx || {}), patch.fx);
+    if (patch && patch.shim) cfg.shim = Object.assign({}, (cfg.shim || {}), patch.shim);
     if (cfg.maxPx) cfg.maxPx = Math.max(240, Math.min(1440, parseInt(cfg.maxPx, 10) || 720));
     save();
-    if (st.renderer && typeof st.renderer.setShimmer === 'function' && patch && patch.shimmer !== undefined) {
-      try { st.renderer.setShimmer(cfg.shimmer !== false); } catch (_) {}
-    }
+    applyFx();
     if (!cfg.on) { st.forcedOnce = false; clear(); }
     else if (st.path) {
       // 同一首里关掉再打开：scene 已经被 clear() 拆掉了，必须重新装载，否则永远回不来
@@ -558,9 +590,12 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick
   };
 })();
+/* 顶层 const 只产生词法绑定，不会挂到 window 上；
+ * 播放管理/VFX 面板等别处要用 window.CoverFx 判断，这里显式挂一次。 */
+if (typeof window !== 'undefined') window.CoverFx = CoverFx;

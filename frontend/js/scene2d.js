@@ -20,6 +20,8 @@
     return v - Math.floor(v);
   }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function gul(v) { return v > 0.06 ? v : 0; }
+
   function smooth(a, b, x) {
     // a≈b 时（整张封面几乎没有清晰度差异，比如纯渐变底）不能除出 NaN，退化成硬阶跃
     if (!(b - a > 1e-4)) return x > a ? 1 : 0;
@@ -914,20 +916,27 @@
   Scene2D.prototype._glintsDraw = function (g, W, H) {
     var SH = this.shim, A = this.audio, t = this.t;
     if (!SH || this.shimOn === false || !SH.glints || !SH.glints.length) return 0;
-    var amt = this._bind('shimmer', t, A, 0.50);
+    var P = this.shimP || {};
+    var amt = this._bind('shimmer', t, A, 0.50) * (P.amt === undefined ? 1 : P.amt);
     if (!(amt > 0.02)) return 0;
     var G = SH.glints, base = Math.min(W, H), drawn = 0;
+    var dens = Math.max(0.1, P.density === undefined ? 1 : P.density);
+    var keep = Math.max(1, Math.min(G.length, Math.round(G.length * Math.min(1, dens))));
+    var stride = Math.max(1, Math.floor(G.length / keep));
+    var sMul = P.size === undefined ? 1 : P.size;
+    var spMul = P.speed === undefined ? 1 : P.speed;
+    var twMul = P.twinkle === undefined ? 1 : P.twinkle;
     g.globalCompositeOperation = 'lighter';
-    for (var i = 0; i < G.length; i++) {
+    for (var i = 0; i < G.length; i += stride) {
       var D = G[i];
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
-      var tw = Math.max(0, Math.sin(t * D.tw + D.ph));
+      var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
       var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w);
       if (a < 0.02) continue;
-      var px = D.x * W + D.dr * W * (0.65 * Math.sin(t * D.sp + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 + D.ph * 1.7));
-      var py = D.y * H + D.dr * H * (0.60 * Math.cos(t * D.sp * 0.87 + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 + D.ph * 0.6));
-      var size = D.r * base * (0.62 + 0.80 * tw2) * (1.06 + 0.10 * A.high + 0.08 * A.onset);
+      var px = D.x * W + D.dr * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
+      var py = D.y * H + D.dr * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
+      var size = D.r * base * sMul * (0.62 + 0.80 * tw2) * (1.06 + 0.10 * A.high + 0.08 * A.onset);
       g.globalAlpha = Math.min(0.92, a);
       g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
       drawn++;
@@ -938,10 +947,13 @@
   };
 
   Scene2D.prototype._shimmerDraw = function (g, W, H) {
-    var SH = this.shim, A = this.audio, t = this.t;
+    var SH = this.shim, A = this.audio, t0 = this.t;
     if (!SH || this.shimOn === false || !SH.layers || !SH.layers.length) return 0;
-    var amt = this._bind('shimmer', t, A, 0.50);
+    var P = this.shimP || {};
+    var amt = this._bind('shimmer', t0, A, 0.50) * (P.amt === undefined ? 1 : P.amt);
     if (!(amt > 0.02)) return 0;
+    var t = t0 * (P.speed === undefined ? 1 : P.speed);
+    var sMul = P.size === undefined ? 1 : P.size;
     var Ls = SH.layers;
     g.globalCompositeOperation = 'lighter';
     for (var k = 0; k < Ls.length; k++) {
@@ -950,7 +962,7 @@
       var dx = L.amp * W * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
       var dy = L.amp * H * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
       var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
-      var sc = 1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7);
+      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul;
       // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
       var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
       // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
@@ -1085,7 +1097,10 @@
             cov: [near.cov, mid.cov, far.cov]};
   };
 
-  /* 分层打光：每一层用自己的光位/半径/色调，单独 screen 回画面 */
+  /* 分层打光：不是往上叠白光，而是按层做"亮度/对比度"的局部变化
+   *   ① 亮面：overlay + 该层自己的色系（提亮受光侧，色彩跟着画面走）
+   *   ② 暗面：同一掩膜里按相反方向 multiply 一层压暗（对侧出阴影）
+   * 这样只改明暗关系，不给整幅加白雾；且完全受"动态打光"总开关控制。 */
   Scene2D.prototype._bandLight = function (g, W, H, lx, ly, gains, gust) {
     var B = this.bands;
     if (!B) return 0;
@@ -1096,25 +1111,27 @@
     }
     var lx2 = lg.getContext('2d');
     var defs = [
-      // 近景：贴着光源、小半径、对比强 —— 主体是"被一盏灯照到"
-      {m: B.near, ox: 0.00, oy: 0.00, r: 0.22, col: B.colors[0], a: gains[0]},
-      // 中景：错开半步，半径大一些
-      {m: B.mid, ox: 0.09, oy: -0.05, r: 0.40, col: B.colors[1], a: gains[1]},
-      // 远景：反向错开，最宽最淡（环境光/天光）
-      {m: B.far, ox: -0.12, oy: 0.09, r: 0.62, col: B.colors[2], a: gains[2]}
+      {m: B.near, ox: 0.00, oy: 0.00, r: 0.26, col: B.colors[0], a: gains[0]},
+      {m: B.mid, ox: 0.09, oy: -0.05, r: 0.42, col: B.colors[1], a: gains[1]},
+      {m: B.far, ox: -0.12, oy: 0.09, r: 0.64, col: B.colors[2], a: gains[2]}
     ];
     var drew = 0;
     for (var i = 0; i < defs.length; i++) {
       var D = defs[i];
       if (!(D.a > 0.01)) continue;
       var px = Math.max(0, Math.min(1, lx + D.ox)), py = Math.max(0, Math.min(1, ly + D.oy));
+
+      /* —— 亮面：色系 overlay —— */
       lx2.globalCompositeOperation = 'source-over';
       lx2.clearRect(0, 0, 256, 256);
       var rg = lx2.createRadialGradient(px * 256, py * 256, 0, px * 256, py * 256, D.r * 256);
-      var cl = 'rgba(' + Math.round(D.col[0] * 255) + ',' + Math.round(D.col[1] * 255) + ',' +
-               Math.round(D.col[2] * 255) + ',';
-      rg.addColorStop(0, cl + '1)');
-      rg.addColorStop(0.45, cl + '0.42)');
+      // 层色抬到 0.55~1 的亮度再 overlay：保留色相，避免纯白洗白
+      var cm = Math.max(0.18, Math.min(1, 0.30 + 0.70 * D.a));
+      var cl = 'rgba(' + Math.round(Math.min(1, D.col[0] * cm + 0.10) * 255) + ',' +
+               Math.round(Math.min(1, D.col[1] * cm + 0.10) * 255) + ',' +
+               Math.round(Math.min(1, D.col[2] * cm + 0.10) * 255) + ',';
+      rg.addColorStop(0, cl + '0.95)');
+      rg.addColorStop(0.42, cl + '0.50)');
       rg.addColorStop(1, cl + '0)');
       lx2.fillStyle = rg;
       lx2.fillRect(0, 0, 256, 256);
@@ -1122,8 +1139,25 @@
       lx2.drawImage(D.m, 0, 0, 256, 256);
       lx2.globalCompositeOperation = 'source-over';
 
-      g.globalCompositeOperation = 'screen';
-      g.globalAlpha = Math.min(0.95, D.a * (1 - 0.35 * gust));
+      g.globalCompositeOperation = 'overlay';
+      g.globalAlpha = Math.min(0.80, D.a * (1 - 0.30 * gust));
+      g.drawImage(lg, 0, 0, W, H);
+
+      /* —— 暗面：同一掩膜、反方向压暗（对侧阴影） —— */
+      lx2.clearRect(0, 0, 256, 256);
+      var sx = Math.max(0, Math.min(1, 1 - px)), sy = Math.max(0, Math.min(1, 1 - py));
+      var rg2 = lx2.createRadialGradient(sx * 256, sy * 256, 0, sx * 256, sy * 256, D.r * 1.15 * 256);
+      rg2.addColorStop(0, 'rgba(0,0,0,0.85)');
+      rg2.addColorStop(0.5, 'rgba(0,0,0,0.40)');
+      rg2.addColorStop(1, 'rgba(0,0,0,0)');
+      lx2.fillStyle = rg2;
+      lx2.fillRect(0, 0, 256, 256);
+      lx2.globalCompositeOperation = 'destination-in';
+      lx2.drawImage(D.m, 0, 0, 256, 256);
+      lx2.globalCompositeOperation = 'source-over';
+
+      g.globalCompositeOperation = 'multiply';
+      g.globalAlpha = Math.min(0.55, D.a * 0.55 * (1 - 0.5 * gust));
       g.drawImage(lg, 0, 0, W, H);
       drew++;
     }
@@ -1162,7 +1196,19 @@
     g.globalAlpha = 1;
     g.drawImage(this.img, 0, 0, W, H);
 
-    // 光源：多谐波叠加（不是单一正弦），看起来像"有人拿着灯/云在动"，不是机器臂
+    /* —— 效果总闸：关掉"动态打光"就是原封不动的封面 ——
+       以前即便把光场/元素全关，伪法线 + 分层打光 + 白泵浦 + 对焦虚化仍在跑，
+       看起来就是"一层白雾去不掉、画面还发糊"。现在全部归这一处。 */
+    var FX = this.fx || {};
+    var lightOn = FX.light !== false;
+
+    // 微光层（封面自身高光）：独立开关，不受打光闸控制
+    if (FX.shimmer !== false) {
+      try { this._shimmerDraw(g, W, H); this._glintsDraw(g, W, H); } catch (e) {}
+    }
+    if (!lightOn) { g.globalAlpha = 1; g.globalCompositeOperation = 'source-over'; return; }
+
+    // 光源位置：三谐波叠加（不是机械单频扫动）
     var lx = this._bind('light_x', t, A,
       0.5 + 0.26 * Math.sin(t * 0.21) + 0.12 * Math.sin(t * 0.53 + 1.1) + 0.07 * Math.sin(t * 1.31 + 2.3));
     var ly = this._bind('light_y', t, A,
@@ -1171,33 +1217,27 @@
     var relight = this._bind('relight', t, A, 0.30 + 0.22 * A.mid);
     var gust = this._bind('gust', t, A,
       Math.max(0, Math.pow(0.5 + 0.5 * Math.sin(t * 0.19 + 0.6), 3) * (0.55 + 0.45 * A.high) - 0.30) * 1.7);
-    gust = Math.max(0, Math.min(1, gust));
+    gust = (FX.gust === false) ? 0 : Math.max(0, Math.min(1, gust));
     var nearG = this._bind('near_gain', t, A, 0.40 + 0.18 * A.onset + 0.08 * A.high);
     var farG = this._bind('far_gain', t, A, 0.26 + 0.14 * A.bass + 0.08 * A.mid);
+    // 响度只改"灯多亮"，不再往画面上糊白：亮/暗都发生在掩膜内部
+    var pump = 0.80 + 0.30 * A.bass + 0.16 * A.onset;
+    nearG *= pump; farG *= pump;
     var midG = (nearG + farG) * 0.42;
     var contrast = this._bind('contrast', t, A, 0.16 + 0.14 * A.bass);
 
-    // 先做失焦+云影（在光之前，免得把元素一起糊掉；元素永远最后画）
-    try { this._gust(g, W, H, gust, lx, ly); } catch (e) {}
+    // 阵风：失焦副本 + 云影（只在"动态打光"开着时才有）
+    try { this._gust(g, W, H, gul(gust), lx, ly); } catch (e) {}
 
-    // 微光层：封面自身高光的点/线羽化层在漂移闪烁（不依赖光场与元素）
-    try {
-      this._shimmerDraw(g, W, H);
-      this._glintsDraw(g, W, H);
-    } catch (e) {}
-
-    var lightOff = relight <= 0.001 && nearG <= 0.001 && farG <= 0.001 && gust <= 0.001;
-    if (lightOff) return;
-
-    // ① 伪法线立体感（软光，只压表面明暗，不铺白雾）
-    if (this.shades && this.shades.length) {
+    // ① 伪法线立体：软光只压表面明暗
+    if (FX.relight !== false && this.shades && this.shades.length) {
       var dirs = this.shades.length;
       var ang = Math.atan2(ly - 0.5, lx - 0.5);
       var f = (ang / (Math.PI * 2)) * dirs;
       var i0 = ((Math.floor(f) % dirs) + dirs) % dirs;
       var i1 = (i0 + 1) % dirs;
       var wgt = f - Math.floor(f);
-      var amt = Math.max(0.06, Math.min(0.62, 0.16 + 0.55 * relight));
+      var amt = Math.max(0.05, Math.min(0.50, 0.14 + 0.45 * relight));
       g.globalCompositeOperation = 'soft-light';
       g.globalAlpha = amt * (1 - wgt);
       g.drawImage(this.shades[i0], 0, 0, W, H);
@@ -1207,50 +1247,30 @@
       g.globalCompositeOperation = 'source-over';
     }
 
-    // ② 分层独立打光：近/中/远各自一盏灯（这是"层次感"的来源）
-    var drew = 0;
-    try { drew = this._bandLight(g, W, H, lx, ly, [nearG, midG, farG], gust); } catch (e) {}
+    // ② 分层独立打光：近/中/远各自一盏，色系取该层自己的均色
+    if (FX.bands !== false) {
+      try { this._bandLight(g, W, H, lx, ly, [nearG, midG, farG], gust); } catch (e) {}
+    }
 
-    // ③ 对侧暗面：只作用在远景层上，近景仍亮 → 前后分离更明显
-    if (this.bands && contrast > 0.01) {
+    // ③ 对侧暗面：只压远景层，前后分离
+    if (FX.contrast !== false && contrast > 0.01) {
       var ox = (1 - lx) * W, oy = (1 - ly) * H;
       var dg2 = g.createRadialGradient(ox, oy, 0, ox, oy, W * 0.72);
-      dg2.addColorStop(0, 'rgba(0,0,0,' + Math.min(0.55, contrast).toFixed(3) + ')');
+      dg2.addColorStop(0, 'rgba(0,0,0,' + Math.min(0.50, contrast).toFixed(3) + ')');
       dg2.addColorStop(1, 'rgba(0,0,0,0)');
       g.globalCompositeOperation = 'multiply';
-      g.globalAlpha = 0.85;
+      g.globalAlpha = 0.80;
       g.fillStyle = dg2;
       g.fillRect(0, 0, W, H);
       g.globalAlpha = 1;
       g.globalCompositeOperation = 'source-over';
     }
 
-    // ③.5 曝光泵浦：低频/起音把整体"呼吸"一下（幅度很小，只到 8%，不铺白雾）
-    var pump = 0.08 * (A.bass * 0.55 + A.onset * 0.45);
-    if (pump > 0.004) {
-      var pg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, W * 0.92);
-      pg.addColorStop(0, 'rgba(255,255,255,' + (pump * 0.85).toFixed(3) + ')');
-      pg.addColorStop(0.55, 'rgba(255,255,255,' + (pump * 0.35).toFixed(3) + ')');
-      pg.addColorStop(1, 'rgba(255,255,255,0)');
-      g.globalCompositeOperation = 'screen';
-      g.fillStyle = pg;
-      g.fillRect(0, 0, W, H);
-      g.globalCompositeOperation = 'source-over';
-    }
-    // 静音时压一点暗面，让"响/不响"看得出来（不是靠闪烁）
-    var dip = 0.10 * (1 - Math.min(1, A.bass * 1.2));
-    if (dip > 0.004) {
-      g.globalCompositeOperation = 'multiply';
-      g.fillStyle = 'rgba(190,190,196,' + dip.toFixed(3) + ')';
-      g.fillRect(0, 0, W, H);
-      g.globalCompositeOperation = 'source-over';
-    }
-
-    // ④ 轻微暗角（不再全屏压暗，避免"整幅发灰"）
-    var vig = 0.05 + 0.10 * A.bass;
-    var vg = g.createRadialGradient(W * 0.5, H * 0.5, W * 0.40, W * 0.5, H * 0.5, W * 0.86);
+    // ④ 很轻的暗角（不压暗整幅）
+    var vig = 0.04 + 0.07 * A.bass;
+    var vg = g.createRadialGradient(W * 0.5, H * 0.5, W * 0.42, W * 0.5, H * 0.5, W * 0.88);
     vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.22, vig).toFixed(3) + ')');
+    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.16, vig).toFixed(3) + ')');
     g.fillStyle = vg;
     g.fillRect(0, 0, W, H);
     g.globalCompositeOperation = 'source-over';
@@ -1259,6 +1279,10 @@
 
   Scene2D.prototype._particles = function (g, W, H) {
     var A = this.audio, t = this.t;
+    // 丰度/速度跟旋律走：把"瞬时能量"做一阶平滑，避免逐帧跳变把元素闪成噪点
+    var dynT = 0.55 * (A.level || 0) + 0.30 * (A.bass || 0) + 0.15 * (A.onset || 0);
+    this._dyn = (this._dyn === undefined) ? dynT : (this._dyn + (dynT - this._dyn) * 0.08);
+    var dyn = Math.max(0, Math.min(1, this._dyn));
     var boxes = ((this.scene.layers[0] && this.scene.layers[0].text_boxes) || []);
     var base = Math.min(W, H);
 
@@ -1266,7 +1290,9 @@
       var L = this.layers[li], P = L.params || {};
       var el = L.element;
       var move = MOVE[el] || MOVE.dust;
-      var n = Math.min(40, L.count || 18);
+      // 数量本身也随能量涨落：安静段稀疏，副歌变密（上限仍是 40，防止糊屏）
+      var n0 = Math.min(40, L.count || 18);
+      var n = Math.max(4, Math.min(40, Math.round(n0 * (0.55 + 0.85 * dyn))));
       var life = P.life === undefined ? 10 : P.life;
       var size = P.size === undefined ? 0.03 : P.size;
       var sizeD = P.size_depth === undefined ? 0.02 : P.size_depth;
@@ -1304,7 +1330,7 @@
         var gate = smooth(0.14, 0.62, mood * 0.62 + eve * 0.58);
 
         // 速度：随音频能量轻微加速（不是位移跳变，是轨迹参数缩放）
-        var spd = 0.85 + 0.30 * band;
+        var spd = 0.82 + 0.34 * band + 0.22 * dyn;
         var envIn = smooth(0, fade[0], age), envOut = 1 - smooth(1 - fade[1], 1, age);
         var alpha = (aFar + (aBase - aFar) * dep) * envIn * envOut *
                     (0.45 + 0.75 * gate) * (0.72 + 0.50 * band) * (0.62 + 0.38 * dep);
@@ -1349,7 +1375,8 @@
   Scene2D.prototype._draw = function () {
     var g = this.ctx, W = this.canvas.width, H = this.canvas.height;
     this._base(g, W, H);
-    this._particles(g, W, H);
+    var FX = this.fx || {};
+    if (FX.elements !== false) this._particles(g, W, H);
   };
 
   Scene2D.prototype.drawAt = function (t) { this.t = t; this._draw(); };
@@ -1374,6 +1401,31 @@
   };
   Scene2D.prototype.pause = function (p) { this.paused = !!p; };
   Scene2D.prototype.setShimmer = function (on) { this.shimOn = on !== false; };
+  /* 自发光参数：强度 / 速度 / 尺寸 / 密度 / 闪烁节奏 */
+  Scene2D.prototype.setShimmerParams = function (p) {
+    this.shimP = this.shimP || {};
+    p = p || {};
+    Object.keys(p).forEach(function (k) {
+      var v = Number(p[k]);
+      if (isFinite(v)) this.shimP[k] = v;
+    }, this);
+    return this.shimP;
+  };
+  Scene2D.shimmerDefaults = {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1};
+  /* 效果开关：总闸 + 单项。关掉 light 就是"原封不动的封面" */
+  Scene2D.prototype.setFx = function (m) {
+    this.fx = this.fx || {};
+    m = m || {};
+    var DEF = {light: true, relight: true, bands: true, gust: true, contrast: true, shimmer: true, elements: true};
+    Object.keys(DEF).forEach(function (k) {
+      this.fx[k] = (m[k] === undefined) ? (this.fx[k] === undefined ? DEF[k] : this.fx[k]) : (m[k] !== false);
+    }, this);
+    return this.fx;
+  };
+  Scene2D.prototype.fxOf = function () {
+    if (!this.fx) this.setFx({});
+    return Object.assign({}, this.fx);
+  };
   Scene2D.prototype.destroy = function () {
     this.stop(); this.img = null; this.shades = null; this.shim = null;
     this.bands = null; this.blurImg = null;
@@ -1384,6 +1436,17 @@
   };
   Scene2D.shimmerOf = function (inst) {
     return (inst && inst.shim && inst.shim.info) ? inst.shim.info : null;
+  };
+  Scene2D.spriteOf = function (el, tint) { return sprite(el, tint || null); };
+  Scene2D.thumbOf = function (el, px, bg) {
+    var src = sprite(el, null);
+    var n = px || 40;
+    var c = document.createElement('canvas');
+    c.width = n; c.height = n;
+    var g = c.getContext('2d');
+    if (bg) { g.fillStyle = bg; g.fillRect(0, 0, n, n); }
+    g.drawImage(src, 0, 0, n, n);
+    return c;
   };
   Scene2D.elements = Object.keys(SHAPE);
   Scene2D.motionTable = MOVE;   // 供自动化测试校验每个元素的物理轨迹

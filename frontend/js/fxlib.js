@@ -46,6 +46,44 @@
 
   var SCENES = ['forest', 'water', 'sky', 'night', 'fire', 'character', 'minimal'];
 
+  /* 元素语义关系表：不再"只属于某一个场景"，而是一组偏好标签 + 色温 + 动态能量。
+     排序时按 场景命中 / 色温接近 / 能量接近 / 标题避让 四项打分，
+     外部还可以用 FxLib.setRanker(fn) 换成小模型的打分（覆盖这套启发式）。 */
+  var REL = {
+    leaf: {tags: ['forest', 'bloom'], tone: 'warm', energy: 0.35},
+    petal: {tags: ['bloom', 'forest'], tone: 'warm', energy: 0.40},
+    feather: {tags: ['sky', 'bloom'], tone: 'neutral', energy: 0.25},
+    dandelion: {tags: ['sky', 'forest'], tone: 'neutral', energy: 0.30},
+    pollen: {tags: ['bloom', 'forest'], tone: 'warm', energy: 0.55},
+    dust: {tags: ['night', 'minimal'], tone: 'neutral', energy: 0.15},
+    ember: {tags: ['fire', 'night'], tone: 'warm', energy: 0.70},
+    spark: {tags: ['fire', 'night'], tone: 'warm', energy: 0.85},
+    bubble: {tags: ['water'], tone: 'cool', energy: 0.45},
+    smoke: {tags: ['fire', 'night'], tone: 'neutral', energy: 0.25},
+    mist: {tags: ['water', 'forest', 'sky'], tone: 'cool', energy: 0.10},
+    snow: {tags: ['sky', 'night'], tone: 'cool', energy: 0.30},
+    rain: {tags: ['water', 'night'], tone: 'cool', energy: 0.80},
+    bird: {tags: ['sky', 'character'], tone: 'neutral', energy: 0.60},
+    butterfly: {tags: ['forest', 'bloom'], tone: 'warm', energy: 0.50},
+    moth: {tags: ['night', 'water'], tone: 'warm', energy: 0.45},
+    star: {tags: ['night', 'sky'], tone: 'cool', energy: 0.10},
+    firefly: {tags: ['forest', 'night'], tone: 'warm', energy: 0.40},
+    filament: {tags: ['character', 'night'], tone: 'cool', energy: 0.20},
+    foam: {tags: ['water'], tone: 'cool', energy: 0.35},
+    ripple: {tags: ['water'], tone: 'cool', energy: 0.15},
+    ash: {tags: ['fire', 'character', 'bloom'], tone: 'neutral', energy: 0.45},
+    seed: {tags: ['sky', 'bloom', 'forest'], tone: 'neutral', energy: 0.35},
+    sakura: {tags: ['bloom', 'forest'], tone: 'warm', energy: 0.50},
+    spore: {tags: ['night', 'bloom', 'water'], tone: 'cool', energy: 0.35},
+    plankton: {tags: ['water', 'night', 'minimal'], tone: 'cool', energy: 0.20},
+    streak: {tags: ['sky', 'minimal', 'character'], tone: 'neutral', energy: 0.65},
+    bead: {tags: ['water', 'bloom'], tone: 'cool', energy: 0.25},
+    wisp: {tags: ['fire', 'sky', 'night'], tone: 'neutral', energy: 0.20}
+  };
+  var TONE_OF = {forest: 'warm', bloom: 'warm', fire: 'warm', water: 'cool', night: 'cool', sky: 'neutral', character: 'neutral', minimal: 'neutral'};
+  var ENERGY_OF = {forest: 0.35, bloom: 0.45, fire: 0.80, water: 0.40, night: 0.25, sky: 0.50, character: 0.45, minimal: 0.30};
+  var ranker = null;
+
   var state = load();
 
   function load() {
@@ -86,6 +124,100 @@
     delete state.over[id];
     save();
   }
+  function relOf(id) { return REL[id] || {tags: [], tone: 'neutral', energy: 0.4}; }
+  /* 语义排序：返回 [{id, score, why}]，分数越高越该出现在这个场景 */
+  function rankFor(tag, ctx) {
+    ctx = ctx || {};
+    var tone = ctx.tone || TONE_OF[tag] || 'neutral';
+    var energy = (ctx.energy === undefined) ? (ENERGY_OF[tag] === undefined ? 0.4 : ENERGY_OF[tag]) : ctx.energy;
+    var hasText = !!ctx.textBoxes;
+    var out = Object.keys(BUILTIN).map(function (id) {
+      var R = relOf(id), why = [], sc = 0;
+      if (R.tags.indexOf(tag) >= 0) { sc += 0.50; why.push('场景匹配 ' + tag); }
+      if (R.tone === tone) { sc += 0.18; why.push('色温一致'); }
+      else if (R.tone !== 'neutral' && tone !== 'neutral') { sc -= 0.08; }
+      var de = Math.abs(R.energy - energy);
+      sc += 0.22 * (1 - Math.min(1, de));
+      why.push('能量' + R.energy.toFixed(2) + '/场景' + energy.toFixed(2));
+      if (hasText && (id === 'streak' || id === 'seed' || id === 'bird')) { sc += 0.06; why.push('避开标题区'); }
+      if (!isOn(id)) sc = -1;
+      return {id: id, score: Math.round(sc * 1000) / 1000, why: why.join('、')};
+    });
+    if (typeof ranker === 'function') {
+      try {
+        var ext = ranker(tag, out.map(function (o) { return o.id; }), ctx) || [];
+        var map = {};
+        ext.forEach(function (e) { if (e && e.id) map[e.id] = e; });
+        out = out.map(function (o) {
+          var e = map[o.id];
+          if (!e) return o;
+          var sc2 = (e.score === undefined) ? o.score : Number(e.score);
+          return {id: o.id, score: Math.round(sc2 * 1000) / 1000,
+                  why: (e.why || o.why) + '（模型）'};
+        });
+      } catch (_) {}
+    }
+    out.sort(function (a, b) { return b.score - a.score; });
+    return out;
+  }
+
+  /* 给 buildLayers 用：按语义分从池里"加权随机"挑 k 个。
+   * 为什么不直接取 top-k：top-k 是确定的，同一场景的每张封面都会抽到同一批元素，
+   * 于是"换了封面还是那几种东西在飘"。这里保留语义分做主权重，再叠 seed 随机，
+   * 并对运动方式去重（避免一次全是下落），既相关又有变化。 */
+  function pickPool(pool, tag, seed, k) {
+    if (!pool || !pool.length) return [];
+    var ranked = rankFor(tag, {});
+    var rank = {};
+    ranked.forEach(function (r, i) { rank[r.id] = 1 - i / Math.max(1, ranked.length); });
+    var rnd = mulberry((seed || 1) >>> 0);
+    var cand = pool.filter(function (p) { return p && p.element && isOn(p.element); })
+      .map(function (p) {
+        var base = rank[p.element] === undefined ? 0.12 : rank[p.element];
+        var w = Math.pow(Math.max(0.05, base), 1.5) * (0.35 + 1.9 * rnd());
+        return {p: p, w: w};
+      });
+    var out = [];
+    var want = Math.max(0, k);
+    // 运动方式去重：同一种轨迹最多占一半名额（至少留一个空位给别的轨迹）
+    var motionCap = Math.max(1, Math.ceil(want / 2));
+    while (out.length < want && cand.length) {
+      var tot = 0, i;
+      for (i = 0; i < cand.length; i++) tot += cand[i].w;
+      var t = rnd() * tot, acc = 0, chosen = cand.length - 1;
+      for (i = 0; i < cand.length; i++) { acc += cand[i].w; if (acc >= t) { chosen = i; break; } }
+      var pick = cand.splice(chosen, 1)[0];
+      var mv = (BUILTIN[pick.p.element] || {}).motion || '';
+      var same = out.filter(function (o) {
+        return ((BUILTIN[o.element] || {}).motion || '') === mv;
+      }).length;
+      if (same >= motionCap && cand.length) { cand.push(pick); pick.w *= 0.25; continue; }
+      out.push(pick.p);
+    }
+    return out;
+  }
+
+  function mulberry(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function bindingInfo(id, tag) {
+    var R = relOf(id);
+    var ranked = rankFor(tag || 'minimal', {});
+    var pos = -1;
+    ranked.forEach(function (r, i) { if (r.id === id) pos = i + 1; });
+    return {id: id, tags: R.tags, tone: R.tone, energy: R.energy,
+            rank: pos, of: ranked.length, enabled: isOn(id),
+            inScene: R.tags.indexOf(tag) >= 0};
+  }
+
+  function setRanker(fn) { ranker = (typeof fn === 'function') ? fn : null; }
+
   function enabledIds() {
     return Object.keys(BUILTIN).filter(function (id) { return isOn(id); });
   }
@@ -268,6 +400,7 @@
     addCustom: addCustom, removeCustom: removeCustom, updateCustom: updateCustom,
     apply: apply, candidatesFor: candidatesFor,
     enabledIds: enabledIds, overrideOf: overrideOf, setParam: setParam, resetParam: resetParam,
+    rankFor: rankFor, pickPool: pickPool, bindingInfo: bindingInfo, setRanker: setRanker, REL: REL,
     OVER_KEYS: OVER_KEYS,
     get custom() { return JSON.parse(JSON.stringify(state.custom)); },
     get disabled() { return state.disabled.slice(); },

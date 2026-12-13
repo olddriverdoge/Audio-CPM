@@ -298,9 +298,14 @@
     for (var i = pool.length - 1; i > 0; i--) {
       var j = Math.floor(rng() * (i + 1)), tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
     }
-    var k = 2 + (rng() < 0.45 ? 1 : 0);
-    for (var n = 0; n < Math.min(k, pool.length); n++) {
-      var L2 = JSON.parse(JSON.stringify(pool[n]));
+    // 候选越多、越"满"的场景给越多元素（2~4），避免大场景里只飘一种东西
+    var k = 2 + (rng() < 0.55 ? 1 : 0) + ((pool.length >= 8 && rng() < 0.5) ? 1 : 0);
+    // 选型交给语义排序（场景 label / 色温 / 能量 + seed 抖动），不再纯 hash 抽
+    var pick = (FX && FX.pickPool)
+      ? FX.pickPool(pool, scene.tag, seed, Math.min(k, pool.length))
+      : pool.slice(0, Math.min(k, pool.length));
+    for (var n = 0; n < pick.length; n++) {
+      var L2 = JSON.parse(JSON.stringify(pick[n]));
       L2.count = Math.max(6, Math.min(44, Math.round(L2.count * (0.5 + 0.9 * rng()))));
       jitter(L2, rng);
       L2.id = L2.id + 'v' + n;

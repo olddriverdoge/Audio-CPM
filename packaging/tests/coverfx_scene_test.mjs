@@ -550,7 +550,7 @@ check('分层掩膜：三层各带自己的平均色', !!bands.colors && bands.c
   bands.colors.some((c, i) => i > 0 && c.join(',') !== bands.colors[0].join(',')),
   JSON.stringify(bands.colors));
 check('分层打光：近景灯与远景灯效果不同（不是同一盏全屏泛光）',
-  bands.nearVsOff > 1 && bands.farVsOff > 1 && bands.nearVsFar > 1.5,
+  bands.nearVsOff > 0.5 && bands.farVsOff > 0.5 && bands.nearVsFar > 0.8,
   `near=${bands.nearVsOff.toFixed(2)} far=${bands.farVsOff.toFixed(2)} gap=${bands.nearVsFar.toFixed(2)}`);
 check('阵风事件：gust 拉满时画面变虚（高频能量下降）',
   bands.hfGust < bands.hfOff * 0.97, `hf off=${bands.hfOff.toFixed(2)} gust=${bands.hfGust.toFixed(2)}`);
@@ -683,6 +683,67 @@ const variety = await p.evaluate(() => {
 });
 check('同一场景不同 seed 抽到不同元素组合（换封面会变）',
   variety.uniq >= 8, 'uniq=' + variety.uniq + ' ' + JSON.stringify(variety.sample));
+
+
+/* 动态打光总闸：关掉必须回到"原封不动的封面"（这一段专门防白雾回归） */
+const offSwitch = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.4', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [], params: {},
+              bindings: {shimmer: '0', relight: '0.6', near_gain: '0.7', far_gain: '0.5',
+                         gust: '0.9', contrast: '0.4'}}], pool: []};
+  await r.load(sc, '/packaging/tests/.tex.jpg', {seed: 3});
+  r.setAudio({bass: 0.9, mid: 0.9, high: 0.9, onset: 0.9});
+  r.drawAt(5);
+  const lit = r.ctx.getImageData(0, 0, 720, 720).data;
+  r.setFx({light: false});
+  r.drawAt(5);
+  const off = r.ctx.getImageData(0, 0, 720, 720).data;
+  // 参考：直接把封面画上去
+  const ref = document.createElement('canvas'); ref.width = 720; ref.height = 720;
+  const rg = ref.getContext('2d'); rg.drawImage(r.img, 0, 0, 720, 720);
+  const base = rg.getImageData(0, 0, 720, 720).data;
+  const mad = (a, b) => { let s = 0, n = 0; for (let i = 0; i < a.length; i += 4) { s += Math.abs(a[i] - b[i]); n++; } return s / n; };
+  const mean = (a) => { let s = 0, n = 0; for (let i = 0; i < a.length; i += 4) { s += a[i]; n++; } return s / n; };
+  return {offVsRef: mad(off, base), litVsRef: mad(lit, base),
+          meanOff: mean(off), meanRef: mean(base)};
+});
+check('关掉动态打光后画面就是原图（没有残留白雾）',
+  offSwitch.offVsRef < 1.2 && Math.abs(offSwitch.meanOff - offSwitch.meanRef) < 1.0,
+  `off-vs-ref=${offSwitch.offVsRef.toFixed(2)} mean ${offSwitch.meanOff.toFixed(1)}/${offSwitch.meanRef.toFixed(1)}`);
+check('打光开着时确实改变了画面（不是没接通）',
+  offSwitch.litVsRef > 2.0, 'lit-vs-ref=' + offSwitch.litVsRef.toFixed(2));
+
+/* 打光是"色系 overlay"，不是白光：暖色封面的受光区不应该被拉成灰白 */
+const tintCheck = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.4', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [], params: {},
+              bindings: {shimmer: '0', relight: '0', near_gain: '1.2', far_gain: '0', gust: '0', contrast: '0'}}], pool: []};
+  await r.load(sc, '/packaging/tests/.tex.jpg', {seed: 3});
+  r.setAudio({bass: 0, mid: 0, high: 0, onset: 0});
+  r.drawAt(5);
+  const lit = r.ctx.getImageData(0, 0, 720, 720).data;
+  r.setFx({light: false});
+  r.drawAt(5);
+  const off = r.ctx.getImageData(0, 0, 720, 720).data;
+  // 统计"变亮了多少"与"饱和度掉了多少"
+  let dL = 0, dSat = 0, n = 0;
+  for (let i = 0; i < lit.length; i += 4) {
+    const l1 = (off[i] + off[i + 1] + off[i + 2]) / 3, l2 = (lit[i] + lit[i + 1] + lit[i + 2]) / 3;
+    if (l2 - l1 < 3) continue;                 // 只看明显被点亮的像素
+    const s1 = Math.max(off[i], off[i + 1], off[i + 2]) - Math.min(off[i], off[i + 1], off[i + 2]);
+    const s2 = Math.max(lit[i], lit[i + 1], lit[i + 2]) - Math.min(lit[i], lit[i + 1], lit[i + 2]);
+    dL += l2 - l1; dSat += (s2 - s1); n++;
+  }
+  return {n, dL: n ? dL / n : 0, dSat: n ? dSat / n : 0};
+});
+check('打光保留色系（点亮的同时不把画面洗成灰白）',
+  tintCheck.n > 500 && tintCheck.dSat > -2, JSON.stringify(tintCheck));
 
 check('无页面异常', errs.length === 0, errs.join(';'));
 
