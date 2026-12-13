@@ -40,7 +40,9 @@ if (!fs.existsSync(gray)) {
 }
 
 const page_html = `<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000">
-<canvas id="c"></canvas><script src="/frontend/js/scene-renderer.js"></script><script>
+<canvas id="c"></canvas>
+<script src="/frontend/js/scene-renderer.js"></script>
+<script src="/frontend/js/scene2d.js"></script><script>
 window.__scene = (els) => ({v:"1.1",canvas:[720,720],tag:"forest",layers:[
  {id:"ground",type:"base",src:"/packaging/tests/.gray.jpg",text_boxes:[],params:{},bindings:{}}].concat(els),pool:[]});
 window.__boot = async (seed, els) => {
@@ -91,7 +93,7 @@ await p.evaluate((l) => window.__boot(424242, l), one);
 const dir = await p.evaluate(() => {
   const fract = v => v - Math.floor(v);
   const h = (a, b) => fract(Math.sin(a * 127.1 + b * 311.7) * 43758.5453);
-  const life = 12, off = h(0.5, 7.31) * life;
+  const life = window.__r.layers[0].params.life, off = h(0.5, 7.31) * life;
   const k = Math.floor((3 + off) / life) + 1;
   const t1 = life * (k + 0.30) - off, t2 = t1 + 0.22 * life;
   const a = window.__cent(t1), b = window.__cent(t2);
@@ -129,6 +131,63 @@ for (const sd of [11, 22, 33, 44, 55]) {
   sets.add(out);
 }
 check('不同曲目 seed 组合不同', sets.size >= 3, [...sets].join(' | '));
+/* ---------- Canvas2D 兜底（无 WebGL2 的设备走这条） ---------- */
+const d2 = await p.evaluate(async (l) => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); cv.id = 'c2'; document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.1', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [], params: {}, bindings: {}}]
+      .concat(l), pool: []};
+  await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 424242});
+  window.__r2 = r;
+  const count = (t) => {
+    r.setAudio({bass: 0.5, mid: 0.55, high: 0.5, onset: 0.3}); r.drawAt(t);
+    const g = r.ctx, W = cv.width, H = cv.height;
+    const d = g.getImageData(0, 0, W, H).data;
+    let n = 0, sy = 0;
+    for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+      const i = (y * W + x) * 4;
+      const l2 = d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1;
+      if (l2 > 70 && d[i] > d[i + 2] * 1.15) { n++; sy += y; }
+    }
+    return {n, cy: n ? sy / n : 0};
+  };
+  const fract = v => v - Math.floor(v);
+  const h = (a, b) => fract(Math.sin(a * 127.1 + b * 311.7) * 43758.5453);
+  const life = window.__r.layers[0].params.life, off = h(0.5, 7.31) * life;
+  const k = Math.floor((3 + off) / life) + 1;
+  const t1 = life * (k + 0.30) - off, t2 = t1 + 0.22 * life;
+  const a = count(t1), b = count(t2), c = count(6);
+  return {n: c.n, y1: a.cy, y2: b.cy, n1: a.n, n2: b.n,
+          layers: r.layers.map(x => x.element)};
+}, LEAF.map(o => Object.assign({}, o, {count: 1})));
+check('Canvas2D 有元素覆盖', d2.n > 150, 'px=' + d2.n);
+check('Canvas2D 落叶向下', d2.n1 > 20 && d2.n2 > 20 && d2.y2 - d2.y1 > 6,
+  `cy ${d2.y1.toFixed(1)}→${d2.y2.toFixed(1)}`);
+
+const d2multi = await p.evaluate(async (l) => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); cv.id = 'c3'; document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.1', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [], params: {}, bindings: {}}]
+      .concat(l), pool: []};
+  await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 7});
+  const px = (audio) => {
+    r.setAudio(audio); r.drawAt(6);
+    const d = r.ctx.getImageData(0, 0, cv.width, cv.height).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 16) sum += d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1;
+    return sum;
+  };
+  return {quiet: px({bass: 0.05, mid: 0.05, high: 0.05, onset: 0}),
+          loud: px({bass: 0.9, mid: 0.9, high: 0.9, onset: 0.9})};
+}, LEAF);
+check('Canvas2D 随音频变化（打光+丰度）',
+  Math.abs(d2multi.loud - d2multi.quiet) / Math.max(1, d2multi.quiet) > 0.02,
+  `q=${Math.round(d2multi.quiet)} l=${Math.round(d2multi.loud)}`);
+
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 await b.close();

@@ -79,8 +79,12 @@ RECIPES = {
          "region": [0.15, 0.45, 0.85, 0.98], "color": [1.0, 0.80, 0.55], "audio": "onset"},
     ],
     "minimal": [
-        {"role": "atmosphere", "element": "mote", "count": "low", "motion": "drift",
-         "region": [0.0, 0.10, 1.0, 0.90], "color": [1.0, 1.0, 1.0], "audio": "high"},
+        {"role": "foreground", "element": "filament", "count": "low", "motion": "drift",
+         "region": [0.0, 0.15, 1.0, 0.92], "color": [0.86, 0.94, 1.0], "audio": "mid"},
+        {"role": "atmosphere", "element": "mote", "count": "mid", "motion": "rise",
+         "region": [0.0, 0.10, 1.0, 0.94], "color": [1.0, 1.0, 1.0], "audio": "high"},
+        {"role": "ambient", "element": "spark", "count": "low", "motion": "wander",
+         "region": [0.08, 0.25, 0.92, 0.92], "color": [1.0, 0.93, 0.78], "audio": "onset"},
     ],
 }
 

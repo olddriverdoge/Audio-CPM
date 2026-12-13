@@ -273,7 +273,7 @@
   function jitter(L, rng) {
     var p = L.params = L.params || {};
     var st = (p.size === undefined) ? 0.04 : p.size;
-    p.size = Math.max(0.010, Math.min(0.085, st * (0.80 + 0.45 * rng())));
+    p.size = Math.max(0.009, Math.min(0.052, st * (0.80 + 0.40 * rng())));
     p.size_depth = Math.max(0.006, p.size * (0.55 + 0.35 * rng()));
     p.life = (p.life === undefined ? 10 : p.life) * (0.80 + 0.45 * rng());
     p.sway = (p.sway === undefined ? 0.06 : p.sway) * (0.55 + 1.15 * rng());
@@ -563,6 +563,7 @@
     } catch (e) { return {webgl2: false, err: String(e)}; }
   };
   SceneRenderer.fnv = fnv;
+  SceneRenderer.buildLayers = buildLayers;
 
   root.SceneRenderer = SceneRenderer;
 })(typeof window !== 'undefined' ? window : globalThis);

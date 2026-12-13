@@ -67,9 +67,13 @@ const CoverFx = (() => {
   function paint(d) {
     const L = layers();
     if (!L) return;
-    if (d && d.scene && sceneSupported() && paintScene(d.scene)) {
+    if (d && d.scene && sceneSupported() && paintScene(d.scene, d.subject || '')) {
       L.bg.dataset.pfxMode = 'scene';
       st.mode = 'scene';
+      return;
+    }
+    // 场景已生效时，一次没带 scene 的探测结果（后端 ffmpeg 抖动等）不该拆掉画面
+    if (paintScene.live && st.mode === 'scene' && d && (d.subject || '') === st.sceneSubject) {
       return;
     }
     stopScene();
@@ -121,23 +125,53 @@ const CoverFx = (() => {
     return cv;
   }
 
+  function pickRenderer() {
+    if (typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports()) return 'scene';
+    if (typeof window.Scene2D === 'function' && window.Scene2D.supports()) return 'scene2d';
+    return '';
+  }
+
   function sceneSupported() {
-    return typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports();
+    return !!pickRenderer();
   }
 
   function reportCaps() {
     if (st._capsSent) return;
     st._capsSent = true;
-    var p = (typeof window.SceneRenderer === 'object' && window.SceneRenderer.probe)
+    var p = (typeof window.SceneRenderer === 'function' && window.SceneRenderer.probe)
       ? window.SceneRenderer.probe() : {webgl2: false};
+    p.canvas2d = (typeof window.Scene2D === 'function') && window.Scene2D.supports();
+    p.picked = pickRenderer();
     p.report = 'caps';
     report(p);
   }
 
-  /* 音频特征：优先 WebAudio analyser，退化为 0（不阻塞画面） */
+  /* 音频特征：优先原生桥（本地播放），其次 WebAudio analyser（WebDAV），都没有则 0 */
   function audioTap() {
     const out = {bass: 0, mid: 0, high: 0, onset: 0};
     try {
+      const nat = (typeof window.AudioCpmNative === 'object' && window.AudioCpmNative
+                  && typeof window.AudioCpmNative.spectrum === 'function');
+      if (nat) {
+        const r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
+        const bands = r && r.ok !== false && r.bands;
+        if (bands && bands.length >= 32) {
+          const n = bands.length;
+          const avg = (a, b) => {
+            let sum = 0, c = 0;
+            for (let i = Math.floor(a * n); i < Math.floor(b * n); i++) { sum += bands[i] || 0; c++; }
+            return c ? sum / c : 0;
+          };
+          out.bass = Math.min(1, avg(0, 0.10) * 1.15);
+          out.mid = Math.min(1, avg(0.10, 0.45) * 1.25);
+          out.high = Math.min(1, avg(0.45, 0.95) * 1.5);
+          const low = out.bass + out.mid * 0.5;
+          out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 5));
+          st.lastLow = low;
+          st.audioSrc = 'native';
+          return out;
+        }
+      }
       const core = window.__ac2WebAudioCore;
       if (core && core.analyser && !core.native && core.ctx) {
         const a = new Uint8Array(core.analyser.frequencyBinCount || 1024);
@@ -154,8 +188,10 @@ const CoverFx = (() => {
         out.mid = band(150, 2000);
         out.high = band(2000, 16000);
         const low = out.bass + out.mid * 0.5;
-        out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 6));
+        out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 5));
         st.lastLow = low;
+        st.audioSrc = 'webaudio';
+        return out;
       }
     } catch (_) {}
     return out;
@@ -168,8 +204,13 @@ const CoverFx = (() => {
       return;
     }
     if (st.audioTimer) return;
+    var tick = 0;
     st.audioTimer = setInterval(() => {
-      if (st.renderer) st.renderer.setAudio(audioTap());
+      var a = audioTap();
+      if (st.renderer) st.renderer.setAudio(a);
+      tick++;
+      if (tick === 60) report({audio: st.audioSrc || 'none', bass: Math.round(a.bass * 100),
+                               mid: Math.round(a.mid * 100), high: Math.round(a.high * 100)});
     }, 66);
   }
 
@@ -187,26 +228,46 @@ const CoverFx = (() => {
     } catch (_) {}
   }
 
-  function paintScene(scene) {
+  function paintScene(scene, subject) {
     const cv = sceneCanvas();
     if (!cv) return false;
     const bg = bgEl();
     if (bg) bg.classList.add('pfx-scene-on');
+    st.sceneSubject = subject || st.sceneSubject || '';
+    var token = (st.sceneToken = (st.sceneToken || 0) + 1);
     try {
-      if (!st.renderer) st.renderer = new window.SceneRenderer(cv);
-      if (!st.renderer.ok) { report({webgl2: false, rendered: false, why: 'no_gl_ctx'}); return false; }
+      var kind = st.rendererKind || pickRenderer();
+      if (!kind) { report({webgl2: false, canvas2d: false, rendered: false, why: 'no_renderer'}); return false; }
+      if (!st.renderer || st.rendererKind !== kind) {
+        if (st.renderer) { try { st.renderer.destroy(); } catch (_) {} }
+        st.renderer = (kind === 'scene')
+          ? new window.SceneRenderer(cv)
+          : new window.Scene2D(cv);
+        st.rendererKind = kind;
+      }
+      if (!st.renderer.ok) { report({webgl2: kind === 'scene', rendered: false, why: 'renderer_not_ok'}); return false; }
       var seed = window.SceneRenderer.fnv((st.path || '') + '|' + (scene.tag || ''));
       st.renderer.load(scene, scene.layers[0].src, {seed: seed}).then(function () {
+        if (token !== st.sceneToken) return;          // 已被更新的请求取代
         st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
         paintScene.live = true;
         syncRun();
         startAudio(false);
-        report({webgl2: true, rendered: true, tag: scene.tag,
-                elements: st.renderer.layers.map(function (l) { return l.element; }),
-                seed: seed});
+        report({webgl2: kind === 'scene', canvas2d: kind === 'scene2d', rendered: true,
+                tag: scene.tag, elements: st.renderer.layers.map(function (l) { return l.element; }),
+                layers: st.renderer.layers.length, seed: seed});
       }).catch(function (e) {
+        if (token !== st.sceneToken) return;
+        report({webgl2: kind === 'scene', rendered: false, why: String(e && e.message || e).slice(0, 120)});
+        // WebGL 装载/编译失败 → 立刻降级到 Canvas2D 再试一次
+        if (kind === 'scene' && typeof window.Scene2D === 'function' && window.Scene2D.supports()) {
+          try { st.renderer.destroy(); } catch (_) {}
+          st.renderer = null;
+          st.rendererKind = 'scene2d';
+          paintScene(scene, st.sceneSubject);
+          return;
+        }
         paintScene.live = false;
-        report({webgl2: true, rendered: false, why: String(e && e.message || e).slice(0, 120)});
       });
       return true;
     } catch (_) {
@@ -218,6 +279,8 @@ const CoverFx = (() => {
   function stopScene() {
     paintScene.live = false;
     st.sceneTag = '';
+    st.sceneSubject = '';
+    st.sceneToken = (st.sceneToken || 0) + 1;
     if (st.renderer) { try { st.renderer.stop(); } catch (_) {} }
     startAudio(true);
     const bg = bgEl();
