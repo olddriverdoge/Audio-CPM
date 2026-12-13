@@ -15,17 +15,38 @@ from typing import Dict, List, Optional
 
 SCENE_VER = "1.1"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
+ENV = None
+_BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
+LAST_ERROR = ''
+
+
+def set_runner(builder=None, env=None):
+    """注入 ffmpeg 路径解析（Android 下 ffbin.cmd），否则退回 PATH 里的 ffmpeg。"""
+    global _BUILD, ENV
+    _BUILD = builder
+    ENV = env
+
+
+def _argv(args):
+    if _BUILD:
+        try:
+            return list(_BUILD(*args))
+        except Exception:
+            pass
+    return [FFMPEG] + list(args)
 
 # ---------------------------------------------------------------- recipes
 # 槽位：role=前景/环境/氛围，element 引用元素库，档位 low/mid/high
 RECIPES = {
     "forest": [
         {"role": "foreground", "element": "leaf", "count": "mid", "motion": "fall",
-         "region": [0.0, 0.02, 0.62, 1.04], "color": [0.90, 0.82, 0.32], "audio": "mid"},
+         "region": [0.0, 0.02, 0.62, 1.04], "color": [0.90, 0.82, 0.32], "audio": "mid",
+         "size_mul": 1.30},
         {"role": "ambient", "element": "firefly", "count": "low", "motion": "wander",
          "region": [0.02, 0.22, 0.72, 0.86], "color": [1.0, 0.86, 0.45], "audio": "high"},
         {"role": "atmosphere", "element": "mote", "count": "mid", "motion": "rise",
-         "region": [0.05, 0.30, 0.90, 0.95], "color": [1.0, 1.0, 1.0], "audio": "high"},
+         "region": [0.05, 0.30, 0.90, 0.95], "color": [1.0, 0.97, 0.88], "audio": "high",
+         "size_mul": 0.55},
     ],
     "water": [
         {"role": "ambient", "element": "spark", "count": "low", "motion": "rise",
@@ -63,22 +84,96 @@ RECIPES = {
     ],
 }
 
+# 可选元素池：同一专辑不同曲目按 seed 抽取，保证"基调一致、细节不同"
+POOL = {
+    "forest": [
+        {"element": "bird", "count": "low", "motion": "fly",
+         "region": [0.05, 0.05, 0.95, 0.45], "color": [0.18, 0.16, 0.14], "audio": "mid"},
+        {"element": "mote", "count": "high", "motion": "rise",
+         "region": [0.0, 0.20, 1.0, 0.98], "color": [1.0, 0.96, 0.84], "audio": "high"},
+        {"element": "spark", "count": "low", "motion": "wander",
+         "region": [0.10, 0.35, 0.90, 0.92], "color": [1.0, 0.78, 0.36], "audio": "onset"},
+        {"element": "rain", "count": "low", "motion": "fall",
+         "region": [0.0, -0.10, 1.0, 0.85], "color": [0.72, 0.80, 0.92], "audio": "high",
+         "size_mul": 0.35},
+        {"element": "snow", "count": "low", "motion": "fall",
+         "region": [0.0, -0.10, 1.0, 0.90], "color": [0.95, 0.97, 1.0], "audio": "mid",
+         "size_mul": 0.35},
+        {"element": "leaf", "count": "low", "motion": "fall",
+         "region": [0.35, 0.02, 1.00, 1.04], "color": [0.72, 0.68, 0.30], "audio": "mid"},
+    ],
+    "water": [
+        {"element": "mote", "count": "high", "motion": "rise",
+         "region": [0.0, 0.25, 1.0, 1.0], "color": [0.92, 0.96, 1.0], "audio": "high"},
+        {"element": "spark", "count": "mid", "motion": "wander",
+         "region": [0.10, 0.35, 0.90, 0.95], "color": [1.0, 0.76, 0.46], "audio": "onset"},
+        {"element": "bird", "count": "low", "motion": "fly",
+         "region": [0.05, 0.08, 0.95, 0.42], "color": [0.20, 0.22, 0.24], "audio": "mid"},
+    ],
+    "sky": [
+        {"element": "snow", "count": "mid", "motion": "fall",
+         "region": [0.0, -0.10, 1.0, 0.95], "color": [0.96, 0.98, 1.0], "audio": "high"},
+        {"element": "spark", "count": "low", "motion": "wander",
+         "region": [0.10, 0.30, 0.90, 0.90], "color": [1.0, 0.90, 0.62], "audio": "onset"},
+        {"element": "bird", "count": "low", "motion": "fly",
+         "region": [0.05, 0.10, 0.95, 0.55], "color": [0.16, 0.15, 0.14], "audio": "mid"},
+    ],
+    "night": [
+        {"element": "filament", "count": "mid", "motion": "drift",
+         "region": [0.0, 0.10, 1.0, 0.95], "color": [0.58, 0.78, 1.0], "audio": "high"},
+        {"element": "spark", "count": "low", "motion": "wander",
+         "region": [0.05, 0.20, 0.95, 0.90], "color": [0.86, 0.92, 1.0], "audio": "onset"},
+        {"element": "snow", "count": "low", "motion": "fall",
+         "region": [0.0, -0.10, 1.0, 0.95], "color": [0.90, 0.94, 1.0], "audio": "mid"},
+    ],
+    "fire": [
+        {"element": "spark", "count": "high", "motion": "rise",
+         "region": [0.05, 0.30, 0.95, 1.0], "color": [1.0, 0.62, 0.28], "audio": "onset"},
+        {"element": "mote", "count": "mid", "motion": "rise",
+         "region": [0.0, 0.20, 1.0, 0.95], "color": [1.0, 0.86, 0.62], "audio": "high"},
+    ],
+    "character": [
+        {"element": "spark", "count": "mid", "motion": "wander",
+         "region": [0.10, 0.35, 0.90, 0.95], "color": [1.0, 0.82, 0.58], "audio": "onset"},
+        {"element": "mote", "count": "high", "motion": "rise",
+         "region": [0.0, 0.15, 1.0, 0.98], "color": [1.0, 0.98, 0.94], "audio": "high"},
+        {"element": "snow", "count": "low", "motion": "fall",
+         "region": [0.0, -0.10, 1.0, 0.95], "color": [0.94, 0.96, 1.0], "audio": "mid"},
+        {"element": "bird", "count": "low", "motion": "fly",
+         "region": [0.02, 0.05, 0.98, 0.40], "color": [0.22, 0.22, 0.24], "audio": "mid"},
+    ],
+    "minimal": [
+        {"element": "mote", "count": "mid", "motion": "rise",
+         "region": [0.0, 0.20, 1.0, 0.98], "color": [1.0, 1.0, 1.0], "audio": "high"},
+        {"element": "filament", "count": "low", "motion": "drift",
+         "region": [0.0, 0.20, 1.0, 0.90], "color": [0.86, 0.94, 0.96], "audio": "mid"},
+        {"element": "spark", "count": "low", "motion": "wander",
+         "region": [0.10, 0.30, 0.90, 0.90], "color": [1.0, 0.94, 0.80], "audio": "onset"},
+    ],
+}
+
 COUNT = {"low": 12, "mid": 26, "high": 42}
 SIZE = {"low": 0.028, "mid": 0.040, "high": 0.055}
 
 
 def _ffmpeg_pixels(path: str, w: int, h: int, gray: bool = False) -> Optional[bytes]:
     fmt = "gray" if gray else "rgb24"
-    cmd = [FFMPEG, "-v", "error", "-i", path, "-vf",
-           "scale=%d:%d:flags=area" % (w, h), "-f", "rawvideo", "-pix_fmt", fmt, "-"]
+    cmd = _argv(["-v", "error", "-i", path, "-vf",
+                 "scale=%d:%d:flags=area" % (w, h), "-f", "rawvideo", "-pix_fmt", fmt, "-"])
+    global LAST_ERROR
     try:
-        out = subprocess.run(cmd, capture_output=True, timeout=20)
-        return out.stdout if out.returncode == 0 else None
-    except Exception:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=20, env=ENV)
+        if out.returncode != 0:
+            LAST_ERROR = 'ffmpeg rc=%s' % out.returncode
+            return None
+        return out.stdout
+    except Exception as e:
+        LAST_ERROR = str(e)[:160]
         return None
 
 
-def detect_text_boxes(path: str, w: int = 96, h: int = 96) -> List[List[float]]:
+def detect_text_boxes(path: str, w: int = 128, h: int = 128) -> List[List[float]]:
     """启发式文字框：高亮 + 局部高对比 + 位于下三分之一或顶部条带。
 
     返回归一化 [x0,y0,x1,y1]，y 向下。找不到返回 []。
@@ -95,10 +190,10 @@ def detect_text_boxes(path: str, w: int = 96, h: int = 96) -> List[List[float]]:
     for y in range(1, h - 1):
         for x in range(1, w - 1):
             v = at(x, y)
-            if v < 148:                      # 亮部（放宽，兼容亮背景上的白字）
+            if v < 120:                      # 亮部（放宽，兼容亮背景上的白字）
                 continue
             local = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) * 0.25
-            if v - local < 20:               # 比周围更亮才算笔画
+            if v - local < 13:               # 比周围更亮才算笔画
                 continue
             bright[y][x] = True
 
@@ -124,23 +219,22 @@ def detect_text_boxes(path: str, w: int = 96, h: int = 96) -> List[List[float]]:
                         if 0 <= nx < w and 0 <= ny < h and bright[ny][nx] and not seen[ny][nx]:
                             seen[ny][nx] = True
                             stack.append((nx, ny))
-            if n < 28:                        # 太小的噪点丢掉
+            if n < 26:                        # 太小的噪点丢掉
                 continue
             bx0, bx1 = min(xs), max(xs)
             by0, by1 = min(ys), max(ys)
             bw = (bx1 - bx0) / w
             bh = (by1 - by0) / h
-            if bw < 0.06 or bh < 0.012:
+            if bw < 0.05 or bh < 0.010:
                 continue
-            if bw > 0.72 and bh > 0.42:      # 过大，多半是背景块
+            if bw > 0.80 and bh > 0.50:      # 过大，多半是背景块
                 continue
-            cy = (by0 + by1) / 2.0 / h
-            if not (cy > 0.45 or cy < 0.25):   # 文字通常在下部或顶部
+            if bw * bh > 0.26:               # 单块占面积太大，是背景不是文字
                 continue
             boxes.append([bx0 / w, by0 / h, (bx1 + 1) / w, (by1 + 1) / h])
 
     boxes.sort(key=lambda b: -(b[2] - b[0]) * (b[3] - b[1]))
-    boxes = boxes[:3]
+    boxes = boxes[:4]
     pad = 0.008
     return [[max(0.0, b[0] - pad), max(0.0, b[1] - pad),
              min(1.0, b[2] + pad), min(1.0, b[3] + pad)] for b in boxes]
@@ -204,7 +298,7 @@ def classify(mean_rgb: tuple, stats: Optional[Dict] = None,
 
 def _layer_from_slot(slot: Dict, idx: int) -> Dict:
     cnt = COUNT.get(slot.get("count", "mid"), 26)
-    size = SIZE.get(slot.get("count", "mid"), 0.040)
+    size = SIZE.get(slot.get("count", "mid"), 0.040) * float(slot.get("size_mul", 1.0))
     audio = slot.get("audio", "mid")
     alpha_expr = {
         "bass": "0.45 + 0.45*a.bass",
@@ -231,6 +325,7 @@ def _layer_from_slot(slot: Dict, idx: int) -> Dict:
             "alpha_far": 0.22,
             "life": 12.0 if slot["element"] == "leaf" else 10.0,
         },
+        "audio": audio,
         "bindings": {"alpha": alpha_expr},
     }
 
@@ -265,9 +360,13 @@ def build_scene(cover_path: str, stats: Optional[Dict] = None,
         }]
         for i, s in enumerate(slots):
             layers.append(_layer_from_slot(s, i))
+        pool = [_layer_from_slot(dict(sl), 10 + i)
+                for i, sl in enumerate(POOL.get(scene_tag) or POOL["minimal"])]
         return {"v": SCENE_VER, "canvas": [canvas, canvas],
-                "tag": scene_tag, "layers": layers}
-    except Exception:
+                "tag": scene_tag, "layers": layers, "pool": pool}
+    except Exception as e:
+        global LAST_ERROR
+        LAST_ERROR = 'build:%s' % str(e)[:140]
         return None
 
 

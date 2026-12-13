@@ -106,6 +106,9 @@ const CoverFx = (() => {
   }
 
   /* ---------- scene 模式（WebGL2） ---------- */
+  if (document.readyState !== 'loading') setTimeout(reportCaps, 1200);
+  else document.addEventListener('DOMContentLoaded', function () { setTimeout(reportCaps, 1200); });
+
   function sceneCanvas() {
     const bg = bgEl();
     if (!bg) return null;
@@ -120,6 +123,15 @@ const CoverFx = (() => {
 
   function sceneSupported() {
     return typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports();
+  }
+
+  function reportCaps() {
+    if (st._capsSent) return;
+    st._capsSent = true;
+    var p = (typeof window.SceneRenderer === 'object' && window.SceneRenderer.probe)
+      ? window.SceneRenderer.probe() : {webgl2: false};
+    p.report = 'caps';
+    report(p);
   }
 
   /* 音频特征：优先 WebAudio analyser，退化为 0（不阻塞画面） */
@@ -161,6 +173,20 @@ const CoverFx = (() => {
     }, 66);
   }
 
+  function report(d) {
+    try {
+      if (d && d.rendered !== undefined) {
+        var k = JSON.stringify(d);
+        if (st._lastReport === k) return;
+        st._lastReport = k;
+      }
+      fetch('/api/coverfx/client', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(d || {})
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
   function paintScene(scene) {
     const cv = sceneCanvas();
     if (!cv) return false;
@@ -168,13 +194,20 @@ const CoverFx = (() => {
     if (bg) bg.classList.add('pfx-scene-on');
     try {
       if (!st.renderer) st.renderer = new window.SceneRenderer(cv);
-      if (!st.renderer.ok) return false;
-      st.renderer.load(scene, scene.layers[0].src).then(() => {
-        st.sceneTag = (scene.tag || '') + '/' + scene.layers.length + 'L';
+      if (!st.renderer.ok) { report({webgl2: false, rendered: false, why: 'no_gl_ctx'}); return false; }
+      var seed = window.SceneRenderer.fnv((st.path || '') + '|' + (scene.tag || ''));
+      st.renderer.load(scene, scene.layers[0].src, {seed: seed}).then(function () {
+        st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
         paintScene.live = true;
         syncRun();
         startAudio(false);
-      }).catch(() => { paintScene.live = false; });
+        report({webgl2: true, rendered: true, tag: scene.tag,
+                elements: st.renderer.layers.map(function (l) { return l.element; }),
+                seed: seed});
+      }).catch(function (e) {
+        paintScene.live = false;
+        report({webgl2: true, rendered: false, why: String(e && e.message || e).slice(0, 120)});
+      });
       return true;
     } catch (_) {
       return false;

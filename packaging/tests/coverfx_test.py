@@ -146,6 +146,23 @@ try:
     check('超范围钳制到 1440', coverfx._clamp_px(99999) == 1440)
     check('超下限钳制到 240', coverfx._clamp_px(10) == 240)
 
+    # scene：粒子层、可选池、音频绑定、逐曲目 seed 差异化
+    from backend import scene_gen
+    sc = coverfx._scene_for(r4['hash'], os.path.join(coverfx.FX_DIR, r4['hash'][:2], r4['hash'], 'subject.jpg'), None)
+    check('ensure 返回 scene 字段', 'scene' in r4, str(sorted(r4.keys())))
+    check('scene 生成', bool(sc), scene_gen.LAST_ERROR)
+    if sc:
+        parts = [l for l in sc['layers'] if l.get('type') == 'particle']
+        check('scene 有粒子层', len(parts) >= 1)
+        check('粒子层带音频绑定', all('audio' in l for l in parts))
+        check('scene 有可选池', len(sc.get('pool') or []) >= 1)
+        check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
+        # 前端按曲目 seed 抽层：同一 scene 不同 seed 应给出不同组合
+        check('scene 稳定（同封面同结果）',
+              [l.get('element') for l in coverfx._scene_for(
+                  r4['hash'], os.path.join(coverfx.FX_DIR, r4['hash'][:2], r4['hash'], 'subject.jpg'), None)['layers']]
+              == [l.get('element') for l in sc['layers']])
+
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

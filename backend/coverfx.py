@@ -219,6 +219,16 @@ def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
 
 
 _SCENE_CACHE: Dict[str, Optional[Dict]] = {}
+_CLIENT: Dict = {}
+
+
+def client_report(d: Optional[Dict] = None) -> Dict:
+    """前端渲染器自报状态（WebGL2/是否生效/报错），给 diag 用。"""
+    if d:
+        _CLIENT.clear()
+        _CLIENT.update({k: d[k] for k in d if isinstance(k, str)})
+        _CLIENT['ts'] = time.time()
+    return dict(_CLIENT)
 
 
 def _scene_for(h: str, subject_p: str, st: Optional[Dict]) -> Optional[Dict]:
@@ -228,6 +238,7 @@ def _scene_for(h: str, subject_p: str, st: Optional[Dict]) -> Optional[Dict]:
         return _SCENE_CACHE[key]
     sc = None
     try:
+        scene_gen.set_runner(ffbin.cmd, ffbin.ENV)
         sc = scene_gen.build_scene(subject_p, st)
         if sc:
             sc['layers'][0]['src'] = _url_for(h, 'subject.jpg')
@@ -386,7 +397,8 @@ def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True,
     直接给 /api/playback/diag 用，用户不用自己拼 path 参数。
     """
     out = {"ok": True, "input": path, "ffmpeg": ffbin.available(),
-           "max_px": _clamp_px(max_px), "compute": bool(compute)}
+           "max_px": _clamp_px(max_px), "compute": bool(compute),
+           "client": client_report()}
     if not path:
         out.update({"ok": False, "error": "no_playing"})
         return out
@@ -410,6 +422,15 @@ def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True,
               "probe_err", "sub_err", "bg_err"):
         if k in d:
             out[k] = d[k]
+    sc = d.get("scene")
+    if sc:
+        out["scene"] = {"tag": sc.get("tag"),
+                        "elements": [l.get("element") for l in sc.get("layers", []) if l.get("type") == "particle"],
+                        "pool": [l.get("element") for l in sc.get("pool", [])],
+                        "text_boxes": len((sc.get("layers") or [{}])[0].get("text_boxes") or [])}
+    else:
+        out["scene"] = {"why": scene_gen.LAST_ERROR or "scene_failed"}
+    out["client"] = client_report()
     out["ok"] = bool(d.get("ok"))
     return out
 

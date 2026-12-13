@@ -50,6 +50,12 @@ async def fx_skip(request: Request):
     return _json(out)
 
 
+async def fx_client(request: Request):
+    """前端渲染器上报 WebGL2 能力与渲染结果，供 /api/playback/diag 定位。"""
+    data = await body(request)
+    return _json({"ok": True, "client": coverfx.client_report(data)})
+
+
 async def fx_prune(request: Request):
     return _json(await run_in_threadpool(coverfx.prune))
 
@@ -60,4 +66,5 @@ routes = [
     Route('/api/coverfx/clear', fx_clear, methods=['POST']),
     Route('/api/coverfx/skip', fx_skip, methods=['POST']),
     Route('/api/coverfx/prune', fx_prune, methods=['POST']),
+    Route('/api/coverfx/client', fx_client, methods=['POST']),
 ]

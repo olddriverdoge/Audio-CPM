@@ -84,6 +84,74 @@
 
   var VS = '#version 300 es\nin vec2 p;out vec2 vUv;void main(){vUv=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}';
 
+  // ---- 粒子：实例化四边形（每颗粒子只画自己的小方块，不再全屏逐像素循环）
+  var PVS = [
+    '#version 300 es',
+    'in vec2 aCorner;',
+    'uniform float uT,uLife,uSize,uSizeDepth,uSway,uSpin,uAspect,uAlpha,uAlphaFar,uAudio,uLayerSeed;',
+    'uniform vec4 uRegion;uniform int uMotion;uniform vec2 uOff;',
+    'out vec2 vQ;out vec2 vUvS;flat out float vSeed;flat out float vDep;flat out float vRot;',
+    'flat out float vFlip;flat out float vAlpha;flat out float vAge;',
+    'float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}',
+    'float h11(float x){return fract(sin(x*127.1+7.0)*43758.5453);}',
+    'void main(){',
+    '  float ls=uLayerSeed;',
+    '  float fi=float(gl_InstanceID)+0.5;',
+    '  float off=hash(vec2(fi,7.31))*uLife;',
+    '  float gait=(uT+off)/uLife;',
+    '  float gen=floor(gait), age=fract(gait);',
+    '  float seed=fi+gen*97.0+ls*137.0;',
+    '  float hx=hash(vec2(seed,1.0)), hy=hash(vec2(seed,4.3));',
+    '  float hd=hash(vec2(seed,9.1)), hs=hash(vec2(seed,6.2));',
+    '  float dep=0.30+0.70*hd;',
+    '  float sx=uRegion.x+(uRegion.z-uRegion.x)*hx;',
+    '  float sy=uRegion.y+(uRegion.w-uRegion.y)*hy;',
+    '  float ph=fi*1.7+ls*6.283;',
+    '  vec2 pos;',
+    '  if(uMotion==0)      pos=vec2(sx+uSway*sin(age*uLife*0.9+ph)*(0.4+0.6*dep), sy+age*(uRegion.w-sy)+age*age*0.18);',
+    '  else if(uMotion==1) pos=vec2(sx+uSway*0.6*sin(age*uLife*1.1+ph)*dep, sy-age*(sy-(uRegion.y-0.18)));',
+    '  else if(uMotion==2) pos=vec2(sx+age*((uRegion.z+0.2)-sx), sy+uSway*0.35*sin(age*uLife*0.7+fi));',
+    '  else if(uMotion==3) pos=vec2(sx+uSway*sin(age*uLife*0.37+fi*1.3)*0.6, sy+uSway*cos(age*uLife*0.29+fi*2.1)*0.6);',
+    '  else                pos=vec2(uRegion.x-(uRegion.z-uRegion.x)*0.3+age*(uRegion.z-uRegion.x)*1.6, sy+uSway*0.2*sin(age*uLife*1.4+fi*2.1));',
+    '  float lat=(0.025+0.045*ls)*sin(uT*(0.035+0.02*ls)+ls*3.0);',
+    '  pos.x+=lat; pos.y+=lat*0.35;',
+    '  float mood=0.5+0.5*sin(uT*(0.045+0.030*ls)+ls*6.283);',
+    '  float eve=0.5+0.5*sin(uT*(0.100+0.090*h11(seed))+h11(seed*2.3)*6.283);',
+    '  float gate=smoothstep(0.14,0.62,mood*0.62+eve*0.58);',
+    '  float sz=(uSize+uSizeDepth*dep)*(0.82+0.36*eve);',
+    '  float rot=age*uLife*uSpin*(0.5+hs)+ph;',
+    '  float env=min(1.0,age/0.16)*min(1.0,(1.0-age)/0.22);',
+    '  float al=(uAlphaFar+(uAlpha-uAlphaFar)*dep)*env;',
+    '  al*=(0.12+1.05*gate)*(0.62+0.72*uAudio);',
+    '  float flipv=cos(age*(2.2+1.6*h11(seed*1.7))+seed);',
+    '  vec2 vv=vec2(sz*uAspect,sz);',
+    '  vv.x*=0.42+0.58*abs(flipv);',
+    '  vec2 wp=pos+aCorner*vv+uOff;',
+    '  vQ=aCorner;vUvS=wp;vSeed=seed;vDep=dep;vRot=rot;vFlip=flipv;vAlpha=al;vAge=age;',
+    '  if(age<0.02||age>0.985||pos.y<uRegion.y-0.35||pos.y>uRegion.w+0.35||pos.x<uRegion.x-0.40||pos.x>uRegion.z+0.40){',
+    '    gl_Position=vec4(3.0,3.0,0.0,1.0);return;',
+    '  }',
+    '  gl_Position=vec4(wp.x*2.0-1.0,1.0-wp.y*2.0,0.0,1.0);',
+    '}'
+  ].join('\n');
+
+  var PFS_HEAD = [
+    '#version 300 es',
+    'precision highp float;',
+    'in vec2 vQ;in vec2 vUvS;flat in float vSeed;flat in float vDep;flat in float vRot;',
+    'flat in float vFlip;flat in float vAlpha;flat in float vAge;',
+    'uniform int uElem;uniform vec3 uColor;uniform sampler2D uImg;uniform float uShade;',
+    'uniform vec4 uBoxA[4];uniform int uBoxN;',
+    'float tmask(vec2 uv){float m=0.0;float f=0.022;',
+    '  for(int i=0;i<4;i++){if(i>=uBoxN)break;vec4 r=uBoxA[i];',
+    '    vec2 a=smoothstep(r.xy-vec2(f),r.xy+vec2(f),uv);',
+    '    vec2 b=1.0-smoothstep(r.zw-vec2(f),r.zw+vec2(f),uv);',
+    '    m=max(m,a.x*a.y*b.x*b.y);}',
+    '  return m;}',
+    'out vec4 o;'
+  ].join('\n');
+
+
   function fx(v) { return Number(v).toFixed(4); }
 
   function baseFS(scene) {
@@ -120,88 +188,108 @@
     ].join('\n');
   }
 
-  function particleBody(parts) {
-    return parts.map(function (L, idx) {
-      var P = Object.assign({
-        count: 20, size: 0.04, size_depth: 0.03, speed: 0.04, sway: 0.06,
-        spin: 0.9, alpha: 0.85, alpha_far: 0.30, breathe: 0, life: 7
-      }, L.params || {});
-      var n = Math.min(P.count, 48);
-      var mo = ['fall', 'rise', 'drift', 'wander', 'fly'].indexOf(L.motion || 'fall');
-      if (mo < 0) mo = 0;
-      var r = L.region || [0, 0, 1, 1];
-      var col = L.color || [1, 1, 1];
-      var asp = (L.aspect === undefined) ? 0.62 : L.aspect;
-      var fn = ELEM_FN[L.element] || 'eMote';
-      var pos;
-      if (mo === 0) pos = 'vec2(sx+' + fx(P.sway) + '*sin(age*' + fx(P.life) + '*0.9+ph)*(0.4+0.6*dep), sy+age*(' + fx(r[3]) + '-sy)+age*age*0.18)';
-      else if (mo === 1) pos = 'vec2(sx+' + fx(P.sway) + '*0.6*sin(age*' + fx(P.life) + '*1.1+ph)*dep, sy-age*(sy-(' + fx(r[1]) + '-0.18)))';
-      else if (mo === 2) pos = 'vec2(sx+age*((' + fx(r[2]) + '+0.2)-sx), sy+' + fx(P.sway) + '*0.35*sin(age*' + fx(P.life) + '*0.7+fi))';
-      else if (mo === 3) pos = 'vec2(sx+' + fx(P.sway) + '*sin(age*' + fx(P.life) + '*0.37+fi*1.3)*0.6, sy+' + fx(P.sway) + '*cos(age*' + fx(P.life) + '*0.29+fi*2.1)*0.6)';
-      else pos = 'vec2(' + fx(r[0]) + '-' + fx((r[2] - r[0]) * 0.3) + '+age*' + fx((r[2] - r[0]) * 1.6) + ', sy+' + fx(P.sway) + '*0.2*sin(age*' + fx(P.life) + '*1.4+fi*2.1))';
+  var ELEM_ID = {leaf: 0, firefly: 1, mote: 2, spark: 3, rain: 4, snow: 5, bird: 6, filament: 7};
 
-      return [
-        'for(int i=0;i<' + n + ';i++){',
-        '  float fi=float(i)+0.5;',
-        '  float off=hash(vec2(fi,7.31))*' + fx(P.life) + ';',
-        '  float gait=(uT+off)/' + fx(P.life) + ';',
-        '  float gen=floor(gait), age=fract(gait);',
-        '  if(age<0.02||age>0.985) continue;',
-        '  float seed=fi+gen*97.0;',
-        '  float hx=hash(vec2(seed,1.0)), hy=hash(vec2(seed,4.3));',
-        '  float hd=hash(vec2(seed,9.1)), hs=hash(vec2(seed,6.2));',
-        '  float dep=0.30+0.70*hd;',
-        '  float sx=' + fx(r[0]) + '+' + fx(r[2] - r[0]) + '*hx, sy=' + fx(r[1]) + '+' + fx(r[3] - r[1]) + '*hy;',
-        '  float ph=fi*1.7;',
-        '  vec2 pos=' + pos + ';',
-        '  if(pos.y<' + fx(r[1] - 0.3) + '||pos.y>' + fx(r[3] + 0.3) + '||pos.x<' + fx(r[0] - 0.35) + '||pos.x>' + fx(r[2] + 0.35) + ') continue;',
-        '  float sz=' + fx(P.size) + '+' + fx(P.size_depth) + '*dep;',
-        '  float rot=age*' + fx(P.life) + '*' + fx(P.spin) + '*(0.5+hs)+ph;',
-        '  float env=min(1.0,age/0.16)*min(1.0,(1.0-age)/0.22);',
-        '  float al=(' + fx(P.alpha_far) + '+(' + fx(P.alpha) + '-' + fx(P.alpha_far) + ')*dep)*env;',
-        (P.breathe > 0 ? '  al*=(1.0-' + fx(P.breathe) + '*0.5)+' + fx(P.breathe) + '*0.5*sin(uT*2.0+fi*3.1);' : ''),
-        '  vec2 vv=vec2(sz*' + fx(asp) + ',sz);',
-        '  float flipv=cos(age*(2.2+1.6*h11(seed*1.7))+seed);',
-        '  vv.x*=0.42+0.58*abs(flipv);',
-        '  vec2 q=(vUv-pos)/vv;',
-        '  float cs=cos(rot),sn=sin(rot);q=mat2(cs,sn,-sn,cs)*q;',
-        '  float pxq=1.35/(uRes.y*sz);',
-        '  float soft=max(pxq*(1.0+2.4*(1.0-dep)),0.012);',
-        '  vec4 EL=' + fn + '(q,seed,age,uT,flipv,soft);',
-        '  float wnd=1.0-smoothstep(0.44,0.54,length(q));',
-        '  float a=EL.a*wnd;',
-        '  float cov=a*al*(1.0-tx);',
-        '  acc+=EL.rgb*vec3(' + fx(col[0]) + ',' + fx(col[1]) + ',' + fx(col[2]) + ')*cov;',
-        '  accA=max(accA,cov);',
-        '}'
-      ].join('\n');
-    }).join('\n');
-  }
-
-  function particleFS(scene) {
-    var parts = scene.layers.filter(function (l) { return l.type === 'particle'; });
-    var boxes = (scene.layers[0] && scene.layers[0].text_boxes) || [];
-    var boxCode = boxes.map(function (b) {
-      return 'tb=max(tb,box(vUv,vec4(' + fx(b[0]) + ',' + fx(1 - b[3]) + ',' + fx(b[2]) + ',' + fx(1 - b[1]) + '),0.028));';
-    }).join('\n  ');
+  function particleFS() {
+    var disp = [
+      '  vec4 EL=vec4(0.0);',
+      '  if(uElem==0) EL=eLeaf(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==1) EL=eFirefly(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==2) EL=eMote(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==3) EL=eSpark(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==4) EL=eRain(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==5) EL=eSnow(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else if(uElem==6) EL=eBird(q,vSeed,vAge,uT,vFlip,soft);',
+      '  else EL=eFilament(q,vSeed,vAge,uT,vFlip,soft);'
+    ].join('\n');
     return [
-      '#version 300 es',
-      'precision highp float;in vec2 vUv;out vec4 o;',
-      'uniform sampler2D uImg;uniform vec2 uRes;uniform float uT;',
-      'float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}',
-      'float box(vec2 uv,vec4 r,float f){vec2 a=smoothstep(r.xy-vec2(f),r.xy+vec2(f),uv);',
-      '  vec2 b=1.0-smoothstep(r.zw-vec2(f),r.zw+vec2(f),uv);return a.x*a.y*b.x*b.y;}',
+      PFS_HEAD,
+      'uniform float uT;',
       LIB,
       'void main(){',
-      '  float tx=0.0;float tb=0.0;',
-      '  ' + boxCode,
-      '  tx=max(tx,tb);',
-      '  vec3 acc=vec3(0.0);float accA=0.0;',
-      particleBody(parts),
-      '  o=vec4(acc,accA);',
+      '  vec2 q=vQ;',
+      '  float c=cos(-vRot),s=sin(-vRot);',
+      '  q=mat2(c,s,-s,c)*q;',
+      '  float soft=0.05+0.07*(1.0-vDep);',
+      '  float wnd=1.0-smoothstep(0.66,1.00,length(q));',
+      disp,
+      '  float a=EL.a*wnd*vAlpha*(1.0-tmask(vUvS));',
+      '  if(a<=0.002) discard;',
+      '  vec3 rgb=EL.rgb*(0.55+0.95*uColor);',
+      '  rgb*=uShade;',
+      '  o=vec4(rgb*a,a);',
       '}'
     ].join('\n');
   }
+
+  /* ---------- 版本变体：同专辑不同曲目按 seed 抽不同元素组合 ---------- */
+  function fnv(str) {
+    var h = 2166136261 >>> 0;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return h >>> 0;
+  }
+  function mulberry(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  function buildLayers(scene, seed) {
+    if (!seed) return (scene.layers || []).slice();
+    var rng = mulberry(seed);
+    var out = [], used = {};
+    var parts = (scene.layers || []).filter(function (l) { return l.type === 'particle'; });
+    (scene.layers || []).forEach(function (L) {
+      if (L.type !== 'particle') { out.push(JSON.parse(JSON.stringify(L))); return; }
+    });
+    // 前景（第一层粒子）视为专辑基调，必留；其余核心环境层按 seed 概率保留
+    var idx = 0;
+    parts.forEach(function (L) {
+      var keep = (idx === 0) ? true : (rng() < 0.78);
+      idx++;
+      if (!keep) return;
+      var c = JSON.parse(JSON.stringify(L));
+      used[c.element] = 1;
+      jitter(c, rng);
+      out.push(c);
+    });
+    var pool = (scene.pool || []).filter(function (p) { return !used[p.element]; });
+    for (var i = pool.length - 1; i > 0; i--) {
+      var j = Math.floor(rng() * (i + 1)), tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+    }
+    var k = 2 + (rng() < 0.45 ? 1 : 0);
+    for (var n = 0; n < Math.min(k, pool.length); n++) {
+      var L2 = JSON.parse(JSON.stringify(pool[n]));
+      L2.count = Math.max(6, Math.min(44, Math.round(L2.count * (0.5 + 0.9 * rng()))));
+      jitter(L2, rng);
+      L2.id = L2.id + 'v' + n;
+      out.push(L2);
+    }
+    return out;
+  }
+
+  function jitter(L, rng) {
+    var p = L.params = L.params || {};
+    var st = (p.size === undefined) ? 0.04 : p.size;
+    p.size = Math.max(0.010, Math.min(0.085, st * (0.80 + 0.45 * rng())));
+    p.size_depth = Math.max(0.006, p.size * (0.55 + 0.35 * rng()));
+    p.life = (p.life === undefined ? 10 : p.life) * (0.80 + 0.45 * rng());
+    p.sway = (p.sway === undefined ? 0.06 : p.sway) * (0.55 + 1.15 * rng());
+    p.alpha = (p.alpha === undefined ? 0.85 : p.alpha) * (0.82 + 0.30 * rng());
+    if (L.count) L.count = Math.max(6, Math.min(44, Math.round(L.count * (0.70 + 0.65 * rng()))));
+    // 随机左右镜像，同一元素在不同曲目里走向不同
+    if (rng() < 0.45 && L.region) {
+      L.region = [1 - L.region[2], L.region[1], 1 - L.region[0], L.region[3]];
+    }
+    // 色相轻微偏移
+    if (L.color) {
+      var w = rng() * 0.22 - 0.11;
+      L.color = [clamp01(L.color[0] + w), clamp01(L.color[1] + w * 0.8), clamp01(L.color[2] - w * 0.6)];
+    }
+  }
+  function clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
   function compile(gl, type, src) {
     var s = gl.createShader(type);
@@ -244,17 +332,20 @@
     return out;
   }
 
+  var MOTION = {fall: 0, rise: 1, drift: 2, wander: 3, fly: 4};
+
   function SceneRenderer(canvas) {
     this.canvas = canvas;
-    this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false, premultipliedAlpha: false });
+    this.gl = canvas.getContext('webgl2', {alpha: false, antialias: false, premultipliedAlpha: false});
     this.ok = !!this.gl;
     this.scene = null;
+    this.layers = [];
     this.tex = null;
     this.progBase = null;
     this.progPart = null;
-    this.nParts = 0;
     this.t = 0;
-    this.audio = { bass: 0, mid: 0, high: 0, onset: 0 };
+    this.seed = 0;
+    this.audio = {bass: 0, mid: 0, high: 0, onset: 0, level: 0};
     this.raf = 0;
     this.running = false;
     this.paused = false;
@@ -268,23 +359,32 @@
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     this.quad = b;
+    var q = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, q);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    this.corner = q;
   };
 
-  SceneRenderer.prototype.load = function (scene, imageUrl) {
+  SceneRenderer.prototype.load = function (scene, imageUrl, opts) {
     var self = this;
+    opts = opts || {};
     if (!this.ok || !scene) return Promise.reject(new Error('no gl or scene'));
     this.scene = scene;
+    this.seed = (opts.seed === undefined) ? 0 : (opts.seed >>> 0);
+    this.layers = buildLayers(scene, this.seed).filter(function (l) { return l.type === 'particle'; });
     var w = (scene.canvas && scene.canvas[0]) || 720;
     var h = (scene.canvas && scene.canvas[1]) || 720;
     this.canvas.width = w; this.canvas.height = h;
     var gl = this.gl;
+    if (this.progBase) { gl.deleteProgram(this.progBase); this.progBase = null; }
+    if (this.progPart) { gl.deleteProgram(this.progPart); this.progPart = null; }
     this.progBase = program(gl, VS, baseFS(scene));
-    this.progPart = program(gl, VS, particleFS(scene));
-    this.nParts = scene.layers.filter(function (l) { return l.type === 'particle'; }).length;
+    if (this.layers.length) this.progPart = program(gl, PVS, particleFS());
     return new Promise(function (res, rej) {
       var im = new Image();
       im.crossOrigin = 'anonymous';
       im.onload = function () {
+        if (self.tex) gl.deleteTexture(self.tex);
         var t = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, t);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
@@ -302,22 +402,18 @@
   };
 
   SceneRenderer.prototype.setAudio = function (a) {
-    if (a) {
-      this.audio.bass = a.bass || 0;
-      this.audio.mid = a.mid || 0;
-      this.audio.high = a.high || 0;
-      this.audio.onset = a.onset || 0;
-    }
+    if (!a) return;
+    this.audio.bass = a.bass || 0;
+    this.audio.mid = a.mid || 0;
+    this.audio.high = a.high || 0;
+    this.audio.onset = a.onset || 0;
+    this.audio.level = Math.max(this.audio.bass, this.audio.mid * 0.85, this.audio.high * 0.7, this.audio.onset * 0.6);
   };
 
-  SceneRenderer.prototype._draw = function () {
-    var gl = this.gl, S = this.scene, L0 = S.layers[0] || {}, P0 = L0.params || {};
+  SceneRenderer.prototype._drawBase = function () {
+    var gl = this.gl, S = this.scene, L0 = (S.layers && S.layers[0]) || {}, P0 = L0.params || {};
     var A = this.audio, t = this.t;
-    var env = { t: t, bass: A.bass, mid: A.mid, high: A.high, onset: A.onset };
-
-    // base
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.disable(gl.BLEND);
+    var env = {t: t, bass: A.bass, mid: A.mid, high: A.high, onset: A.onset};
     gl.useProgram(this.progBase);
     var loc = gl.getAttribLocation(this.progBase, 'p');
     gl.enableVertexAttribArray(loc);
@@ -351,52 +447,92 @@
     gl.uniform1f(gl.getUniformLocation(this.progBase, 'uHigh'), A.high);
     gl.uniform1f(gl.getUniformLocation(this.progBase, 'uOnset'), A.onset);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    // particles
-    if (this.nParts > 0) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(this.progPart);
-      var l2 = gl.getAttribLocation(this.progPart, 'p');
-      gl.enableVertexAttribArray(l2);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
-      gl.vertexAttribPointer(l2, 2, gl.FLOAT, false, 0, 0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progPart, 'uImg'), 0);
-      gl.uniform2f(gl.getUniformLocation(this.progPart, 'uRes'), this.canvas.width, this.canvas.height);
-      gl.uniform1f(gl.getUniformLocation(this.progPart, 'uT'), t);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.disable(gl.BLEND);
-    }
   };
+
+  SceneRenderer.prototype._drawParticles = function () {
+    var gl = this.gl, P = this.progPart, A = this.audio, t = this.t;
+    if (!P) return;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(P);
+    var loc = gl.getAttribLocation(P, 'aCorner');
+    gl.enableVertexAttribArray(loc);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corner);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform1f(gl.getUniformLocation(P, 'uT'), t);
+    var band = {bass: A.bass, mid: A.mid, high: A.high, onset: A.onset};
+    var boxes = ((this.scene.layers && this.scene.layers[0] && this.scene.layers[0].text_boxes) || []).slice(0, 4);
+    var arr = new Float32Array(16);
+    for (var bi = 0; bi < boxes.length; bi++) {
+      arr[bi * 4] = boxes[bi][0]; arr[bi * 4 + 1] = boxes[bi][1];
+      arr[bi * 4 + 2] = boxes[bi][2]; arr[bi * 4 + 3] = boxes[bi][3];
+    }
+    var locBoxN = gl.getUniformLocation(P, 'uBoxN');
+    gl.uniform1i(locBoxN, boxes.length);
+    var locBox = gl.getUniformLocation(P, 'uBoxA');
+    if (locBox) gl.uniform4fv(locBox, arr);
+    for (var i = 0; i < this.layers.length; i++) {
+      var L = this.layers[i], pp = L.params || {};
+      var n = Math.max(1, Math.min(48, pp.count === undefined ? L.count : L.count));
+      gl.uniform1f(gl.getUniformLocation(P, 'uLife'), pp.life === undefined ? 10 : pp.life);
+      gl.uniform1f(gl.getUniformLocation(P, 'uSize'), pp.size === undefined ? 0.04 : pp.size);
+      gl.uniform1f(gl.getUniformLocation(P, 'uSizeDepth'), pp.size_depth === undefined ? 0.028 : pp.size_depth);
+      gl.uniform1f(gl.getUniformLocation(P, 'uSway'), pp.sway === undefined ? 0.06 : pp.sway);
+      gl.uniform1f(gl.getUniformLocation(P, 'uSpin'), pp.spin === undefined ? 0 : pp.spin);
+      gl.uniform1f(gl.getUniformLocation(P, 'uAspect'), L.aspect === undefined ? 0.62 : L.aspect);
+      gl.uniform1f(gl.getUniformLocation(P, 'uAlpha'), pp.alpha === undefined ? 0.85 : pp.alpha);
+      gl.uniform1f(gl.getUniformLocation(P, 'uAlphaFar'), pp.alpha_far === undefined ? 0.25 : pp.alpha_far);
+      gl.uniform1f(gl.getUniformLocation(P, 'uAudio'), band[L.audio || 'mid'] || 0);
+      gl.uniform1f(gl.getUniformLocation(P, 'uLayerSeed'), ((i + 1) * 0.6180339 + (this.seed % 997) * 0.001) % 1);
+      var r = L.region || [0, 0, 1, 1];
+      gl.uniform4f(gl.getUniformLocation(P, 'uRegion'), r[0], r[1], r[2], r[3]);
+      gl.uniform1i(gl.getUniformLocation(P, 'uMotion'), MOTION[L.motion] === undefined ? 0 : MOTION[L.motion]);
+      gl.uniform1i(gl.getUniformLocation(P, 'uElem'), ELEM_ID[L.element] === undefined ? 2 : ELEM_ID[L.element]);
+      var c = L.color || [1, 1, 1];
+      gl.uniform3f(gl.getUniformLocation(P, 'uColor'), c[0], c[1], c[2]);
+      var uShadow = gl.getUniformLocation(P, 'uShade');
+      var uOff = gl.getUniformLocation(P, 'uOff');
+      if (L.element === 'leaf' || L.element === 'bird' || L.element === 'snow') {
+        gl.uniform1f(uShadow, 0.30);
+        gl.uniform2f(uOff, 0.0045, 0.0055);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      }
+      gl.uniform1f(uShadow, 1.0);
+      gl.uniform2f(uOff, 0.0, 0.0);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+    }
+    gl.disable(gl.BLEND);
+  };
+
+  SceneRenderer.prototype._draw = function () {
+    var gl = this.gl;
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.disable(gl.BLEND);
+    this._drawBase();
+    this._drawParticles();
+  };
+
+  SceneRenderer.prototype.drawAt = function (t) { this.t = t; this._draw(); };
 
   SceneRenderer.prototype._loop = function (now) {
     if (!this.running) return;
     var dt = this._last ? Math.min((now - this._last) / 1000, 0.1) : 0;
     this._last = now;
-    if (!this.paused) {
-      this.t += dt;
-      this._draw();
-    }
+    if (!this.paused) { this.t += dt; this._draw(); }
     this.raf = requestAnimationFrame(this._loop.bind(this));
   };
 
   SceneRenderer.prototype.start = function () {
     if (!this.ok || this.running) return;
-    this.running = true;
-    this._last = 0;
+    this.running = true; this._last = 0;
     this.raf = requestAnimationFrame(this._loop.bind(this));
   };
-
   SceneRenderer.prototype.stop = function () {
     this.running = false;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
   };
-
   SceneRenderer.prototype.pause = function (p) { this.paused = !!p; };
-
   SceneRenderer.prototype.destroy = function () {
     this.stop();
     if (!this.ok) return;
@@ -410,9 +546,23 @@
   SceneRenderer.supports = function () {
     try {
       var c = document.createElement('canvas');
-      return !!c.getContext('webgl2');
+      var g = c.getContext('webgl2');
+      if (!g) return false;
+      return !!g.drawArraysInstanced;
     } catch (e) { return false; }
   };
+  SceneRenderer.probe = function () {
+    try {
+      var c = document.createElement('canvas');
+      var g = c.getContext('webgl2');
+      if (!g) return {webgl2: false};
+      var d = g.getExtension('WEBGL_debug_renderer_info');
+      return {webgl2: true, instanced: !!g.drawArraysInstanced,
+              gpu: d ? String(g.getParameter(d.UNMASKED_RENDERER_WEBGL)) : '',
+              maxTex: g.getParameter(g.MAX_TEXTURE_SIZE)};
+    } catch (e) { return {webgl2: false, err: String(e)}; }
+  };
+  SceneRenderer.fnv = fnv;
 
   root.SceneRenderer = SceneRenderer;
 })(typeof window !== 'undefined' ? window : globalThis);
