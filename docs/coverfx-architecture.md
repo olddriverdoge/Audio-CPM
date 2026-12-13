@@ -307,3 +307,15 @@ Canvas2D 与 WebGL2 两条渲染路径共用同一份 scene.json 契约。
 场景选型：`scene_gen.RECIPES[tag]` 给每类场景固定 3 层基调（必留），`POOL[tag]` 给 4~8 个候选，
 前端 `SceneRenderer.buildLayers(scene, fnv(曲目路径|tag))` 保留基调 + 按 seed 抽 2~3 个池元素，
 并对 size/life/sway/alpha/count 做 0.8~1.2 抖动、45% 概率水平镜像。
+
+## 光场与触发（0.7.4）
+
+- **触发**：`CoverFx.setTrack` 先 peek 缓存，未命中当场计算（不再等 60s 空闲预计算）；
+  预计算只用于"下一首"。另一个计算在跑时 `compute()` 会等它结束再算，不再静默返回 null
+  （这是"同专辑有些曲目没效果"的成因之一）。
+- **光场**：`scene_gen` 的 `bindings` 统一由前端求值（`new Function` + `with(Math)`），
+  WebGL 与 Canvas2D 走同一套表达式。光源 18~24s 扫过封面，静音也有明显位移；
+  `relight / spec_amt / shadow_bass / glint_* / subject_breath` 全部叠音频。
+- **立体感**：Canvas2D 用亮度梯度烘 8 个方向的伪法线光照（256×256，软光叠加，
+  每帧混合相邻两个方向），再加镜面高光 + 对侧暗面，替代原来的全屏压暗。
+- **开关**：VFX 进入播放管理，与 频谱 / 声谱 同一行，默认开启（老配置迁移一次）。

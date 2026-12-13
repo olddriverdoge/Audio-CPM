@@ -432,6 +432,9 @@
     this.running = false;
     this.paused = false;
     this._last = 0;
+    this.bind = null;      // base.params.bindings 编译后的光照绑定
+    this.shades = null;    // 8 个方向的光照烘焙（软光叠加）
+    this.light = {x: 0.5, y: 0.45};
   }
 
   Scene2D.prototype.load = function (scene, imageUrl, opts) {
@@ -449,10 +452,95 @@
     return new Promise(function (res, rej) {
       var im = new Image();
       im.crossOrigin = 'anonymous';
-      im.onload = function () { self.img = im; res(self); };
+      im.onload = function () {
+        self.img = im;
+        try {
+          var b0 = (scene.layers && scene.layers[0] && scene.layers[0].bindings) || {};
+          self.bind = {};
+          Object.keys(b0).forEach(function (k) {
+            try { self.bind[k] = new Function('t', 'a', 'with(Math){return (' + b0[k] + ')}'); }
+            catch (e) { self.bind[k] = null; }
+          });
+          self.shades = self._bakeShades(im, 256);
+        } catch (e) { self.shades = null; }
+        res(self);
+      };
       im.onerror = function () { rej(new Error('cover load failed')); };
       im.src = imageUrl;
     });
+  };
+
+  /* 绑定表达式求值：与 WebGL 路径共用同一份 scene.json 语义 */
+  Scene2D.prototype._bind = function (key, t, a, dflt) {
+    var f = this.bind && this.bind[key];
+    if (!f) return dflt;
+    try {
+      var v = f(t, a);
+      return isFinite(v) ? v : dflt;
+    } catch (e) { return dflt; }
+  };
+
+  /* 用亮度梯度估一张"伪法线"，再把 8 个方向的光照各烘一张软光图。
+     每帧按光源方位混合两张 → 光扫过封面时高光/暗面跟着表面走势变化，才有立体感。 */
+  Scene2D.prototype._bakeShades = function (im, RW) {
+    var c = document.createElement('canvas');
+    c.width = RW; c.height = RW;
+    var g = c.getContext('2d');
+    g.drawImage(im, 0, 0, RW, RW);
+    var d = g.getImageData(0, 0, RW, RW).data;
+    var lum = new Float32Array(RW * RW);
+    for (var i = 0, p = 0; i < d.length; i += 4, p++) {
+      lum[p] = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) / 255;
+    }
+    // 轻度模糊，压掉纹理噪点（3x3 均值两遍）
+    var blur = new Float32Array(RW * RW);
+    for (var pass = 0; pass < 2; pass++) {
+      for (var y = 0; y < RW; y++) {
+        for (var x = 0; x < RW; x++) {
+          var s = 0, n = 0;
+          for (var dy = -1; dy <= 1; dy++) {
+            var yy = y + dy; if (yy < 0 || yy >= RW) continue;
+            for (var dx = -1; dx <= 1; dx++) {
+              var xx = x + dx; if (xx < 0 || xx >= RW) continue;
+              s += lum[yy * RW + xx]; n++;
+            }
+          }
+          blur[y * RW + x] = s / n;
+        }
+      }
+      lum = blur; blur = new Float32Array(RW * RW);
+    }
+    var nxs = new Float32Array(RW * RW), nys = new Float32Array(RW * RW);
+    var k = 3.2;
+    for (var y2 = 0; y2 < RW; y2++) {
+      for (var x2 = 0; x2 < RW; x2++) {
+        var xl = lum[y2 * RW + Math.max(0, x2 - 1)], xr = lum[y2 * RW + Math.min(RW - 1, x2 + 1)];
+        var yu = lum[Math.max(0, y2 - 1) * RW + x2], yd = lum[Math.min(RW - 1, y2 + 1) * RW + x2];
+        nxs[y2 * RW + x2] = -(xr - xl) * 0.5 * k;
+        nys[y2 * RW + x2] = -(yd - yu) * 0.5 * k;
+      }
+    }
+    var out = [];
+    var dirs = 8;
+    for (var s2 = 0; s2 < dirs; s2++) {
+      var ang = s2 / dirs * Math.PI * 2;
+      var lx = Math.cos(ang), ly = Math.sin(ang);
+      var cv2 = document.createElement('canvas');
+      cv2.width = RW; cv2.height = RW;
+      var g2 = cv2.getContext('2d');
+      var img2 = g2.createImageData(RW, RW);
+      var o = img2.data;
+      for (var q = 0, j = 0; q < RW * RW; q++, j += 4) {
+        var nx = nxs[q], ny = nys[q];
+        var nz = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+        var dot = (nx * lx + ny * ly) * nz + nz * 0.55;   // 斜上方来光
+        var v = 128 + 118 * Math.max(-1, Math.min(1, dot));
+        o[j] = o[j + 1] = o[j + 2] = v; o[j + 3] = 255;
+      }
+      g2.putImageData(img2, 0, 0);
+      out.push(cv2);
+    }
+    return out;
   };
 
   Scene2D.prototype.setAudio = function (a) {
@@ -465,32 +553,79 @@
   };
 
   Scene2D.prototype._base = function (g, W, H) {
-    var A = this.audio, L0 = (this.scene.layers && this.scene.layers[0]) || {}, P = L0.params || {};
+    var A = this.audio, t = this.t;
     g.globalCompositeOperation = 'source-over';
     g.globalAlpha = 1;
     g.drawImage(this.img, 0, 0, W, H);
 
-    var lx = 0.30 * Math.sin(this.t * 0.13) + 0.48;
-    var ly = 0.22 * Math.sin(this.t * 0.09 + 1.2) + 0.46;
-    var relight = 0.14 + 0.30 * A.mid + 0.18 * A.bass;
-    var rad = (P.spot_k ? 0.62 / Math.sqrt(P.spot_k / 3) : 0.62) * W;
-    var rg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, rad);
-    var top = Math.min(0.58, relight);
-    rg.addColorStop(0, 'rgba(255,246,222,' + top.toFixed(3) + ')');
-    rg.addColorStop(0.45, 'rgba(255,238,205,' + (top * 0.42).toFixed(3) + ')');
-    rg.addColorStop(1, 'rgba(255,235,200,0)');
+    // 光源位置与各项强度：优先走 scene.json 的 bindings（和 WebGL 同一套表达式）
+    var lx = this._bind('light_x', t, A, 0.5 + 0.30 * Math.sin(t * 0.35));
+    var ly = this._bind('light_y', t, A, 0.47 + 0.20 * Math.sin(t * 0.27 + 1.2));
+    this.light.x = lx; this.light.y = ly;
+    var relight = this._bind('relight', t, A, 0.26 + 0.26 * A.mid);
+    var spec = this._bind('spec_amt', t, A, 0.04 + 0.10 * A.onset);
+    var shadow = this._bind('shadow_bass', t, A, 0.10 + 0.26 * A.bass);
+    var glintH = this._bind('glint_high', t, A, 0.03 + 0.06 * A.high);
+    var glintO = this._bind('glint_onset', t, A, 0.04 + 0.12 * A.onset);
+    var breath = this._bind('subject_breath', t, A, 0.10 + 0.14 * A.mid);
+
+    // ① 表面光照：按光源方位混合两张烘焙软光图（这张是"立体感"的来源）
+    if (this.shades && this.shades.length) {
+      var dirs = this.shades.length;
+      var ang = Math.atan2(ly - 0.5, lx - 0.5);
+      var f = (ang / (Math.PI * 2)) * dirs;
+      var i0 = ((Math.floor(f) % dirs) + dirs) % dirs;
+      var i1 = (i0 + 1) % dirs;
+      var wgt = f - Math.floor(f);
+      var amt = Math.max(0.12, Math.min(0.95, 0.24 + 0.85 * relight));
+      g.globalCompositeOperation = 'soft-light';
+      g.globalAlpha = amt * (1 - wgt) * 1.25;
+      g.drawImage(this.shades[i0], 0, 0, W, H);
+      g.globalAlpha = amt * wgt * 1.25;
+      g.drawImage(this.shades[i1], 0, 0, W, H);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'source-over';
+    }
+
+    // ② 主体呼吸光：光源中心的暖色泛光（随中频/起音呼吸）
+    var rad = (0.56 + 0.10 * Math.sin(t * 0.9)) * W;
+    var rg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, Math.max(W * 0.30, rad));
+    var top = Math.min(0.66, 0.12 + relight * 0.72 + breath * 0.34);
+    rg.addColorStop(0, 'rgba(255,247,226,' + top.toFixed(3) + ')');
+    rg.addColorStop(0.38, 'rgba(255,238,206,' + (top * 0.40).toFixed(3) + ')');
+    rg.addColorStop(1, 'rgba(255,236,204,0)');
     g.globalCompositeOperation = 'screen';
     g.fillStyle = rg;
     g.fillRect(0, 0, W, H);
 
-    var vig = 0.10 + 0.42 * A.bass;
-    var vg = g.createRadialGradient(W * 0.5, H * 0.52, W * 0.28, W * 0.5, H * 0.52, W * 0.78);
-    vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.55, vig).toFixed(3) + ')');
+    // ③ 镜面高光：小半径、跟着光源走，起音时闪一下
+    var sr = (0.16 + 0.05 * A.high + 0.05 * glintO) * W;
+    var sg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, sr);
+    sg.addColorStop(0, 'rgba(255,255,248,' + Math.min(0.50, spec + glintH + glintO * 0.6).toFixed(3) + ')');
+    sg.addColorStop(0.45, 'rgba(255,250,232,' + Math.min(0.16, spec * 0.5).toFixed(3) + ')');
+    sg.addColorStop(1, 'rgba(255,250,235,0)');
+    g.fillStyle = sg;
+    g.fillRect(0, 0, W, H);
+
+    // ④ 对侧暗面：把"受光/背光"拉出来，比全屏压暗更有体积感
+    var ox = (1 - lx) * W, oy = (1 - ly) * H;
+    var dr = (0.55 + 0.15 * A.bass) * W;
+    var dg = g.createRadialGradient(ox, oy, 0, ox, oy, dr);
+    dg.addColorStop(0, 'rgba(0,0,0,' + Math.min(0.62, shadow * 1.15).toFixed(3) + ')');
+    dg.addColorStop(1, 'rgba(0,0,0,0)');
     g.globalCompositeOperation = 'multiply';
+    g.fillStyle = dg;
+    g.fillRect(0, 0, W, H);
+
+    // ⑤ 边缘压暗（保留一点，别盖掉④）
+    var vig = 0.08 + 0.22 * A.bass;
+    var vg = g.createRadialGradient(W * 0.5, H * 0.52, W * 0.34, W * 0.5, H * 0.52, W * 0.80);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.36, vig).toFixed(3) + ')');
     g.fillStyle = vg;
     g.fillRect(0, 0, W, H);
     g.globalCompositeOperation = 'source-over';
+    g.globalAlpha = 1;
   };
 
   Scene2D.prototype._particles = function (g, W, H) {

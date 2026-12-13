@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.1"
+SCENE_VER = "1.2"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -401,18 +401,20 @@ def build_scene(cover_path: str, stats: Optional[Dict] = None,
             "type": "base",
             "src": os.path.basename(cover_path),
             "text_boxes": boxes,
-            "params": {"spot_k": 3.0, "relight": 0.35, "spec_amt": 0.05,
-                       "shadow_bass": 0.03, "glint_high": 0.03,
-                       "glint_onset": 0.06, "subject_breath": 0.12},
+            # 光照：光源以 18~24s 为周期扫过封面（静音时也能看出光在走），
+            # 幅度/镜面/暗面再叠音频，保证"随旋律起伏"和"一直在动"两件事同时成立
+            "params": {"spot_k": 3.0, "relight": 0.34, "spec_amt": 0.07,
+                       "shadow_bass": 0.16, "glint_high": 0.05,
+                       "glint_onset": 0.08, "subject_breath": 0.14},
             "bindings": {
-                "light_x": "0.30*sin(t*0.13)+0.48",
-                "light_y": "0.22*sin(t*0.09+1.2)+0.46",
-                "relight": "0.28+0.22*a.mid",
-                "spec_amt": "0.03+0.08*a.onset",
-                "shadow_bass": "0.02+0.03*a.bass",
-                "glint_onset": "0.03+0.10*a.onset",
-                "glint_high": "0.02+0.04*a.high",
-                "subject_breath": "0.10+0.14*a.mid",
+                "light_x": "0.5+0.31*sin(t*0.35)+0.05*sin(t*1.9)",
+                "light_y": "0.46+0.22*sin(t*0.27+1.2)+0.04*sin(t*1.4+0.7)",
+                "relight": "0.30+0.26*a.mid+0.10*a.bass",
+                "spec_amt": "0.05+0.10*a.onset+0.04*a.high",
+                "shadow_bass": "0.12+0.26*a.bass",
+                "glint_onset": "0.04+0.14*a.onset",
+                "glint_high": "0.03+0.06*a.high",
+                "subject_breath": "0.12+0.16*a.mid+0.06*a.bass",
             },
         }]
         for i, s in enumerate(slots):

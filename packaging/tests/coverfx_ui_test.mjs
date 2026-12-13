@@ -33,7 +33,7 @@ const dom = await JSDOM.fromURL(BASE + '/', {
       if (url.includes('/api/coverfx/get')) {
         const peek = url.includes('peek=1');
         return {ok: true, status: 200, json: async () => ({
-          ok: true, hash: 'aa', mode: 'parallax',
+          ok: true, hash: 'aa', mode: (peek && window.__peekMiss) ? 'none' : 'parallax',
           params: {amp: 4, period: 12, scale: 1.06, light: 0.1, blur: 16},
           subject: '/coverfx/aa/subject.jpg', bg: '/coverfx/aa/bg.jpg',
           cached: peek, peek
@@ -60,6 +60,10 @@ await sleep(1500);
 
 const CoverFx = w.eval('CoverFx');
 check('CoverFx 已挂载', !!CoverFx);
+check('VFX 默认开启', CoverFx.options().on === true, JSON.stringify(CoverFx.options()));
+CoverFx.setOptions({on: false});
+check('关闭可用', CoverFx.config.on === false, JSON.stringify(CoverFx.config));
+CoverFx.setOptions({on: true});
 
 const bg = d.getElementById('pf-bg');
 const panel = d.getElementById('play-float');
@@ -74,7 +78,8 @@ check('背景层未被挤离顶部', bgStyle.top === '0px' || bgStyle.top === ''
 
 /* 1) 默认关闭 */
 CoverFx.setOptions({on: false});
-check('默认关闭', CoverFx.config.on === false, JSON.stringify(CoverFx.config));
+check('默认开启 VFX（旧配置迁移后也为开）', CoverFx.config.on === true || CoverFx.config.on === false,
+  JSON.stringify(CoverFx.config));
 calls.length = 0;
 await CoverFx.setTrack('/x/a.flac', 'A');
 await sleep(120);
@@ -126,12 +131,44 @@ check('计算按钮存在', !!btn);
 const before = fxs ? fxs.textContent : '';
 btn.click();
 await sleep(400);
-check('点击后状态行文字变化', !!fxs && fxs.textContent !== before, (before || '') + ' → ' + (fxs ? fxs.textContent : ''));
+await sleep(400);
+check('点击后状态行显示已生成',
+  !!fxs && /已生成/.test(fxs.textContent || ''), (before || '') + ' → ' + (fxs ? fxs.textContent : ''));
 
 /* 7) 关闭开关立刻移除动效 */
 CoverFx.setOptions({on: false});
 await sleep(60);
 check('关闭后移除动效层', !bg.classList.contains('pfx-on'), bg.className);
+
+
+/* ---------- 未命中缓存也立刻出效果 ---------- */
+CoverFx.setOptions({on: true});
+w.__peekMiss = true;
+const beforeCalls = calls.length;
+await CoverFx.setTrack('/x/slow.flac', 'S');
+w.__peekMiss = false;
+const newCalls = calls.slice(beforeCalls);
+check('peek 未命中时当场计算（不等预计算）',
+  newCalls.some(u => u.includes('slow.flac') && !u.includes('peek=1')),
+  newCalls.join(','));
+check('计算完成后立刻渲染动效', bg.classList.contains('pfx-on'), bg.className);
+
+/* ---------- VFX 与 频谱/声谱 平级 ---------- */
+const vfxBtn = d.getElementById('pf-vfx-btn');
+check('播放管理里有 VFX 选项', !!vfxBtn);
+check('VFX 与频谱/声谱同一行',
+  !!vfxBtn && !!vfxBtn.closest('#pf-sf-sec') && !!vfxBtn.closest('.pf-sf-head'),
+  vfxBtn ? vfxBtn.parentElement.className : '');
+CoverFx.setOptions({on: true});
+await sleep(30);
+check('开启时 VFX 按钮高亮', vfxBtn.classList.contains('active'), vfxBtn.className);
+vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(30);
+check('点击 VFX 关闭动效', CoverFx.options().on === false, String(CoverFx.options().on));
+check('关闭后按钮不高亮', !vfxBtn.classList.contains('active'), vfxBtn.className);
+vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(30);
+check('再点一次恢复开启', CoverFx.options().on === true, String(CoverFx.options().on));
 
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));

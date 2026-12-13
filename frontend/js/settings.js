@@ -67,14 +67,15 @@ const Settings = (() => {
         if (maxPx) maxPx.value = String(o.maxPx || 720);
         if (badge) badge.textContent = o.on ? '已开启' : '默认关闭';
       };
-      const refreshStats = async () => {
+      const refreshStats = async (suffix) => {
         const st = await CoverFx.stats();
         if (!status) return;
         if (!st) { status.textContent = '统计读取失败'; return; }
         status.textContent = (CoverFx.options().on ? '已开启' : '默认关闭') +
           ' · 已缓存 ' + (st.active || 0) + ' 张 / ' + (st.mb || 0) + 'MB' +
           ' · 上限 ' + (st.limit_mb || 300) + 'MB' +
-          (st.skipped_albums ? ' · ' + st.skipped_albums + ' 张专辑已标记不动效' : '');
+          (st.skipped_albums ? ' · ' + st.skipped_albums + ' 张专辑已标记不动效' : '') +
+          (suffix || '');
       };
       paintFx();
       refreshStats();
@@ -106,9 +107,8 @@ const Settings = (() => {
         if (d.error === 'request_failed') { say('请求超时或被中断，稍后再试'); return; }
         if (!d.ok) { say('生成失败：' + (d.error || 'unknown')); return; }
         if (!d.mode || d.mode === 'none') { say('已跳过：这张专辑被标记为无需动效'); return; }
-        say('已生成：' + d.mode + (d.cached ? '（缓存命中）' : '') +
-            ' · ' + (d.params && d.params.period ? d.params.period + 's' : ''));
-        refreshStats();
+        await refreshStats(' · 已生成 ' + d.mode + (d.cached ? '（缓存命中）' : '') +
+            (d.params && d.params.period ? ' · ' + d.params.period + 's' : ''));
       };
       const sk = document.getElementById('fx-skip');
       if (sk) sk.onclick = async () => {

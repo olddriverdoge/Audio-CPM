@@ -234,6 +234,9 @@
   .pf-sf-mode{border:1px solid transparent;background:transparent;color:var(--muted);font:inherit;
     font-size:10.5px;padding:2px 7px;border-radius:5px;cursor:pointer}
   .pf-sf-mode.active{color:var(--accent);border-color:rgba(56,189,248,.42);background:rgba(56,189,248,.16)}
+  .pf-vfx-btn{flex:0 0 auto;margin-left:2px;border-left:1px solid rgba(255,255,255,.10);
+    border-radius:0 5px 5px 0;padding-left:8px}
+  .pf-vfx-btn.active{color:var(--accent);border-color:rgba(56,189,248,.42);background:rgba(56,189,248,.16)}
   .pf-sf-body{position:relative;flex:1 1 auto;min-height:120px;overflow:hidden;touch-action:pan-y}
   .pf-sf-host{position:absolute;inset:0}
 

@@ -701,13 +701,33 @@ function createPlayPanel() {
       setModeButtonState();
     });
   }
-  document.querySelectorAll('#pf-sf-sec .pf-sf-mode').forEach(b => {
+  document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]').forEach(b => {
     b.addEventListener('click', e => {
       e.stopPropagation();
       try { if (typeof Spectrum !== 'undefined' && Spectrum.setMode) Spectrum.setMode(b.dataset.sfMode); } catch (_) {}
       setModeButtonState();
     });
   });
+
+  /* VFX：与 频谱/声谱 平级的常驻开关，默认开；状态与 CoverFx 配置双向同步 */
+  const vfxBtn = document.getElementById('pf-vfx-btn');
+  function syncVfxBtn() {
+    if (!vfxBtn || typeof CoverFx === 'undefined') return;
+    const on = CoverFx.options().on !== false;
+    vfxBtn.classList.toggle('active', on);
+    vfxBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  if (vfxBtn) {
+    vfxBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (typeof CoverFx === 'undefined') return;
+      CoverFx.setOptions({on: CoverFx.options().on === false});
+      syncVfxBtn();
+      wake();
+    });
+    document.addEventListener('ac2:coverfx', syncVfxBtn);
+    syncVfxBtn();
+  }
 
   /* 频谱/声谱展开时，在画布上左右滑切换两种模式；长按配置仍归 Spectrum 自己处理。 */
   let sfSwipe = null;

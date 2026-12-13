@@ -15,7 +15,7 @@
  */
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
-  const DEFAULTS = {on: false, tier: 'standard', maxPx: 720, forceLow: false};
+  const DEFAULTS = {on: true, tier: 'standard', maxPx: 720, forceLow: false, v: 3};
   const TIERS = {
     calm: {period: 14, amp: 0.65},
     standard: {period: 10, amp: 1.0},
@@ -33,8 +33,13 @@ const CoverFx = (() => {
   };
 
   function load() {
-    try { return Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(KEY) || '{}')); }
-    catch (_) { return Object.assign({}, DEFAULTS); }
+    var o;
+    try { o = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(KEY) || '{}')); }
+    catch (_) { o = Object.assign({}, DEFAULTS); }
+    // 0.7.4 起 VFX 成为播放管理里的常驻选项，默认开启：老配置里 on=false 是旧的"默认关"，
+    // 迁移一次（之后用户在播放管理里关掉就会按用户的选择保存）
+    if (!o.v) { o.on = true; o.v = 3; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
+    return o;
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (_) {}
@@ -331,6 +336,11 @@ const CoverFx = (() => {
   }
 
   async function compute(path, album, force) {
+    // 另一个计算（预计算下一首 / 设置页手动计算）在跑时，等它结束再算，
+    // 不能直接返回 null —— 否则切歌会静默没有动效，正是"有些曲目没反应"的成因之一
+    for (var i = 0; i < 12 && st.computing; i++) {
+      await new Promise(function (r) { setTimeout(r, 250); });
+    }
     if (st.computing) return null;
     st.computing = true;
     try { return await fetchFx(apiUrl(path, album, false, force), 30000); }
@@ -338,6 +348,8 @@ const CoverFx = (() => {
   }
 
   /* ---------- 对外：切歌 ---------- */
+  /* 命中缓存立刻出；没有缓存就当场算（本来 60s 预计算只是省电，用户已明确要"打开即有"）。
+     预算失败也不阻塞播放：paint 会回落静态封面。 */
   async function setTrack(path, album) {
     st.path = path || '';
     st.album = album || '';
@@ -345,8 +357,11 @@ const CoverFx = (() => {
     st.forcedOnce = false;
     clear();
     if (!path || !enabled()) { syncRun(); return; }
-    const d = await peek(path, st.album);
-    if (d && st.path === path) paint(d);
+    const hit = await peek(path, st.album);
+    if (hit && st.path === path) { paint(hit); syncRun(); return; }
+    if (st.path !== path) return;
+    const d = await compute(path, st.album);
+    if (d && d.ok && d.mode && d.mode !== 'none' && st.path === path) paint(d);
     syncRun();
   }
 
@@ -412,6 +427,9 @@ const CoverFx = (() => {
     save();
     if (!cfg.on) { st.forcedOnce = false; clear(); }
     syncRun();
+    try {
+      document.dispatchEvent(new CustomEvent('ac2:coverfx', {detail: Object.assign({}, cfg)}));
+    } catch (_) {}
     return Object.assign({}, cfg);
   }
 
@@ -455,6 +473,13 @@ const CoverFx = (() => {
     document.addEventListener('visibilitychange', () => setVisible(!document.hidden));
     document.addEventListener('ac2:user-touch', () => userTouched());
     st.tickTimer = setInterval(tick, TICK_MS);
+    // 启动后如果已经在播放，立刻把当前曲目的动效拉起来（不等用户切歌）
+    if (!st.path) {
+      try {
+        const cur = (typeof Player !== 'undefined' && Player.current) ? String(Player.current) : '';
+        if (cur && cur.indexOf('dav:') !== 0) setTrack(cur, (Player.meta && Player.meta.album) || '');
+      } catch (_) {}
+    }
     // 面板开关也要同步"可不可见"
     if (typeof MutationObserver !== 'undefined') {
       const w = winEl();

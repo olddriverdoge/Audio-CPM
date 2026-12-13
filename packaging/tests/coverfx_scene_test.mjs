@@ -294,6 +294,81 @@ check('不同场景 tag 选出的元素集合互不相同',
   new Set([tagsets.forest, tagsets.water, tagsets.night]).size === 3,
   JSON.stringify(tagsets));
 
+/* ---------- 光场：绑定接通 + 立体感 + 静音也在动 ---------- */
+const light = await p.evaluate(async () => {
+  // 造一张有明暗结构的图（平底图无法检验立体光照）
+  const src = document.createElement('canvas');
+  src.width = src.height = 480;
+  const sg = src.getContext('2d');
+  const lg = sg.createLinearGradient(0, 0, 480, 480);
+  lg.addColorStop(0, '#2b3a2a'); lg.addColorStop(1, '#a89a6a');
+  sg.fillStyle = lg; sg.fillRect(0, 0, 480, 480);
+  for (let i = 0; i < 26; i++) {
+    const x = (i * 97) % 480, y = (i * 181) % 480, r = 18 + (i % 5) * 16;
+    const rg = sg.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, i % 2 ? 'rgba(255,246,214,0.85)' : 'rgba(24,30,22,0.8)');
+    rg.addColorStop(1, 'rgba(128,128,128,0)');
+    sg.fillStyle = rg; sg.fillRect(0, 0, 480, 480);
+  }
+  const url = src.toDataURL('image/jpeg', 0.9);
+
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const sc = {v: '1.2', canvas: [480, 480], tag: 'x',
+    layers: [{id: 'ground', type: 'base', src: url, text_boxes: [],
+      params: {spot_k: 3.0, relight: 0.34, spec_amt: 0.07, shadow_bass: 0.16,
+               glint_high: 0.05, glint_onset: 0.08, subject_breath: 0.14},
+      bindings: {
+        light_x: '0.5+0.31*sin(t*0.35)+0.05*sin(t*1.9)',
+        light_y: '0.46+0.22*sin(t*0.27+1.2)+0.04*sin(t*1.4+0.7)',
+        relight: '0.30+0.26*a.mid+0.10*a.bass',
+        spec_amt: '0.05+0.10*a.onset+0.04*a.high',
+        shadow_bass: '0.12+0.26*a.bass',
+        glint_onset: '0.04+0.14*a.onset',
+        glint_high: '0.03+0.06*a.high',
+        subject_breath: '0.12+0.16*a.mid+0.06*a.bass'
+      }, bindings_ok: true}], pool: []};
+  await r.load(sc, url, {seed: 1});
+  r.setAudio({bass: 0, mid: 0, high: 0, onset: 0});   // 静音：只靠绑定里的 t 也要动
+  const shot = (t) => {
+    r.drawAt(t);
+    const d = r.ctx.getImageData(0, 0, 480, 480).data;
+    let sx = 0, sy = 0, sw2 = 0, sum = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const v = d[i] * 0.3 + d[i + 1] * 0.6 + d[i + 2] * 0.1;
+      sum += v;
+      sx += (i / 4) % 480; sy += ((i / 4) / 480) | 0; sw2++;
+    }
+    return {mean: sum / sw2, cx: sx / sw2, cy: sy / sw2, data: new Uint8ClampedArray(d)};
+  };
+  const a = shot(0.6), b = shot(9.0), c = shot(17.5);
+  const diff = (x, y) => {
+    let n = 0, sx = 0, sy = 0;
+    for (let i = 0; i < x.data.length; i += 4) {
+      const d2 = Math.abs(x.data[i] - y.data[i]) + Math.abs(x.data[i+1] - y.data[i+1]) + Math.abs(x.data[i+2] - y.data[i+2]);
+      if (d2 > 24) { const q = i / 4; sx += q % 480; sy += (q / 480) | 0; n++; }
+    }
+    return {n, cx: n ? sx / n : 0, cy: n ? sy / n : 0};
+  };
+  return {shades: (r.shades || []).length, meanA: a.mean, meanB: b.mean,
+          d1: diff(a, b), d2: diff(b, c),
+          lx: r.light.x, ly: r.light.y,
+          bindCompiled: !!(r.bind && r.bind.light_x)};
+});
+check('光照绑定表达式已编译接通', light.bindCompiled);
+check('伪法线光照烘焙生成 8 个方向', light.shades === 8, 'n=' + light.shades);
+check('光源位置由绑定驱动（非固定值）',
+  Math.abs(light.lx - 0.5) > 0.02 || Math.abs(light.ly - 0.46) > 0.02,
+  `lx=${light.lx.toFixed(3)} ly=${light.ly.toFixed(3)}`);
+check('静音下画面仍随光位变化', light.d1.n > 3000, 'px=' + light.d1.n);
+check('光扫过的区域在移动（亮区质心位移 > 12px）',
+  Math.hypot(light.d2.cx - light.d1.cx, light.d2.cy - light.d1.cy) > 12,
+  `c1=(${light.d1.cx.toFixed(0)},${light.d1.cy.toFixed(0)}) c2=(${light.d2.cx.toFixed(0)},${light.d2.cy.toFixed(0)})`);
+check('整体亮度随光位起伏（不是静止图层）',
+  Math.abs(light.meanA - light.meanB) / Math.max(1, light.meanA) > 0.004,
+  `a=${light.meanA.toFixed(2)} b=${light.meanB.toFixed(2)}`);
+
+
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 
