@@ -1168,11 +1168,11 @@
 
   /* 明暗/虚化交替：慢速阵风事件 —— 一层雾影扫过 + 整幅轻微失焦 */
   Scene2D.prototype._gust = function (g, W, H, gust, lx, ly) {
-    if (!(gust > 0.06)) return;
+    if (!(gust > 0.14)) return;   // 只在风真的起来时糊一下，平时保持全清晰
     var t = this.t;
     if (this.blurImg) {
       g.globalCompositeOperation = 'source-over';
-      g.globalAlpha = Math.min(0.34, gust * 0.34);
+      g.globalAlpha = Math.min(0.22, gust * 0.26);
       g.drawImage(this.blurImg, 0, 0, W, H);
       g.globalAlpha = 1;
     }
