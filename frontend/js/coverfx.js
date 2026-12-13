@@ -28,7 +28,7 @@ const CoverFx = (() => {
   const st = {
     path: '', album: '', next: '', mode: 'none',
     playing: false, visible: !document.hidden, lastUser: 0,
-    computing: false, lowRam: false, tickTimer: 0, lastPeek: ''
+    computing: false, lowRam: false, tickTimer: 0, lastPeek: '', forcedOnce: false
   };
 
   function load() {
@@ -102,7 +102,7 @@ const CoverFx = (() => {
     const L = layers();
     if (!L) return;
     const visible = st.visible && panelOpen();
-    const run = enabled() && st.playing && visible && st.mode !== 'none';
+    const run = (enabled() || st.forcedOnce) && st.playing && visible && st.mode !== 'none';
     L.bg.classList.toggle('pfx-pause', !run);
   }
 
@@ -144,6 +144,7 @@ const CoverFx = (() => {
     st.path = path || '';
     st.album = album || '';
     st.lastPeek = '';
+    st.forcedOnce = false;
     clear();
     if (!path || !enabled()) { syncRun(); return; }
     const d = await peek(path, st.album);
@@ -178,12 +179,29 @@ const CoverFx = (() => {
     if (d && d.ok && d.mode !== 'none') st.lastPeek = next;
   }
 
-  /* 手动点"计算动效"：忽略 60s，直接算当前曲并播放 */
+  /* 手动点"计算动效"：忽略 60s，直接算当前曲并播放。
+     失败也返回结构化原因，设置页据此给出可读提示，避免"点了没反应"。 */
   async function force() {
-    if (!st.path) return null;
+    /* 设置页可能在播放管理面板没打开时点进来：直接从播放器取当前曲目 */
+    if (!st.path) {
+      try {
+        if (typeof Player !== 'undefined' && Player.current) {
+          st.path = String(Player.current);
+          st.album = (Player.meta && Player.meta.album) || '';
+        }
+      } catch (_) {}
+    }
+    if (!st.path) return {ok: false, error: 'no_track', mode: 'none'};
+    /* 手动点"计算"是显式意图：即使开关关着/低端机也允许算一次看效果 */
     const d = await compute(st.path, st.album);
-    if (d && d.ok) { paint(d); syncRun(); }
+    if (!d) return {ok: false, error: 'request_failed', mode: 'none'};
+    if (d.ok && d.mode && d.mode !== 'none') { st.forcedOnce = true; paint(d); syncRun(); }
     return d;
+  }
+
+  /* 当前曲目信息（给设置页展示诊断） */
+  function current() {
+    return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam};
   }
 
   /* ---------- 设置/维护 ---------- */
@@ -193,7 +211,7 @@ const CoverFx = (() => {
     cfg = Object.assign({}, cfg, patch || {});
     if (cfg.maxPx) cfg.maxPx = Math.max(240, Math.min(1440, parseInt(cfg.maxPx, 10) || 720));
     save();
-    if (!cfg.on) { clear(); }
+    if (!cfg.on) { st.forcedOnce = false; clear(); }
     syncRun();
     return Object.assign({}, cfg);
   }
@@ -248,7 +266,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, stats, clearCache, skipAlbum, detectDevice,
+    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

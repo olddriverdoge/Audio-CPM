@@ -119,6 +119,15 @@ check('上限 >1440 被钳制', CoverFx.setOptions({maxPx: 99999}).maxPx === 144
 check('上限 <240 被钳制', CoverFx.setOptions({maxPx: 10}).maxPx === 240);
 CoverFx.setOptions({maxPx: 720});
 
+/* 6.5) 设置页"计算当前"必须在本区块给出可见反馈（不是写到隐藏的 #cfg-hint） */
+const btn = d.getElementById('fx-compute');
+const fxs = d.getElementById('fx-status');
+check('计算按钮存在', !!btn);
+const before = fxs ? fxs.textContent : '';
+btn.click();
+await sleep(400);
+check('点击后状态行文字变化', !!fxs && fxs.textContent !== before, (before || '') + ' → ' + (fxs ? fxs.textContent : ''));
+
 /* 7) 关闭开关立刻移除动效 */
 CoverFx.setOptions({on: false});
 await sleep(60);

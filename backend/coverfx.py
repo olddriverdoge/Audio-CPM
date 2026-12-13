@@ -28,6 +28,7 @@ from .config import CACHE_DIR
 from .ffmpeg import execute
 from .library import DB_FILE
 from .meta import cover_bytes
+from .storage import parse_ref
 
 FX_DIR = os.path.join(CACHE_DIR, "coverfx")
 try:
@@ -184,6 +185,11 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
            peek: bool = False) -> Dict:
     """取（或生成）某首歌封面的动效数据。同步，调用方放线程池。"""
     max_px = _clamp_px(max_px)
+    # 前端 Player.current 常是 local: 前缀的 URI；直接喂给 mutagen 会打不开
+    ref = parse_ref(path)
+    if ref.kind != 'local':
+        return {"ok": False, "error": "unsupported_source", "mode": "none"}
+    path = ref.path
     got = cover_bytes(path)
     if not got:
         return {"ok": False, "error": "no_cover", "mode": "none"}

@@ -73,6 +73,10 @@ try:
     r2 = coverfx.ensure(t2, 'FX Test', 720)
     check('同封面不同文件复用同一哈希', r2.get('hash') == r1.get('hash') and r2.get('cached') is True)
 
+    # 前端 Player.current 常带 local: 前缀，后端必须能解析
+    r1c = coverfx.ensure('local:' + t1, 'FX Test', 720)
+    check('local: URI 可解析', r1c.get('ok') is True and r1c.get('hash') == r1.get('hash'))
+
     peek1 = coverfx.ensure(t1, 'FX Test', 720, coverfx.EFFECT_VER, True)
     check('peek 命中返回模式', peek1.get('mode') in ('parallax', 'breath'), str(peek1.get('mode')))
 

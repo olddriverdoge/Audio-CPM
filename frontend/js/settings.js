@@ -89,25 +89,39 @@ const Settings = (() => {
         hint('超过 ' + maxPx.value + 'px 的封面会先降采样再计算');
         paintFx();
       };
+      /* 状态必须显示在本区块里：Settings.hint() 写的是音频输出面板的 #cfg-hint，
+         在设置页看不见，点了就像"没反应"。 */
+      const say = msg => { if (status) status.textContent = msg; };
       const cp = document.getElementById('fx-compute');
       if (cp) cp.onclick = async () => {
-        hint('正在计算当前封面…');
+        const cur = CoverFx.current();
+        say('正在计算…（' + (cur.path ? Utils.basename(cur.path) : '未播放') + '）');
+        cp.disabled = true;
         const d = await CoverFx.force();
-        hint(d && d.ok && d.mode !== 'none' ? '已生成动效：' + d.mode : '当前曲目没有可用封面');
+        cp.disabled = false;
+        if (!d) { say('请求失败：后端没有响应'); return; }
+        if (d.error === 'no_track') { say('没有正在播放的曲目；先播一首再点计算'); return; }
+        if (d.error === 'unsupported_source') { say('WebDAV 曲目暂不支持动效'); return; }
+        if (d.error === 'no_cover') { say('这首没有内嵌封面（AIFF/WAV 常见），无法生成动效'); return; }
+        if (d.error === 'request_failed') { say('请求超时或被中断，稍后再试'); return; }
+        if (!d.ok) { say('生成失败：' + (d.error || 'unknown')); return; }
+        if (!d.mode || d.mode === 'none') { say('已跳过：这张专辑被标记为无需动效'); return; }
+        say('已生成：' + d.mode + (d.cached ? '（缓存命中）' : '') +
+            ' · ' + (d.params && d.params.period ? d.params.period + 's' : ''));
         refreshStats();
       };
       const sk = document.getElementById('fx-skip');
       if (sk) sk.onclick = async () => {
         const album = (Player && Player.meta && Player.meta.album) || '';
-        if (!album) { hint('当前曲目没有专辑标签'); return; }
+        if (!album) { say('当前曲目没有专辑标签，无法按专辑标记'); return; }
         await CoverFx.skipAlbum(album, true);
-        hint('已标记《' + album + '》不动效');
+        say('已标记《' + album + '》不动效；恢复需清除缓存');
         refreshStats();
       };
       const cl = document.getElementById('fx-clear');
       if (cl) cl.onclick = async () => {
-        await CoverFx.clearCache('all');
-        hint('动效缓存已清除');
+        const r = await CoverFx.clearCache('all');
+        say('动效缓存已清除' + (r && r.removed ? '（' + r.removed + ' 张）' : ''));
         refreshStats();
       };
     }
