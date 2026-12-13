@@ -100,6 +100,30 @@ try:
     d2 = coverfx.diag(bare, '', 720, True)
     check('diag 无封面 → no_cover', d2.get('error') == 'no_cover', str(d2))
 
+    # 探针失败不能判成"不动"：给保守 breath 兜底
+    real_probe = coverfx._probe_raw
+    coverfx._probe_raw = lambda *a, **k: None
+    try:
+        fbl = coverfx.ensure('local:' + t1, 'FX Fallback', 720, 'fx9-test', False, True)
+    finally:
+        coverfx._probe_raw = real_probe
+    check('探针失败 → breath 兜底', fbl.get('mode') == 'breath', str(fbl.get('mode')))
+    check('探针失败给可达分数', (fbl.get('score') or 0) > 0, str(fbl.get('score')))
+
+    # 旧版本写坏的 mode=none 缓存要自动作废重算
+    import sqlite3, hashlib as _h
+    data, _m = coverfx.cover_bytes(t1)
+    hh = _h.md5(data).hexdigest()
+    c = sqlite3.connect(coverfx.DB_FILE)
+    c.execute("INSERT OR REPLACE INTO cover_fx (cover_hash, effect_ver, album_key, mode, params,"
+              " subject, bg, natural_score, width, height, bytes, status, last_used, created_at)"
+              " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (hh, coverfx.EFFECT_VER, 'FX Test', 'none', '{}',
+               coverfx._asset_path(hh, 'subject.jpg'), '', 0.0, 0, 0, 0, 0, 0, 0))
+    c.commit(); c.close()
+    fixed = coverfx.ensure('local:' + t1, 'FX Test', 720, coverfx.EFFECT_VER, False, False)
+    check('none 缓存自动重算', fixed.get('mode') in ('parallax', 'breath'), str(fixed))
+
     st = coverfx.stats()
     check('统计有记录', st.get('rows', 0) >= 1 and st.get('mb', -1) >= 0, str(st))
 

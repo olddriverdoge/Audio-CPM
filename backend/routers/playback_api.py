@@ -105,10 +105,13 @@ def _diag_text(p: dict) -> str:
         '路径解析: %s  exists=%s' % (v(fx.get('kind')), v(fx.get('exists'))),
         '内嵌封面: %s  (%s bytes)' % (v(fx.get('has_cover')), v(fx.get('cover_bytes'))),
         'ffmpeg  : ' + str(fx.get('ffmpeg')),
-        '结果    : ' + str(fx.get('mode') or fx.get('error') or ''),
+        '结果    : ' + str(fx.get('mode') or fx.get('error') or '') +
+        ('  (已跳过：专辑标记不动效)' if fx.get('skipped') else ''),
+        '判定分数: ' + v(fx.get('score')),
         '缓存命中: ' + str(fx.get('cached')),
         '判定依据: ' + str(fx.get('why') or ''),
-        '资产    : %s | %s' % (fx.get('subject') or '-', fx.get('bg') or '-'),
+        '资产    : %s | %s' % (v(fx.get('subject')), v(fx.get('bg'))),
+        '提示    : %s' % ('加 ?recalc=1 可强制重算并覆盖旧缓存' if fx.get('cached') else ''),
     ]
     if p.get('errorLog'):
         lines += ['', '播放错误日志', '-' * 40, p['errorLog'][-800:]]
@@ -141,7 +144,8 @@ async def playback_diag(request):
     try:
         cur = (st or {}).get('path') or ''
         compute = qs(request, 'fx', '1') not in ('0', 'false', 'no')
-        fx = await run_in_threadpool(coverfx.diag, cur, '', coverfx.DEFAULT_PX, compute)
+        recalc = qs(request, 'recalc', '') in ('1', 'true', 'yes')
+        fx = await run_in_threadpool(coverfx.diag, cur, '', coverfx.DEFAULT_PX, compute, recalc)
         fx['stats'] = await run_in_threadpool(coverfx.stats)
     except Exception as e:
         fx = {'ok': False, 'error': str(e)[:300]}

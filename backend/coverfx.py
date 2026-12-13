@@ -133,7 +133,8 @@ def _classify(st: Dict) -> Dict:
     只替换这一段的打分来源，输出契约不变。
     """
     if not st:
-        return {"mode": "none", "score": 0.0, "why": "probe_failed"}
+        # 探针失败不能判成"不动"：给最保守的呼吸动效，保证有观感
+        return {"mode": "breath", "score": 0.2, "why": "probe_failed_fallback"}
     c, sat, edge = st["colors"], st["sat"], st["edge"]
     # 平面图形：量化后颜色很少，或者边缘极弱、几乎无纹理
     if c <= 40 or edge < 10:
@@ -167,14 +168,36 @@ def _ffmpeg_scale(src: str, dst: str, max_px: int, blur: int = 0) -> bool:
     return ok and os.path.exists(dst) and os.path.getsize(dst) > 0
 
 
-def _probe_raw(src: str) -> Optional[bytes]:
-    cmd = ffbin.cmd('-v', 'error', '-i', src, '-vf', 'scale=16:16',
+def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
+    """缩到 16×16 RGB 取 768 字节统计样本。
+
+    Android 上 ffmpeg 往 pipe 写偶尔拿不到数据（子进程/管道限制），
+    所以先试 pipe，失败再落成临时文件读回来。
+    """
+    want = 16 * 16 * 3
+    if dst:
+        cmd = ffbin.cmd('-y', '-v', 'error', '-i', src, '-vf', 'scale=16:16,format=rgb24',
+                        '-f', 'rawvideo', '-pix_fmt', 'rgb24', dst)
+        ok, _ = execute(cmd, timeout=30)
+        if ok and os.path.exists(dst):
+            try:
+                with open(dst, 'rb') as f:
+                    data = f.read(want)
+                if len(data) >= want:
+                    return data
+            except Exception:
+                pass
+        try:
+            os.remove(dst)
+        except Exception:
+            pass
+    cmd = ffbin.cmd('-v', 'error', '-i', src, '-vf', 'scale=16:16,format=rgb24',
                     '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1')
     try:
         import subprocess
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            timeout=20, env=ffbin.ENV)
-        if r.returncode == 0:
+        if r.returncode == 0 and len(r.stdout) >= want:
             return r.stdout
     except Exception:
         pass
@@ -182,7 +205,7 @@ def _probe_raw(src: str) -> Optional[bytes]:
 
 
 def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
-           peek: bool = False) -> Dict:
+           peek: bool = False, force: bool = False) -> Dict:
     """取（或生成）某首歌封面的动效数据。同步，调用方放线程池。"""
     max_px = _clamp_px(max_px)
     # 前端 Player.current 常是 local: 前缀的 URI；直接喂给 mutagen 会打不开
@@ -203,9 +226,12 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
             if album and album in _skiplist(c):
                 return {"ok": True, "hash": h, "mode": "none", "skipped": True,
                         "album": album, "params": {}}
-            row = c.execute(
+            row = None if force else c.execute(
                 "SELECT mode, params, subject, bg, natural_score, width, height "
                 "FROM cover_fx WHERE cover_hash=? AND effect_ver=?", (h, ver)).fetchone()
+            if row and row[0] == 'none':
+                # 0.6.3 及以前 probe 失败会写死 none，这种缓存视为无效
+                row = None
             if row and row[2] and os.path.exists(row[2]):
                 c.execute("UPDATE cover_fx SET last_used=? WHERE cover_hash=? AND effect_ver=?",
                           (time.time(), h, ver))
@@ -232,7 +258,7 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
 
     st = None
     if ffbin.available():
-        raw = _probe_raw(src)
+        raw = _probe_raw(src, os.path.join(folder, '.probe.raw'))
         st = _stat_bytes(raw) if raw else None
 
     cls = _classify(st)
@@ -245,7 +271,7 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
 
     if ffbin.available():
         ok_subject = _ffmpeg_scale(src, subject_p, max_px, 0)
-        ok_bg = _ffmpeg_scale(src, bg_p, 96, 5)
+        ok_bg = _ffmpeg_scale(src, bg_p, 96, 0)
     if not ok_subject:
         # 无 ffmpeg：直接复用原图（前端会用 CSS 限制显示尺寸）
         shutil.copyfile(src, subject_p)
@@ -311,7 +337,8 @@ def album_of(path: str) -> str:
         return ''
 
 
-def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True) -> Dict:
+def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True,
+         force: bool = False) -> Dict:
     """一站式诊断：路径解析、有没有内嵌封面、ffmpeg、动效结果/失败原因。
 
     直接给 /api/playback/diag 用，用户不用自己拼 path 参数。
@@ -336,7 +363,7 @@ def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True) ->
         return out
     album = album or album_of(ref.path)
     out["album"] = album
-    d = ensure(path, album, max_px, EFFECT_VER, not compute)
+    d = ensure(path, album, max_px, EFFECT_VER, not compute, force)
     for k in ("mode", "cached", "score", "why", "subject", "bg", "skipped", "error"):
         if k in d:
             out[k] = d[k]

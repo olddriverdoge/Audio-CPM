@@ -106,10 +106,11 @@ const CoverFx = (() => {
     L.bg.classList.toggle('pfx-pause', !run);
   }
 
-  function apiUrl(path, album, peek) {
+  function apiUrl(path, album, peek, force) {
     return '/api/coverfx/get?path=' + encodeURIComponent(path) +
       '&album=' + encodeURIComponent(album || '') +
-      '&max_px=' + (cfg.maxPx || 720) + (peek ? '&peek=1' : '');
+      '&max_px=' + (cfg.maxPx || 720) + (peek ? '&peek=1' : '') +
+      (force ? '&force=1' : '');
   }
 
   async function fetchFx(url, timeoutMs) {
@@ -132,10 +133,10 @@ const CoverFx = (() => {
     return d.mode && d.mode !== 'none' ? d : null;
   }
 
-  async function compute(path, album) {
+  async function compute(path, album, force) {
     if (st.computing) return null;
     st.computing = true;
-    try { return await fetchFx(apiUrl(path, album, false), 30000); }
+    try { return await fetchFx(apiUrl(path, album, false, force), 30000); }
     finally { st.computing = false; }
   }
 
@@ -193,7 +194,8 @@ const CoverFx = (() => {
     }
     if (!st.path) return {ok: false, error: 'no_track', mode: 'none'};
     /* 手动点"计算"是显式意图：即使开关关着/低端机也允许算一次看效果 */
-    const d = await compute(st.path, st.album);
+    /* force：覆盖 0.6.3 及以前写坏的 mode=none 缓存 */
+    const d = await compute(st.path, st.album, true);
     if (!d) return {ok: false, error: 'request_failed', mode: 'none'};
     if (d.ok && d.mode && d.mode !== 'none') { st.forcedOnce = true; paint(d); syncRun(); }
     return d;

@@ -23,7 +23,9 @@ async def fx_get(request: Request):
     except (TypeError, ValueError):
         max_px = coverfx.DEFAULT_PX
     peek = qs(request, 'peek', '') in ('1', 'true', 'yes')
-    out = await run_in_threadpool(coverfx.ensure, path, album, max_px, coverfx.EFFECT_VER, peek)
+    force = qs(request, 'force', '') in ('1', 'true', 'yes')
+    out = await run_in_threadpool(coverfx.ensure, path, album, max_px,
+                                  coverfx.EFFECT_VER, peek, force)
     if not out.get("ok"):
         return _json(out, 404 if out.get("error") == "no_cover" else 400)
     return _json(out)
