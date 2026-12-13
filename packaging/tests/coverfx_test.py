@@ -102,7 +102,7 @@ try:
 
     # 探针失败不能判成"不动"：给保守 breath 兜底
     real_probe = coverfx._probe_raw
-    coverfx._probe_raw = lambda *a, **k: None
+    coverfx._probe_raw = lambda *a, **k: (None, 'simulated failure')
     try:
         fbl = coverfx.ensure('local:' + t1, 'FX Fallback', 720, 'fx9-test', False, True)
     finally:

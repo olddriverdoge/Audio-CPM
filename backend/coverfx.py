@@ -35,7 +35,8 @@ try:
     os.makedirs(FX_DIR, exist_ok=True)
 except Exception:
     pass
-EFFECT_VER = "fx1"          # 渲染参数版本：改参数就换这个，旧缓存自动失效
+EFFECT_VER = "fx2"          # 渲染参数版本：改参数就换这个，旧缓存自动失效
+PROBE_N = 32                # 统计采样边长（32×32=1024 像素，够看纹理又不慢）
 MIN_PX, MAX_PX = 240, 1440
 DEFAULT_PX = 720
 CACHE_LIMIT_BYTES = 300 * 1024 * 1024
@@ -98,54 +99,57 @@ def _skiplist(c) -> set:
 
 
 def _stat_bytes(raw: bytes):
-    """16×16 RGB 统计：唯一色数 / 平均饱和度 / 相邻像素差（边缘密度）/ 平均亮度。
+    """把 PROBE_N×PROBE_N 的 RGB 原始字节算成几个判别特征。
 
-    不引入 numpy 或 PIL：ffmpeg 缩到 16×16 rawvideo，768 字节，纯 Python 够用。
+    不引入 numpy / PIL：ffmpeg 缩到 32×32 rawvideo（3072 字节），纯 Python 够用。
+
+    - colors: 4bit 量化后的唯一色数（照片通常 >45，平面设计 <35）
+    - edge  : 相邻像素单通道平均差（整体“有多花”）
+    - ratio : 相邻差 >12 的比例（纹理铺满 vs 只有几条硬边）
+    - sat   : 平均单像素饱和度；lum: 平均亮度
     """
-    if len(raw) < 16 * 16 * 3:
+    n = PROBE_N
+    need = n * n * 3
+    if len(raw) < need:
         return None
-    px = [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, 768, 3)]
+    px = [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, need, 3)]
     quant = {(r >> 4, g >> 4, b >> 4) for r, g, b in px}
     sat = sum((max(p) - min(p)) for p in px) / (255.0 * len(px))
     lum = sum((r * 299 + g * 587 + b * 114) / 1000.0 for r, g, b in px) / len(px) / 255.0
-    edge = 0
-    n = 0
-    for y in range(16):
-        for x in range(15):
-            a = px[y * 16 + x]
-            b = px[y * 16 + x + 1]
-            edge += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
-            n += 1
-    for y in range(15):
-        for x in range(16):
-            a = px[y * 16 + x]
-            b = px[(y + 1) * 16 + x]
-            edge += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
-            n += 1
-    edge = edge / (n * 3.0) if n else 0
-    return {"colors": len(quant), "sat": sat, "edge": edge, "lum": lum}
+    diffs = []
+    for y in range(n):
+        for x in range(n - 1):
+            a = px[y * n + x]
+            b = px[y * n + x + 1]
+            diffs.append((abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])) / 3.0)
+    for y in range(n - 1):
+        for x in range(n):
+            a = px[y * n + x]
+            b = px[(y + 1) * n + x]
+            diffs.append((abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])) / 3.0)
+    edge = sum(diffs) / len(diffs) if diffs else 0.0
+    ratio = sum(1 for d in diffs if d > 12) / len(diffs) if diffs else 0.0
+    return {"colors": len(quant), "sat": sat, "edge": edge, "ratio": ratio, "lum": lum}
 
 
 def _classify(st: Dict) -> Dict:
-    """启发式：平面设计图（少颜色 / 低边缘 / 高饱和色块）vs 照片。
+    """启发式：照片（色彩丰富 + 纹理铺满）→ parallax；平面设计 → breath。
 
-    返回 mode + natural_score + 依据。这里的阈值来自经验，后续接模型后
-    只替换这一段的打分来源，输出契约不变。
+    阈值来自 4 张真实专辑封面 + 2 张合成平面图的实测分布：
+    照片 colors 53~125 / ratio 0.19~0.44；平面 colors 15~25 / ratio 0.03~0.10。
     """
     if not st:
-        # 探针失败不能判成"不动"：给最保守的呼吸动效，保证有观感
         return {"mode": "breath", "score": 0.2, "why": "probe_failed_fallback"}
-    c, sat, edge = st["colors"], st["sat"], st["edge"]
-    # 平面图形：量化后颜色很少，或者边缘极弱、几乎无纹理
-    if c <= 40 or edge < 10:
-        score = 0.1
-    elif c >= 160 and edge >= 32:
-        score = 0.85
+    c, edge, ratio = st["colors"], st["edge"], st.get("ratio", 0.0)
+    if c >= 45 and ratio >= 0.12:
+        score = min(0.95, 0.55 + (c - 45) / 300.0 + (ratio - 0.12) * 1.5)
+    elif c >= 90:
+        score = 0.55          # 色彩很多但纹理弱（大渐变/色块海报）：轻微视差更稳
     else:
-        score = min(0.9, max(0.1, (c / 220.0) * 0.6 + (edge / 60.0) * 0.4))
+        score = max(0.08, min(0.45, (c / 120.0) * 0.35 + ratio * 0.6))
     mode = "parallax" if score >= 0.5 else "breath"
     return {"mode": mode, "score": round(score, 3),
-            "why": f"colors={c} edge={edge:.1f} sat={sat:.2f}"}
+            "why": f"colors={c} ratio={ratio:.2f} edge={edge:.1f}"}
 
 
 def _params_for(mode: str, st: Optional[Dict]) -> Dict:
@@ -157,15 +161,19 @@ def _params_for(mode: str, st: Optional[Dict]) -> Dict:
     return {}
 
 
-def _ffmpeg_scale(src: str, dst: str, max_px: int, blur: int = 0) -> bool:
-    """长边缩到 max_px，短边等比；可选高斯模糊。输出 jpg。"""
+def _ffmpeg_scale(src: str, dst: str, max_px: int, blur: int = 0):
+    """长边缩到 max_px，短边等比；可选高斯模糊。输出 jpg。
+
+    返回 (ok, err)：失败时把 stderr 摘要带出去，诊断页才能看到真机 ffmpeg 报什么。
+    """
     vf = f"scale='min({max_px},iw)':-2"
     if blur:
         vf += f",gblur=sigma={blur}"
-    cmd = ffbin.cmd('-y', '-i', src, '-an', '-vframes', '1', '-vf', vf,
+    cmd = ffbin.cmd('-y', '-v', 'error', '-i', src, '-an', '-vframes', '1', '-vf', vf,
                     '-q:v', '4', dst)
     ok, err = execute(cmd, timeout=30)
-    return ok and os.path.exists(dst) and os.path.getsize(dst) > 0
+    good = ok and os.path.exists(dst) and os.path.getsize(dst) > 0
+    return good, ('' if good else str(err or 'no output')[:160])
 
 
 def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
@@ -174,34 +182,39 @@ def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
     Android 上 ffmpeg 往 pipe 写偶尔拿不到数据（子进程/管道限制），
     所以先试 pipe，失败再落成临时文件读回来。
     """
-    want = 16 * 16 * 3
+    want = PROBE_N * PROBE_N * 3
+    last_err = ''
     if dst:
-        cmd = ffbin.cmd('-y', '-v', 'error', '-i', src, '-vf', 'scale=16:16,format=rgb24',
+        cmd = ffbin.cmd('-y', '-v', 'error', '-i', src, '-vf', f'scale={PROBE_N}:{PROBE_N},format=rgb24',
                         '-f', 'rawvideo', '-pix_fmt', 'rgb24', dst)
-        ok, _ = execute(cmd, timeout=30)
+        ok, err = execute(cmd, timeout=30)
         if ok and os.path.exists(dst):
             try:
                 with open(dst, 'rb') as f:
                     data = f.read(want)
                 if len(data) >= want:
-                    return data
-            except Exception:
-                pass
+                    return data, ''
+                last_err = 'short read %d/%d' % (len(data), want)
+            except Exception as e:
+                last_err = str(e)[:120]
+        else:
+            last_err = str(err or 'ffmpeg failed')[:160]
         try:
             os.remove(dst)
         except Exception:
             pass
-    cmd = ffbin.cmd('-v', 'error', '-i', src, '-vf', 'scale=16:16,format=rgb24',
+    cmd = ffbin.cmd('-v', 'error', '-i', src, '-vf', f'scale={PROBE_N}:{PROBE_N},format=rgb24',
                     '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1')
     try:
         import subprocess
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            timeout=20, env=ffbin.ENV)
         if r.returncode == 0 and len(r.stdout) >= want:
-            return r.stdout
-    except Exception:
-        pass
-    return None
+            return r.stdout, ''
+        last_err = (last_err or '') + ' pipe rc=%s len=%s' % (r.returncode, len(r.stdout))
+    except Exception as e:
+        last_err = (last_err or '') + ' pipe:%s' % str(e)[:80]
+    return None, last_err
 
 
 def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
@@ -257,8 +270,9 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
         f.write(data)
 
     st = None
+    probe_err = ''
     if ffbin.available():
-        raw = _probe_raw(src, os.path.join(folder, '.probe.raw'))
+        raw, probe_err = _probe_raw(src, os.path.join(folder, '.probe.raw'))
         st = _stat_bytes(raw) if raw else None
 
     cls = _classify(st)
@@ -266,12 +280,12 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
     params = _params_for(mode, st)
     subject_p = _asset_path(h, 'subject.jpg')
     bg_p = _asset_path(h, 'bg.jpg')
-    ok_subject = False
-    ok_bg = False
+    ok_subject, sub_err = False, ''
+    ok_bg, bg_err = False, ''
 
     if ffbin.available():
-        ok_subject = _ffmpeg_scale(src, subject_p, max_px, 0)
-        ok_bg = _ffmpeg_scale(src, bg_p, 96, 0)
+        ok_subject, sub_err = _ffmpeg_scale(src, subject_p, max_px, 0)
+        ok_bg, bg_err = _ffmpeg_scale(src, bg_p, 96, 0)
     if not ok_subject:
         # 无 ffmpeg：直接复用原图（前端会用 CSS 限制显示尺寸）
         shutil.copyfile(src, subject_p)
@@ -315,9 +329,12 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
         finally:
             c.close()
 
+    if not st and probe_err:
+        cls = dict(cls, why=cls.get("why", "") + " | probe:" + probe_err)
     return {"ok": True, "hash": h, "mode": mode, "params": params,
             "subject": _url_for(h, 'subject.jpg'), "bg": _url_for(h, 'bg.jpg') if ok_bg else '',
             "score": cls["score"], "why": cls.get("why", ''), "album": album,
+            "probe_err": probe_err, "sub_err": sub_err, "bg_err": bg_err,
             "width": w, "height": hgt, "cached": False, "max_px": max_px}
 
 
@@ -364,7 +381,8 @@ def diag(path: str, album: str = '', max_px=DEFAULT_PX, compute: bool = True,
     album = album or album_of(ref.path)
     out["album"] = album
     d = ensure(path, album, max_px, EFFECT_VER, not compute, force)
-    for k in ("mode", "cached", "score", "why", "subject", "bg", "skipped", "error"):
+    for k in ("mode", "cached", "score", "why", "subject", "bg", "skipped", "error",
+              "probe_err", "sub_err", "bg_err"):
         if k in d:
             out[k] = d[k]
     out["ok"] = bool(d.get("ok"))

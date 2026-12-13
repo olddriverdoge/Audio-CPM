@@ -4,5 +4,8 @@
   "type": "module",
   "devDependencies": {
     "jsdom": "^24.1.3"
+  },
+  "dependencies": {
+    "puppeteer-core": "^26.1.0"
   }
 }
