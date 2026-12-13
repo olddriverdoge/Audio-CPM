@@ -1,0 +1,293 @@
+# CoverFx 动态封面架构（0.7 设计稿）
+
+> 状态：原型验证完成，待合并。撰写于 2026-12-13。
+> 分支：`feat/0.6.0-coverfx` → 目标 `feat/0.7.0-scene`
+
+---
+
+## 0. 结论先行
+
+1. **主体不做几何形变，只做纯光场**：不位移、不求法线、不做网格变形。光斑按低频亮度选择性提亮，边缘零鬼影。这条是硬约束，因为几何类方案连续三轮被判"不如不做"。
+2. **元素走程序化库，不走贴图**：8 个原子（目标 20）× 行为算子，零资产体积，seed 派生变体天然不重复。
+3. **合并几乎零成本**：去掉光流和深度依赖后，端内增量 < 60KB，无新增原生库、无模型、无网络。这是能进 APP 的前提。
+
+---
+
+## 1. 现状盘点
+
+### 1.1 原型侧（`coverfx-preview/work`）
+
+| 资产 | 体量 | 合并时 |
+|---|---|---|
+| `scene/render2.mjs`（渲染器） | 317 行 | 拆分，GLSL 与解算逻辑进前端 |
+| `scene/schema.json`（场景契约） | 118 行 | 保留，升 v1.1 |
+| `scene/elements.json`（元素库描述） | 87 行 | 保留，补 `anti` 字段 |
+| `scene/scenes/*.json` | 4 份 | 作为 recipe 模板 |
+| `flow/` + `flow2/`（DIS 光流） | 111 MB | **待定**，观感实验未收敛，暂不端内 |
+| `img/`（封面 + mask） | 7.1 MB | 只留压缩 mask，约 120 KB |
+| `sprites/` | 224 KB | **废弃**（已被程序化元素替代） |
+
+### 1.2 APP 侧（现有 0.6.5）
+
+| 模块 | 职责 | 合并后 |
+|---|---|---|
+| `backend/coverfx.py`（485 行） | 封面缓存、分类、参数下发、跳名单 | **保留骨架**，`mode/params` 升级为 `scene` |
+| `backend/routers/coverfx_api.py`（63 行） | `/fx` `/stats` `/clear` `/skip` `/prune` | 保留，新增 `/fx/scene` |
+| `frontend/js/coverfx.js`（276 行） | 应用 CSS 动效（`breath`/`drift`） | **替换**为 WebGL2 渲染 |
+| `frontend/css/coverfx.css`（86 行） | CSS keyframes | 降级路径保留 |
+
+**关键判断**：`coverfx.py` 的缓存与分类逻辑是资产，不能推倒；被否的是 `params → CSS` 这一段。
+
+> 修正记录（2026-12-13）：深度图 + 法线重光照**不是被否决的方案**，只是当前版本因边缘鬼影暂时下线，尚未得出"不如不用"的结论，后续继续实验。DIS 光流、I2V 同样列为待定，不写死为废弃。唯一确定废弃的是 sprite 贴图。
+
+---
+
+## 2. 目标架构
+
+```
+┌─────────────────────────────────────────────────────────┐
+│ L4 调度   playback_api / 切歌事件 / 空闲预生成 / 缓存     │
+├─────────────────────────────────────────────────────────┤
+│ L3 渲染   WebGL2: base pass + particle pass (前端)       │
+│           ↑ 每帧消费 { t, bass, mid, high, onset }        │
+├─────────────────────────────────────────────────────────┤
+│ L2 场景   scene.json  (层 / 区域 / 绑定 / 参数)           │
+│           ↑ 由 recipe 或模型生成                          │
+├─────────────────────────────────────────────────────────┤
+│ L1 分析   封面指纹 → 场景标签 → 文字框 → 亮度统计         │
+│           (Python, 可缓存；不需要神经网络)                │
+├─────────────────────────────────────────────────────────┤
+│ L0 资产   elements.json (原子卡片) + 封面原图 + 文字框     │
+└─────────────────────────────────────────────────────────┘
+```
+
+**分层原则**：L3 只认 `scene.json`，不认识"森林"或"海洋"。语义全部在 L1/L2 解决，渲染器保持纯数据驱动。
+
+---
+
+## 3. 数据契约
+
+### 3.1 `scene.json` v1.1
+
+```jsonc
+{
+  "v": "1.1",
+  "canvas": [720, 720],
+  "layers": [
+    {
+      "type": "base",
+      "src": "cover.jpg",
+      "text_boxes": [[0.48, 0.75, 0.94, 0.83]],   // 归一化，y 向下
+      "params": { "spot_k": 3.0, "relight": 0.35 },
+      "bindings": {                                 // 字符串表达式，编译期求值
+        "light_x": "0.30*sin(t*0.13)+0.48",
+        "relight": "0.30+0.26*a.mid",
+        "spec_amt": "0.03+0.10*a.onset"
+      }
+    },
+    {
+      "type": "particle",
+      "element": "leaf",                            // 引用元素库，不用 sprite
+      "count": 42,
+      "motion": "fall",
+      "region": [0.0, 0.02, 0.62, 1.04],
+      "color": [0.90, 0.82, 0.32],
+      "params": { "size": 0.05, "life": 12, "spin": 1.5, "alpha": 0.88 },
+      "bindings": { "alpha": "0.55 + 0.40*a.mid" }
+    }
+  ]
+}
+```
+
+**契约约束**：
+- `bindings` 只允许出现 `t`、`a.bass`、`a.mid`、`a.high`、`a.onset` 五个标识符，求值失败回落默认值。
+- `region` 为出生区域；`fall` 的终点固定为画面下沿，避免"飘到一半消失"。
+- `text_boxes` 内像素**硬锁原图**，不位移不调亮度。这是文字不撕裂的唯一正确解。
+
+### 3.2 `elements.json` v1.1（新增字段标 ★）
+
+```jsonc
+{
+  "leaf": {
+    "tags": ["organic", "forest", "autumn"],
+    "phys": "gravity+air-drag+tumble",
+    "motions": ["fall", "drift"],
+    "fits": ["forest", "garden"],
+    "anti": ["space", "water"],          // ★ 负面约束，先过滤再排序
+    "cost": "low",
+    "params": { "size": [0.02, 0.08], "life": [8, 16], "count": [20, 60] },
+    "defaults": { "size": 0.05, "aspect": 0.55, "alpha": 0.88 }
+  }
+}
+```
+
+### 3.3 `recipe.json`（新增，规则决策层）
+
+```jsonc
+{
+  "forest": {
+    "match": ["tree", "foliage", "green", "backlit"],
+    "slots": [
+      { "role": "foreground", "element": "leaf",     "count": "mid", "motion": "fall",   "audio": "mid" },
+      { "role": "ambient",    "element": "firefly",  "count": "low", "motion": "wander", "audio": "high" },
+      { "role": "atmosphere", "element": "mote",     "count": "mid", "motion": "rise",   "audio": "high" }
+    ]
+  }
+}
+```
+
+`count` / `scale` 为离散档位（`low`/`mid`/`high`），映射到元素库的 `params` 区间中值。
+
+---
+
+## 4. 渲染管线
+
+### 4.1 两个 pass
+
+**base pass**（每帧 1 次全屏 quad）
+```
+c = texture(cover, vUv)                       // 不动 uv，零畸变
+lowLum = textureLod(cover, vUv, 2.6).luma      // 低频亮度，非逐像素梯度
+spot = exp(-dist(vUv, Lpos)² · k)              // 高斯光斑，Lpos 由 t 驱动
+mask = (0.22 + 0.78·smoothstep(0.02, 0.78, lowLum)) · (1 - textMask)
+c *= 1 + relight·spot·mask                     // 受光面提亮
+c *= 1 - shadow·bass·(1-mask)                  // 暗部压缩
+c += white·spec·spot·smoothstep(0.48, 0.95, lowLum)
+c *= 1 + (glintH·high + glintO·onset)·smoothstep(0.50, 0.92, lowLum)
+c = mix(c, cover, textMask)                    // 文字硬锁
+```
+
+**particle pass**（每层 1 次 draw call）
+```
+for i in 0..count:                             // GLSL 循环，参数编译期烘焙
+  gait = (t + hash(i)·life) / life
+  gen  = floor(gait);  age = fract(gait)       // 一生只走一次，不循环
+  if age ∉ [0.02, 0.985]: continue
+  seed = i + gen·97                            // 每代换种子，位置不重复
+  pos  = motion(age, seed, region)
+  q    = rot(vUv - pos) / size
+  soft = 1.35/(H·size) · (1 + 2.4(1-dep))      // 像素感知柔边，远处更虚
+  el   = eLeaf(q, seed, age, t, flip, soft)    // 程序化形态
+  a    = el.a · window(length(q)) · lifeEnvelope(age) · (1 - textMask)
+  cc   = el.rgb · ambientLight(te)             // 按落点亮度融合，不做暗块
+  accum += cc · a
+```
+
+### 4.2 生命周期（用户硬性要求）
+
+```
+offset = hash(i·7.31) · life
+generation = floor((t + offset) / life)
+age = ((t + offset) % life) / life      // 0→1 单向
+fadeIn  = min(1, age/0.16)
+fadeOut = min(1, (1-age)/0.22)
+env = fadeIn · fadeOut
+```
+
+每代种子不同，所以**同一个槽位不会出现同一片叶子**，视觉上不循环。
+
+### 4.3 音频绑定
+
+| 频段 | 驱动 | 依据 |
+|---|---|---|
+| bass 20–150Hz | 暗部压缩、光斑收缩 | 低频=质量/压迫 |
+| mid 150–2k | 光斑强度、主体呼吸、元素密度 | 中频=主体 |
+| high 2k–16k | 光斑边缘锐度、萤火亮度 | 高频=细节 |
+| onset | 高光爆闪、元素瞬时增亮 | 打击点 |
+
+---
+
+## 5. 与现有模块的映射
+
+| 现在 | 合并后 |
+|---|---|
+| `coverfx.ensure()` → `{mode, params}` | → `{mode, scene}`（`mode` 保留做 A/B 标记） |
+| `coverfx.js` `applyCss(params)` | → `SceneRenderer.load(scene).start()` |
+| `fx_get` 返回 `params` | 返回 `scene`（含 `text_boxes`） |
+| `_classify()` 输出 `breath/drift/none` | 输出 `scene_tags` → 查 `recipe.json` |
+| 缓存表 `cover_fx(hash, mode, params)` | 加列 `scene_json`，`effect_ver` 递增失效 |
+
+**降级路径**：WebGL2 不可用 / `scene` 为空 → 回落现有 CSS 动效，行为不变。
+
+---
+
+## 6. 合并路线
+
+### P0 契约固化（0.5 天）
+
+- `scene/schema.json` 升 v1.1，`elements.json` 补 `anti`
+- Python 侧加 `scene_schema.py`（校验 + 默认值填充）
+- 交付：契约 + 校验器 + 单测
+
+**验收**：4 份现有场景全部通过校验；非法 `bindings` 被拒绝并回落。
+
+### P1 前端渲染器（2 天）
+
+- 把 `render2.mjs` 的 GLSL 与粒子解算抽成 `frontend/js/scene-renderer.js`（ES module，约 600 行）
+- 只保留 base/particle 两个 pass，去掉 puppeteer、光流、sprite 分支
+- 接入 `coverfx.js`，feature flag `coverfx.scene = on/off`
+- 音频直接读现有 `AnalyserNode`，不新增管线
+
+**验收**：
+- 现有 23 项 `coverfx_test.py` 零回归
+- 新增 headless 单测：scene 解析、bindings 求值、生命周期边界（age=0/1）
+- 真机：60fps，单帧 < 8ms，切歌 20 次无纹理泄漏
+
+**回滚**：flag 关掉即回 CSS，缓存表不动。
+
+### P2 recipe 决策层（1.5 天）
+
+- `_classify()` 输出 `scene_tags`（复用现有 32×32 特征 + 亮度分布）
+- `recipe.json` 覆盖 8 类场景
+- 命中规则则直接出 scene；miss 出 `scene: null` → 走现有 `none`
+
+**验收**：4 张样图 + 20 张真实封面，规则命中率 ≥ 80%，未命中不崩。
+
+### P3 缓存与预生成（1 天）
+
+- `cover_fx` 增 `scene_json` 列，`effect_ver` 2
+- 切歌前预生成（复用现有后台线程模型）
+- 场景 JSON 平均 3KB，1000 张封面 ≈ 3MB
+
+**验收**：二次播放零计算；冷启动 < 60ms。
+
+### 不做的部分（明确排除）
+
+- 深度图 / 分割 / 光流 / I2V：**本期不端内**，但方案保留，后续单独实验；Chaquopy 装不了 onnxruntime 是当前的工程约束，不是方案结论
+- 网格变形、视差位移：观感否决，且制造鬼影
+- 大模型决策：先用规则 recipe，模型只留接口位
+
+---
+
+## 7. 预算
+
+| 项 | 数值 |
+|---|---|
+| 端内代码增量 | ~700 行 JS + 20KB GLSL |
+| 资产增量 | 0（元素库全程序化） |
+| 内存（720p） | 纹理 ~4MB + 帧缓冲 ~2MB |
+| 单帧耗时（真机 WebGL2） | 3–5ms |
+| 场景 JSON | 2–4KB / 封面 |
+| APK 体积变化 | +< 60KB |
+
+对比：光流素材 111MB、MobileI2V int8 270MB —— 本期都不进端内，但保留为后续实验选项。
+
+---
+
+## 8. 风险
+
+| 风险 | 概率 | 对策 |
+|---|---|---|
+| WebView WebGL2 不可用 | 低（Android 7+） | `getContext('webgl2')` 失败即回落 CSS |
+| 首帧黑屏 | 中 | 纹理加载完成前显示原封面，加载完再切 |
+| 高 DPI 下粒子过小 | 中 | `size` 以画布短边为基准，不写死像素 |
+| 文字框误判 | 中 | 允许用户手动框选，回写缓存 |
+| 长时间播放内存增长 | 低 | 无逐帧分配；切歌销毁纹理 |
+
+---
+
+## 9. 待决策
+
+1. **P1 是否先只做 base pass（纯光场），粒子延后？** 这样风险最小，但观感"只有光在动"。
+2. **文字框用启发式还是 OCR？** 启发式（高亮 + 高梯度 + 下三分之一）够用，OCR 更准但要带模型。
+3. **是否保留 `breath/drift` 两套 CSS 作为永久降级**，还是彻底删掉。

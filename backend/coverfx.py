@@ -24,6 +24,7 @@ import time
 from typing import Dict, Optional
 
 from . import ffbin
+from . import scene_gen
 from .config import CACHE_DIR
 from .ffmpeg import execute
 from .library import DB_FILE
@@ -217,6 +218,27 @@ def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
     return None, last_err
 
 
+_SCENE_CACHE: Dict[str, Optional[Dict]] = {}
+
+
+def _scene_for(h: str, subject_p: str, st: Optional[Dict]) -> Optional[Dict]:
+    """封面 → scene.json（规则式，无模型）。同一封面只算一次。"""
+    key = h + ':' + EFFECT_VER
+    if key in _SCENE_CACHE:
+        return _SCENE_CACHE[key]
+    sc = None
+    try:
+        sc = scene_gen.build_scene(subject_p, st)
+        if sc:
+            sc['layers'][0]['src'] = _url_for(h, 'subject.jpg')
+    except Exception:
+        sc = None
+    if len(_SCENE_CACHE) > 64:
+        _SCENE_CACHE.clear()
+    _SCENE_CACHE[key] = sc
+    return sc
+
+
 def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
            peek: bool = False, force: bool = False) -> Dict:
     """取（或生成）某首歌封面的动效数据。同步，调用方放线程池。"""
@@ -249,7 +271,9 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
                 c.execute("UPDATE cover_fx SET last_used=? WHERE cover_hash=? AND effect_ver=?",
                           (time.time(), h, ver))
                 c.commit()
+                _sp = _asset_path(h, 'subject.jpg')
                 return {"ok": True, "hash": h, "mode": row[0], "params": json.loads(row[1] or '{}'),
+                        "scene": _scene_for(h, _sp, None),
                         "subject": _url_for(h, 'subject.jpg'),
                         "bg": _url_for(h, 'bg.jpg') if row[3] and os.path.exists(row[3]) else '',
                         "score": row[4], "width": row[5], "height": row[6],
@@ -332,6 +356,7 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
     if not st and probe_err:
         cls = dict(cls, why=cls.get("why", "") + " | probe:" + probe_err)
     return {"ok": True, "hash": h, "mode": mode, "params": params,
+            "scene": _scene_for(h, subject_p, st),
             "subject": _url_for(h, 'subject.jpg'), "bg": _url_for(h, 'bg.jpg') if ok_bg else '',
             "score": cls["score"], "why": cls.get("why", ''), "album": album,
             "probe_err": probe_err, "sub_err": sub_err, "bg_err": bg_err,

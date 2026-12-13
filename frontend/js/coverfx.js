@@ -28,7 +28,8 @@ const CoverFx = (() => {
   const st = {
     path: '', album: '', next: '', mode: 'none',
     playing: false, visible: !document.hidden, lastUser: 0,
-    computing: false, lowRam: false, tickTimer: 0, lastPeek: '', forcedOnce: false
+    computing: false, lowRam: false, tickTimer: 0, lastPeek: '', forcedOnce: false,
+    renderer: null, sceneTag: '', audioTimer: 0, lastLow: 0
   };
 
   function load() {
@@ -66,6 +67,12 @@ const CoverFx = (() => {
   function paint(d) {
     const L = layers();
     if (!L) return;
+    if (d && d.scene && sceneSupported() && paintScene(d.scene)) {
+      L.bg.dataset.pfxMode = 'scene';
+      st.mode = 'scene';
+      return;
+    }
+    stopScene();
     const p = (d && d.params) || {};
     const tier = TIERS[cfg.tier] || TIERS.standard;
     const period = Number(p.period || tier.period);
@@ -88,6 +95,7 @@ const CoverFx = (() => {
   }
 
   function clear() {
+    stopScene();
     const L = layers();
     if (!L) return;
     L.bg.classList.remove('pfx-on', 'pfx-breath', 'pfx-pause');
@@ -97,6 +105,92 @@ const CoverFx = (() => {
     st.mode = 'none';
   }
 
+  /* ---------- scene 模式（WebGL2） ---------- */
+  function sceneCanvas() {
+    const bg = bgEl();
+    if (!bg) return null;
+    let cv = bg.querySelector('.pfx-scene');
+    if (!cv) {
+      cv = document.createElement('canvas');
+      cv.className = 'pfx-scene';
+      bg.appendChild(cv);
+    }
+    return cv;
+  }
+
+  function sceneSupported() {
+    return typeof window.SceneRenderer === 'function' && window.SceneRenderer.supports();
+  }
+
+  /* 音频特征：优先 WebAudio analyser，退化为 0（不阻塞画面） */
+  function audioTap() {
+    const out = {bass: 0, mid: 0, high: 0, onset: 0};
+    try {
+      const core = window.__ac2WebAudioCore;
+      if (core && core.analyser && !core.native && core.ctx) {
+        const a = new Uint8Array(core.analyser.frequencyBinCount || 1024);
+        core.analyser.getByteFrequencyData(a);
+        const n = a.length, nyq = (core.ctx.sampleRate || 48000) / 2;
+        const band = (lo, hi) => {
+          const i0 = Math.max(0, Math.floor(lo / nyq * n));
+          const i1 = Math.min(n, Math.ceil(hi / nyq * n));
+          let sum = 0, c = 0;
+          for (let i = i0; i < i1; i++) { sum += a[i]; c++; }
+          return c ? sum / c / 255 : 0;
+        };
+        out.bass = band(20, 150);
+        out.mid = band(150, 2000);
+        out.high = band(2000, 16000);
+        const low = out.bass + out.mid * 0.5;
+        out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 6));
+        st.lastLow = low;
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function startAudio(stop) {
+    if (stop) {
+      if (st.audioTimer) clearInterval(st.audioTimer);
+      st.audioTimer = 0;
+      return;
+    }
+    if (st.audioTimer) return;
+    st.audioTimer = setInterval(() => {
+      if (st.renderer) st.renderer.setAudio(audioTap());
+    }, 66);
+  }
+
+  function paintScene(scene) {
+    const cv = sceneCanvas();
+    if (!cv) return false;
+    const bg = bgEl();
+    if (bg) bg.classList.add('pfx-scene-on');
+    try {
+      if (!st.renderer) st.renderer = new window.SceneRenderer(cv);
+      if (!st.renderer.ok) return false;
+      st.renderer.load(scene, scene.layers[0].src).then(() => {
+        st.sceneTag = (scene.tag || '') + '/' + scene.layers.length + 'L';
+        paintScene.live = true;
+        syncRun();
+        startAudio(false);
+      }).catch(() => { paintScene.live = false; });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  paintScene.live = false;
+
+  function stopScene() {
+    paintScene.live = false;
+    st.sceneTag = '';
+    if (st.renderer) { try { st.renderer.stop(); } catch (_) {} }
+    startAudio(true);
+    const bg = bgEl();
+    if (bg) bg.classList.remove('pfx-scene-on');
+  }
+
   /* 播放中 + 面板可见 + 开关 → 跑；否则 paused（保留当前相位，恢复不跳帧） */
   function syncRun() {
     const L = layers();
@@ -104,6 +198,13 @@ const CoverFx = (() => {
     const visible = st.visible && panelOpen();
     const run = (enabled() || st.forcedOnce) && st.playing && visible && st.mode !== 'none';
     L.bg.classList.toggle('pfx-pause', !run);
+    if (st.renderer && paintScene.live) {
+      try {
+        if (run) { st.renderer.start(); startAudio(false); }
+        else { st.renderer.pause(true); }
+        if (run) st.renderer.pause(false);
+      } catch (_) {}
+    }
   }
 
   function apiUrl(path, album, peek, force) {
@@ -203,7 +304,7 @@ const CoverFx = (() => {
 
   /* 当前曲目信息（给设置页展示诊断） */
   function current() {
-    return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam};
+    return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam, scene: st.sceneTag};
   }
 
   /* ---------- 设置/维护 ---------- */

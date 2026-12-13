@@ -84,3 +84,13 @@
   #pf-bg.pfx-on .pfx-glow,
   #pf-cover.pfx-cover img { animation: none !important; }
 }
+
+/* ---- scene 模式：WebGL2 画布接管封面区（0.7.0+） ---- */
+#pf-bg .pfx-scene {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  display: block; opacity: 0; transition: opacity .45s ease;
+  object-fit: cover; z-index: 2; pointer-events: none;
+}
+#pf-bg.pfx-scene-on .pfx-scene { opacity: 1; }
+#pf-bg.pfx-scene-on .pfx-sub,
+#pf-bg.pfx-scene-on .pfx-glow { display: none; }
