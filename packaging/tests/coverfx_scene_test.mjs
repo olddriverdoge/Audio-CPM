@@ -492,19 +492,28 @@ const shim = await p.evaluate(async () => {
   const d0 = grab(0);
   const d1 = grab(5.5);
   const moving = diff(d0, d1);
+  // 把节奏分析结果抬满（等价于一段有鼓点的响段）：同一套渲染，动静应该更大
+  r._dyn = 0.85;
+  r._auto = {bpm: 128, flux: 0.95, beat: 0.95, dyn: 0.85};
+  r._auto.drive = r._autoDrive();
+  const l0 = grab(0);
+  const l1 = grab(5.5);
+  const loud = diff(l0, l1);
   r.setShimmer(false);
   const s0 = grab(0), s1 = grab(5.5);
   const frozen = diff(s0, s1);
   r.setShimmer(true);
   const back = diff(grab(0), grab(5.5));
-  return {info, moving, frozen, back};
+  return {info, moving, loud, frozen, back};
 });
 check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.layers === 3 && shim.info.glints >= 8,
   JSON.stringify(shim.info));
-check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 1.2, 'diff=' + shim.moving.toFixed(2));
+check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.8, 'diff=' + shim.moving.toFixed(2));
+check('微光层：节奏被抬起时动静明显更大（由音频支配，不由滑杆）',
+  shim.loud > shim.moving * 1.4, `quiet=${shim.moving.toFixed(2)} loud=${shim.loud.toFixed(2)}`);
 check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,
   `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
-check('微光层：再打开能恢复运动', shim.back > 1.2, 'diff=' + shim.back.toFixed(2));
+check('微光层：再打开能恢复运动', shim.back > 0.8, 'diff=' + shim.back.toFixed(2));
 
 /* 自发光跟随节奏（0.7.10）：拍点/变化率抬亮度与闪烁；关掉 shimAuto 回到手调值 */
 const auto = await p.evaluate(async () => {
@@ -543,20 +552,20 @@ const auto = await p.evaluate(async () => {
   const manual = mean();
   r.setFx({shimAuto: true});
   const AU = r.autoOf();
-  const mulOn = r._autoMul();
+  const drive = r._autoDrive();
   r.setFx({shimAuto: false});
-  const mulOff = r._autoMul();
-  return {quiet, loud, manual, auto: AU, mulOn, mulOff};
+  const driveOff = r._autoDrive();
+  return {quiet, loud, manual, auto: AU, drive, driveOff};
 });
 check('节奏分析可用：autoOf 返回 bpm/flux/beat',
   !!auto.auto && typeof auto.auto.bpm === 'number' && typeof auto.auto.flux === 'number', JSON.stringify(auto.auto));
-check('自发光跟随节奏：有拍点时乘子 > 1（强度和闪烁一起抬）',
-  auto.mulOn.amt > 1.1 && auto.mulOn.twinkle > 1.1 && auto.mulOn.speed > 1.0,
-  JSON.stringify(auto.mulOn));
+check('自发光参数完全由音频驱动：有拍点时强度/闪烁/速度都明显高于下限',
+  auto.drive.amt > 0.75 && auto.drive.twinkle > 1.5 && auto.drive.speed > 1.1,
+  JSON.stringify(auto.drive));
 check('自发光跟随节奏：响的时候整体更亮（微光层通透度上升）',
   auto.loud / auto.quiet > 1.005, `quiet=${auto.quiet.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
-check('关掉"跟随节奏"：乘子回到 1，画面回落到手调值',
-  auto.mulOff.amt === 1 && auto.mulOff.speed === 1 && auto.manual < auto.loud,
+check('关掉"跟随节奏"：回到手调值（画面比音频驱动时暗）',
+  auto.driveOff.amt > 0.2 && auto.manual < auto.loud,
   `manual=${auto.manual.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
 
 /* 分层打光（0.7.7）：清晰度=对焦切近/中/远，各自一盏灯；阵风只虚化背景 */

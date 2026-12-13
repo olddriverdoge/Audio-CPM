@@ -217,8 +217,10 @@ const CoverFx = (() => {
           out.bass = Math.min(1, avg(0, 0.10) * 1.15);
           out.mid = Math.min(1, avg(0.10, 0.45) * 1.25);
           out.high = Math.min(1, avg(0.45, 0.95) * 1.5);
-          const low = out.bass + out.mid * 0.5;
-          out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 5));
+          const low = out.bass * 0.65 + out.mid * 0.50 + out.high * 0.15;
+          // 相对"慢包络"的上升量：鼓点来了给正值，稳定音量给 0，比纯帧差稳定
+          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+          out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
           st.lastLow = low;
           st.audioSrc = 'native';
           return out;
@@ -239,8 +241,9 @@ const CoverFx = (() => {
         out.bass = band(20, 150);
         out.mid = band(150, 2000);
         out.high = band(2000, 16000);
-        const low = out.bass + out.mid * 0.5;
-        out.onset = Math.max(0, Math.min(1, (low - st.lastLow) * 5));
+        const low = out.bass * 0.65 + out.mid * 0.50 + out.high * 0.15;
+        st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+        out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
         st.lastLow = low;
         st.audioSrc = 'webaudio';
         return out;
@@ -263,7 +266,7 @@ const CoverFx = (() => {
       tick++;
       if (tick === 60) report({audio: st.audioSrc || 'none', bass: Math.round(a.bass * 100),
                                mid: Math.round(a.mid * 100), high: Math.round(a.high * 100)});
-    }, 66);
+    }, 48);
   }
 
   function report(d) {

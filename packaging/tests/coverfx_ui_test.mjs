@@ -210,6 +210,16 @@ lightCb.checked = true;
 lightCb.dispatchEvent(new w.Event('change', {bubbles: true}));
 await sleep(30);
 
+// 跟随节奏：5 个滑杆置灰，只做生效值展示
+const autoMode = w.eval(`(() => {
+  const rows = [...document.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]')];
+  return {n: rows.length, disabled: rows.filter(i => i.disabled).length,
+          hint: (document.querySelector('#vfx-tab-fx .vfx-subparams.vfx-automode .vfx-hint') || {}).textContent || ''};
+})()`);
+check('跟随节奏开启时 5 个参数滑杆置灰（参数完全由音频决定）',
+  autoMode.n === 5 && autoMode.disabled === 5 && /跟随节奏/.test(autoMode.hint),
+  JSON.stringify(autoMode));
+
 // 自发光参数落盘
 const amtInp = d.querySelector('#vfx-tab-fx .vfx-subparams input[data-shim="amt"]');
 amtInp.value = '0.42';

@@ -13,6 +13,19 @@
 
   var BUILT = false;
   var curTab = 'fx';
+  var shimLive = null;
+  var liveTimer = 0;
+
+  /* 跟随节奏时，把当前真实生效的 5 个参数刷到滑杆旁（只读展示） */
+  function tickShimLive() {
+    if (!shimLive) return;
+    var c = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
+    var D = c && c.auto && c.auto.drive;
+    if (!D) return;
+    Object.keys(shimLive).forEach(function (k) {
+      if (shimLive[k] && D[k] !== undefined) shimLive[k].textContent = Number(D[k]).toFixed(2);
+    });
+  }
 
   var MOTION_CN = {fall: '下落', rise: '上升', drift: '漂移', wander: '游走', fly: '横飞'};
   var PARAM_CN = {size: '尺寸', count: '数量', alpha: '透明度', life: '寿命'};
@@ -230,8 +243,10 @@
     }));
 
     // 自发光参数（5 项）
+    var autoOn = F.shimAuto !== false;
     var sp = document.createElement('div');
-    sp.className = 'vfx-subparams';
+    sp.className = 'vfx-subparams' + (autoOn ? ' vfx-automode' : '');
+    shimLive = {};
     Object.keys(SHIM_CN).forEach(function (k) {
       var w = document.createElement('label');
       w.className = 'vfx-param';
@@ -249,14 +264,23 @@
         val.textContent = Number(inp.value).toFixed(2);
         root.CoverFx && CoverFx.setShimParams(JSON.parse('{"' + k + '":' + inp.value + '}'));
       };
+      if (autoOn) {
+        // 跟随节奏：这 5 个数值完全由音频决定，滑杆置灰只作"当前生效值"的展示
+        inp.disabled = true;
+        w.title = '跟随节奏时由音频自动决定；关掉"自发光跟随节奏"才可手调';
+      }
+      shimLive[k] = val;
       w.appendChild(inp); w.appendChild(val);
       sp.appendChild(w);
     });
     var tip = document.createElement('div');
     tip.className = 'vfx-hint';
-    tip.textContent = '强度=整体亮度；速度=漂移快慢；尺寸=光斑大小；密度=光点多少；闪烁=明灭节奏。';
+    tip.textContent = autoOn
+      ? '跟随节奏：强度/速度/尺寸/密度/闪烁全部由 BPM、拍点、声音变化率实时决定（滑杆只显示当前值）。要手调就先关掉上一项。'
+      : '强度=整体亮度；速度=漂移快慢；尺寸=光斑大小；密度=光点多少；闪烁=明灭节奏。';
     sp.appendChild(tip);
     host.appendChild(sp);
+    tickShimLive();
   }
 
   /* ---------- 元素页 ---------- */
@@ -394,7 +418,13 @@
       if (c.auto) {
         lines.push('节奏：BPM ' + (c.auto.bpm ? c.auto.bpm.toFixed(1) : '—') +
           '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
-          '   拍点 ' + (c.auto.beat || 0).toFixed(2));
+          '   拍点 ' + (c.auto.beat || 0).toFixed(2) +
+          '   响度 ' + (c.auto.dyn || 0).toFixed(2));
+        if (c.auto.drive) {
+          var D = c.auto.drive;
+          lines.push('自发光生效值（音频驱动）：强度 ' + D.amt.toFixed(2) + '  速度 ' + D.speed.toFixed(2) +
+            '  尺寸 ' + D.size.toFixed(2) + '  密度 ' + D.density.toFixed(2) + '  闪烁 ' + D.twinkle.toFixed(2));
+        }
       }
       if (c.bands && c.bands.cov) {
         lines.push('三层覆盖率：近 ' + (c.bands.cov[0] * 100).toFixed(1) + '% / 中 ' +
@@ -453,10 +483,12 @@
     sec.classList.toggle('hidden', !want);
     if (want) {
       // 声谱/频谱默认收起：开 VFX 时自动收掉，避免两块抢高度
-      // 声谱/频谱默认收起：开 VFX 时自动收掉，避免两块抢高度
       document.dispatchEvent(new CustomEvent('ac2:sfcollapse'));
       showTab(curTab);
       syncAll();
+      if (!liveTimer) liveTimer = setInterval(tickShimLive, 320);
+    } else if (liveTimer) {
+      clearInterval(liveTimer); liveTimer = 0; shimLive = null;
     }
     return want;
   }
