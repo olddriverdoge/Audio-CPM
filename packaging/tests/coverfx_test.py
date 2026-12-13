@@ -159,12 +159,18 @@ try:
         check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
         # 光场：版本号用于让设备端旧缓存失效；绑定必须真的带时间/音频项
         base = sc['layers'][0]
-        check('scene 版本为 1.3（旧缓存失效）', str(sc.get('v')) == '1.3', str(sc.get('v')))
+        check('scene 版本为 1.4（旧缓存失效）', str(sc.get('v')) == '1.4', str(sc.get('v')))
         bd = base.get('bindings') or {}
         check('光照绑定齐备', all(k in bd for k in
               ('light_x', 'light_y', 'relight', 'spec_amt', 'shadow_bass',
                'glint_high', 'glint_onset', 'subject_breath')), str(sorted(bd)))
-        check('光源按时间扫动（静音也动）', 't*0.35' in bd.get('light_x', ''), bd.get('light_x'))
+        check('光源按时间扫动（静音也动，且是多谐波不是单频）',
+              ('sin(t*' in bd.get('light_x', '')) and bd.get('light_x', '').count('sin(') >= 2,
+              bd.get('light_x'))
+        check('分层打光与阵风参数齐备',
+              all(k in (base.get('params') or {}) for k in ('near_gain', 'far_gain', 'gust', 'contrast')) and
+              all(k in bd for k in ('near_gain', 'far_gain', 'gust', 'contrast')),
+              str(sorted(bd)))
         check('强度绑定接音频', 'a.mid' in bd.get('relight', '') and 'a.bass' in bd.get('shadow_bass', ''),
               bd.get('relight', '') + ' | ' + bd.get('shadow_bass', ''))
         check('微光层参数与绑定齐备',

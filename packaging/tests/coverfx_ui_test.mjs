@@ -165,6 +165,20 @@ check('开启时 VFX 按钮高亮', vfxBtn.classList.contains('active'), vfxBtn.
 vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
 await sleep(30);
 check('点击 VFX 关闭动效', CoverFx.options().on === false, String(CoverFx.options().on));
+
+// 同一首反复开关：再打开必须重新走一遍取场景/渲染，而不是"打开但什么都不出现"
+const reOnCalls0 = calls.filter(u => u.includes('/api/coverfx/get')).length;
+vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(80);
+const reOnCalls1 = calls.filter(u => u.includes('/api/coverfx/get')).length;
+const reOnState = w.eval(`(() => ({on: CoverFx.options().on,
+  live: !!(document.querySelector('.pfx-scene'))}))()`);
+check('同一首再打开 VFX 会重新取场景（不会再也出不来）',
+  reOnState.on === true && reOnCalls1 > reOnCalls0,
+  `calls ${reOnCalls0}→${reOnCalls1} ${JSON.stringify(reOnState)}`);
+// 恢复到关闭，后续断言仍按"关闭"走
+vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+await sleep(40);
 check('关闭后按钮不高亮', !vfxBtn.classList.contains('active'), vfxBtn.className);
 vfxBtn.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
 await sleep(30);
@@ -233,6 +247,49 @@ check('自定义元素进入候选池', FxLib.candidatesFor('forest').length >= 
 FxLib.custom.forEach(c => FxLib.removeCustom(c.id));
 await sleep(20);
 check('删除自定义元素', FxLib.custom.length === 0, JSON.stringify(FxLib.custom));
+
+
+/* VFX 管理模块（0.7.7）：独立分区、参数全列表、改了立刻落盘 */
+await sleep(30);
+const vfx = w.eval(`(() => {
+  const sec = document.getElementById('vfx-section');
+  const rows = document.querySelectorAll('#vfx-rows tr');
+  const first = rows[0];
+  return {has: !!sec, rows: rows.length, builtinN: FxLib.builtinIds().length,
+          nums: first ? first.querySelectorAll('input.vfx-num').length : 0,
+          hasOn: !!(first && first.querySelector('input.vfx-on')),
+          hitCol: !!document.querySelector('#vfx-rows .vfx-hit')};
+})()`);
+check('VFX 管理是独立分区', vfx.has, '');
+check('VFX 列表覆盖全部内置元素', vfx.rows >= vfx.builtinN, vfx.rows + '/' + vfx.builtinN);
+check('每个元素展示 4 个可调参数（尺寸/数量/透明/寿命）', vfx.nums === 4, 'n=' + vfx.nums);
+check('每行有启用开关与"本场景"列', vfx.hasOn && vfx.hitCol, '');
+
+const vfxEdit = w.eval(`(() => {
+  const inp = document.querySelector('#vfx-rows input.vfx-num[data-key="size"]');
+  inp.value = '0.052';
+  inp.dispatchEvent(new Event('change'));
+  return inp.dataset.id;
+})()`);
+await sleep(120);
+const savedOver = JSON.parse(w.localStorage.getItem('ac3_fxlib') || '{}').over || {};
+check('改参数会写进 localStorage（重启后仍生效）',
+  savedOver[vfxEdit] && Math.abs(savedOver[vfxEdit].size - 0.052) < 1e-6, JSON.stringify(savedOver[vfxEdit]));
+
+const vfxReset = w.eval(`(() => {
+  const id = FxLib.builtinIds()[0];
+  document.querySelector('#vfx-rows [data-reset="' + id + '"]').click();
+  return {id, ov: FxLib.overrideOf(id)};
+})()`);
+check('复位按钮清掉该元素的覆盖', vfxReset.ov === null, JSON.stringify(vfxReset));
+
+const vfxPlay = w.eval(`(() => {
+  const el = document.getElementById('pf-vfx-btn');
+  return {has: !!el, on: !!(el && el.classList.contains('active')),
+          lib: (typeof CoverFx !== 'undefined') ? !!CoverFx.options().on : null};
+})()`);
+check('播放管理里的 VFX 开关与当前状态一致（默认开）',
+  vfxPlay.has && vfxPlay.on === vfxPlay.lib, JSON.stringify(vfxPlay));
 
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));

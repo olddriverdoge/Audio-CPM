@@ -20,7 +20,12 @@
     return v - Math.floor(v);
   }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
-  function smooth(a, b, x) { var t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+  function smooth(a, b, x) {
+    // a≈b 时（整张封面几乎没有清晰度差异，比如纯渐变底）不能除出 NaN，退化成硬阶跃
+    if (!(b - a > 1e-4)) return x > a ? 1 : 0;
+    var t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
 
   function mk() {
     var c = document.createElement('canvas');
@@ -230,6 +235,89 @@
       g.beginPath(); g.ellipse(CX, CY, 24, 7, 0, 0, 6.284); g.stroke();
       g.beginPath(); g.ellipse(CX, CY, 14, 4, 0, 0, 6.284); g.stroke();
       blur(g, 1.0);
+    },
+    ash: function (g) {
+      // 灰烬：不规则小片 + 一点暗边，像烧过的纸屑
+      g.fillStyle = 'rgba(196,190,182,0.85)';
+      g.beginPath();
+      g.moveTo(CX - 7, CY - 4); g.lineTo(CX + 2, CY - 9); g.lineTo(CX + 8, CY + 2);
+      g.lineTo(CX + 1, CY + 8); g.lineTo(CX - 6, CY + 4); g.closePath(); g.fill();
+      g.strokeStyle = 'rgba(70,66,62,0.55)'; g.lineWidth = 0.8; g.stroke();
+      blur(g, 1.3);
+    },
+    seed: function (g) {
+      // 带绒毛的种子（柳絮/蒲公英籽）
+      g.strokeStyle = 'rgba(244,242,232,0.7)'; g.lineWidth = 0.8;
+      for (var k = 0; k < 9; k++) {
+        var a = -Math.PI / 2 + (k - 4) * 0.16;
+        g.beginPath(); g.moveTo(CX, CY + 6);
+        g.lineTo(CX + Math.cos(a) * 20, CY + 6 + Math.sin(a) * 20); g.stroke();
+      }
+      g.fillStyle = 'rgba(238,226,204,0.92)';
+      g.beginPath(); g.ellipse(CX, CY + 8, 3, 5, 0, 0, 6.284); g.fill();
+      blur(g, 1.0);
+    },
+    sakura: function (g) {
+      // 五瓣樱花瓣，比 petal 更小更碎
+      g.fillStyle = 'rgba(255,226,236,0.92)';
+      for (var i = 0; i < 5; i++) {
+        var ang = i / 5 * Math.PI * 2 - Math.PI / 2;
+        g.beginPath();
+        g.ellipse(CX + Math.cos(ang) * 7, CY + Math.sin(ang) * 7, 6.5, 4.2, ang, 0, 6.284);
+        g.fill();
+      }
+      g.fillStyle = 'rgba(255,248,240,0.9)';
+      g.beginPath(); g.arc(CX, CY, 2.2, 0, 6.284); g.fill();
+      blur(g, 1.0);
+    },
+    spore: function (g) {
+      // 孢子：亮核 + 一圈很淡的光晕 + 短尾
+      var r = g.createRadialGradient(CX, CY, 0, CX, CY, 13);
+      r.addColorStop(0, 'rgba(226,255,236,0.95)');
+      r.addColorStop(0.35, 'rgba(168,236,196,0.40)');
+      r.addColorStop(1, 'rgba(140,220,180,0)');
+      g.fillStyle = r; g.fillRect(0, 0, S, S);
+      g.strokeStyle = 'rgba(200,244,216,0.35)'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(CX, CY + 3); g.lineTo(CX + 3, CY + 15); g.stroke();
+    },
+    plankton: function (g) {
+      // 浮游微光：更小更冷，成对出现
+      var r = g.createRadialGradient(CX - 4, CY, 0, CX - 4, CY, 9);
+      r.addColorStop(0, 'rgba(198,246,255,0.85)');
+      r.addColorStop(1, 'rgba(150,220,255,0)');
+      g.fillStyle = r; g.fillRect(0, 0, S, S);
+      g.fillStyle = 'rgba(210,250,255,0.55)';
+      g.beginPath(); g.arc(CX + 7, CY + 5, 1.8, 0, 6.284); g.fill();
+    },
+    streak: function (g) {
+      // 光条：横向拉长的柔光，用来做"扫过"的感觉
+      var lg = g.createLinearGradient(CX - 34, CY, CX + 34, CY);
+      lg.addColorStop(0, 'rgba(255,255,255,0)');
+      lg.addColorStop(0.5, 'rgba(255,252,240,0.62)');
+      lg.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = lg;
+      g.beginPath(); g.ellipse(CX, CY, 34, 1.8, 0, 0, 6.284); g.fill();
+      blur(g, 1.4);
+    },
+    bead: function (g) {
+      // 露珠：透明球 + 一点高光
+      var r = g.createRadialGradient(CX - 3, CY - 4, 0, CX, CY, 11);
+      r.addColorStop(0, 'rgba(255,255,255,0.9)');
+      r.addColorStop(0.45, 'rgba(226,242,250,0.42)');
+      r.addColorStop(1, 'rgba(200,226,240,0.05)');
+      g.fillStyle = r;
+      g.beginPath(); g.arc(CX, CY, 10, 0, 6.284); g.fill();
+      g.strokeStyle = 'rgba(255,255,255,0.5)'; g.lineWidth = 0.9;
+      g.beginPath(); g.arc(CX, CY, 9.5, 0, 6.284); g.stroke();
+    },
+    wisp: function (g) {
+      // 烟丝：一条细长 S 曲线，比 smoke 更"丝"
+      g.strokeStyle = 'rgba(232,230,226,0.42)'; g.lineWidth = 1.6; g.lineCap = 'round';
+      g.beginPath();
+      g.moveTo(CX, CY + 26);
+      g.bezierCurveTo(CX + 16, CY + 10, CX - 16, CY - 6, CX + 4, CY - 26);
+      g.stroke();
+      blur(g, 1.6);
     }
   };
 
@@ -394,6 +482,43 @@
     },
     ripple: function (a, ph, dep, r, sw) {
       return {x: 0.02 * Math.sin(a * 2.2 + ph), y: 0.006 * Math.cos(a * 1.9 + ph), rot: 0, flip: 1};
+    },
+    // 新元素各自的物理：灰烬被上升气流托着又往下掉，种子螺旋，光条横穿，露珠几乎不动
+    ash: function (a, ph, dep, r, sw) {
+      var heat = 0.55 + 0.45 * Math.sin(a * 3.1 + ph);
+      return {x: 0.05 * Math.sin(a * 2.6 + ph) + 0.02 * Math.sin(a * 7.3),
+              y: -0.10 * a + 0.05 * a * a - 0.02 * heat * a,
+              rot: 1.1 * a + ph, flip: heat};
+    },
+    seed: function (a, ph, dep, r, sw) {
+      var spin = a * 4.2 + ph;
+      return {x: 0.10 * a * Math.cos(spin), y: 0.20 * a + 0.03 * Math.sin(spin * 0.7),
+              rot: spin * 0.6, flip: 0.5 + 0.5 * Math.cos(spin)};
+    },
+    sakura: function (a, ph, dep, r, sw) {
+      return {x: 0.16 * a + 0.05 * Math.sin(a * 5.1 + ph),
+              y: 0.30 * a + 0.02 * Math.cos(a * 4.3 + ph),
+              rot: (a * 3.4 + ph) * (1 + 0.4 * Math.sin(a * 2.0)), flip: 0.55 + 0.45 * Math.sin(a * 6.2 + ph)};
+    },
+    spore: function (a, ph, dep, r, sw) {
+      return {x: 0.04 * Math.sin(a * 1.7 + ph) + 0.01 * Math.sin(a * 6.0),
+              y: -0.18 * a + 0.01 * Math.cos(a * 3.3 + ph),
+              rot: 0.4 * Math.sin(a * 2.0), flip: 1};
+    },
+    plankton: function (a, ph, dep, r, sw) {
+      return {x: 0.03 * Math.sin(a * 1.3 + ph) + 0.015 * Math.sin(a * 4.1 + ph * 2),
+              y: 0.012 * a + 0.02 * Math.sin(a * 1.9 + ph),
+              rot: 0, flip: 1};
+    },
+    streak: function (a, ph, dep, r, sw) {
+      return {x: (a - 0.5) * 1.1, y: 0.03 * Math.sin(a * 2.4 + ph), rot: 0.05 * Math.sin(a * 3), flip: 1};
+    },
+    bead: function (a, ph, dep, r, sw) {
+      return {x: 0.006 * Math.sin(a * 1.1 + ph), y: 0.05 * a, rot: 0, flip: 1};
+    },
+    wisp: function (a, ph, dep, r, sw) {
+      return {x: 0.07 * a + 0.04 * Math.sin(a * 1.6 + ph), y: -0.16 * a,
+              rot: 0.25 * Math.sin(a * 1.2 + ph), flip: 1};
     }
   };
 
@@ -410,13 +535,21 @@
   };
 
   // 微光遮罩按封面 URL 复用：同专辑切曲共用同一张封面，不必每次重烘（约 0.3~0.6s）
-  var shimCache = {}, shimOrder = [];
+  var shimCache = {}, shimOrder = [], bandCache = {}, bandOrder = [];
   function shimGet(url) { return url ? shimCache[url] : null; }
   function shimPut(url, v) {
     if (!url) return;
     shimCache[url] = v;
     shimOrder.push(url);
     while (shimOrder.length > 3) { delete shimCache[shimOrder.shift()]; }
+  }
+
+  function bandGet(url) { return url ? bandCache[url] : null; }
+  function bandPut(url, v) {
+    if (!url) return;
+    bandCache[url] = v;
+    bandOrder.push(url);
+    while (bandOrder.length > 3) { delete bandCache[bandOrder.shift()]; }
   }
 
   var spriteCache = {};
@@ -455,6 +588,8 @@
     this.bind = null;      // base.params.bindings 编译后的光照绑定
     this.shades = null;    // 8 个方向的光照烘焙（软光叠加）
     this.shim = null;      // 封面自高光的三层羽化微光（点/线）
+    this.bands = null;     // 近/中/远三层权重（清晰度=对焦，锐=近）
+    this.blurImg = null;    // 预烘的失焦副本来做"阵风"虚化
     this.light = {x: 0.5, y: 0.45};
   }
 
@@ -489,6 +624,15 @@
           self.shim = shimGet(imageUrl) || self._bakeShimmer(im);
           if (self.shim) shimPut(imageUrl, self.shim);
         } catch (e) { self.shim = null; }
+        try {
+          var pk = bandGet(imageUrl);
+          if (!pk) {
+            pk = {bands: self._bakeBands(im, 256), blur: self._bakeBlur(im, self.canvas.width)};
+            bandPut(imageUrl, pk);
+          }
+          self.bands = pk.bands;
+          self.blurImg = pk.blur;
+        } catch (e) { self.bands = null; self.blurImg = null; }
         res(self);
       };
       im.onerror = function () { rej(new Error('cover load failed')); };
@@ -828,34 +972,224 @@
     return amt;
   };
 
+  /* 远近分层的"伪深度"：清晰度（高频能量）就是最好的单帧对焦线索——
+     锐的地方是主体/近景，糊的地方是背景/远景。得到三层柔和权重图，
+     每层单独打光（近景紧、暖、对比强；远景宽、冷、扩散），层次就出来了，
+     也不需要再加一张全屏泛光去"糊"整幅图。 */
+  Scene2D.prototype._bakeBlur = function (im, W) {
+    var c = document.createElement('canvas');
+    c.width = W; c.height = W;
+    var g = c.getContext('2d');
+    try {
+      g.filter = 'blur(6px)';
+      g.drawImage(im, 0, 0, W, W);
+      g.filter = 'none';
+    } catch (e) { g.drawImage(im, 0, 0, W, W); }
+    return c;
+  };
+
+  Scene2D.prototype._bakeBands = function (im, RW) {
+    RW = RW || 256;
+    var c = document.createElement('canvas');
+    c.width = RW; c.height = RW;
+    var g = c.getContext('2d');
+    g.drawImage(im, 0, 0, RW, RW);
+    var d = g.getImageData(0, 0, RW, RW).data;
+    var N = RW * RW;
+    var lum = new Float32Array(N), rr = new Float32Array(N),
+        gg = new Float32Array(N), bb = new Float32Array(N);
+    for (var i = 0, p = 0; i < d.length; i += 4, p++) {
+      rr[p] = d[i] / 255; gg[p] = d[i + 1] / 255; bb[p] = d[i + 2] / 255;
+      lum[p] = rr[p] * 0.299 + gg[p] * 0.587 + bb[p] * 0.114;
+    }
+    // 高频能量（Sobel 幅度）→ 清晰度
+    var sharp = new Float32Array(N);
+    for (var y = 1; y < RW - 1; y++) {
+      for (var x = 1; x < RW - 1; x++) {
+        var q = y * RW + x;
+        var gx = (lum[q - RW + 1] + 2 * lum[q + 1] + lum[q + RW + 1]) -
+                 (lum[q - RW - 1] + 2 * lum[q - 1] + lum[q + RW - 1]);
+        var gy = (lum[q + RW - 1] + 2 * lum[q + RW] + lum[q + RW + 1]) -
+                 (lum[q - RW - 1] + 2 * lum[q - RW] + lum[q - RW + 1]);
+        sharp[q] = Math.min(1, Math.sqrt(gx * gx + gy * gy) * 0.42);
+      }
+    }
+    // 多次 3x3 均值 ≈ 大半径模糊，得到连片的"清晰/模糊区"
+    var sm = sharp, tmp = new Float32Array(N);
+    for (var pass = 0; pass < 7; pass++) {
+      for (var y2 = 1; y2 < RW - 1; y2++) {
+        for (var x2 = 1; x2 < RW - 1; x2++) {
+          var q2 = y2 * RW + x2;
+          tmp[q2] = (sm[q2] + sm[q2 - 1] + sm[q2 + 1] + sm[q2 - RW] + sm[q2 + RW] +
+                     sm[q2 - RW - 1] + sm[q2 - RW + 1] + sm[q2 + RW - 1] + sm[q2 + RW + 1]) / 9;
+        }
+      }
+      sm = tmp; tmp = new Float32Array(N);
+    }
+    // 分位阈值（采样即可）
+    var samp = [];
+    for (var k = 0; k < N; k += 7) samp.push(sm[k]);
+    samp.sort(function (a, b) { return a - b; });
+    var qAt = function (f) { return samp[Math.min(samp.length - 1, Math.max(0, Math.round(f * (samp.length - 1))))]; };
+    var t0 = qAt(0.20), t1 = qAt(0.55), t2 = qAt(0.62), t3 = qAt(0.92);
+
+    var mk = function (wfn) {
+      var cv = document.createElement('canvas');
+      cv.width = RW; cv.height = RW;
+      var cg = cv.getContext('2d');
+      var img = cg.createImageData(RW, RW), o = img.data, cov = 0;
+      for (var q3 = 0, j = 0; q3 < N; q3++, j += 4) {
+        var a = wfn(sm[q3], q3);
+        o[j] = o[j + 1] = o[j + 2] = 255;
+        o[j + 3] = Math.max(0, Math.min(1, a)) * 255;
+        cov += a;
+      }
+      cg.putImageData(img, 0, 0);
+      return {c: cv, cov: cov / N};
+    };
+    var flat = !(t3 - t0 > 2e-3);   // 整幅清晰度几乎一致：改用"离画面中心越远越虚"的兜底分层
+    var radial = function (q) {
+      var x = (q % RW) / RW - 0.5, y = Math.floor(q / RW) / RW - 0.5;
+      return 1 - Math.min(1, Math.sqrt(x * x + y * y) * 1.9);   // 中心 1 → 边缘 0
+    };
+    var near = mk(function (v, q) { return flat ? smooth(0.62, 0.92, radial(q)) : smooth(t2, t3, v); });
+    var far = mk(function (v, q) { return flat ? 1 - smooth(0.10, 0.42, radial(q)) : 1 - smooth(t0, t1, v); });
+    var mid = mk(function (v, q) {
+      var wn = flat ? smooth(0.62, 0.92, radial(q)) : smooth(t2, t3, v);
+      var wf = flat ? 1 - smooth(0.10, 0.42, radial(q)) : 1 - smooth(t0, t1, v);
+      return Math.max(0, 1 - wn - wf);
+    });
+
+    // 每层的平均色 → 各自的打光色调（近暖远冷，但取自封面本身）
+    var acc = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+    for (var q4 = 0; q4 < N; q4++) {
+      var v4 = sm[q4], rad = radial(q4);
+      var wn = flat ? smooth(0.62, 0.92, rad) : smooth(t2, t3, v4);
+      var wf = flat ? 1 - smooth(0.10, 0.42, rad) : 1 - smooth(t0, t1, v4);
+      var wm = Math.max(0, 1 - wn - wf);
+      var ws = [wn, wm, wf];
+      for (var bi = 0; bi < 3; bi++) {
+        var wv = ws[bi];
+        if (wv <= 0.001) continue;
+        acc[bi][0] += rr[q4] * wv; acc[bi][1] += gg[q4] * wv;
+        acc[bi][2] += bb[q4] * wv; acc[bi][3] += wv;
+      }
+    }
+    var cols = acc.map(function (a) {
+      if (a[3] < 0.5) return [1, 1, 1];
+      var m = [a[0] / a[3], a[1] / a[3], a[2] / a[3]];
+      var mx = Math.max(m[0], m[1], m[2], 0.001);
+      return [m[0] / mx, m[1] / mx, m[2] / mx];        // 归一化，亮度交给 gain
+    });
+    return {near: near.c, mid: mid.c, far: far.c, colors: cols,
+            cov: [near.cov, mid.cov, far.cov]};
+  };
+
+  /* 分层打光：每一层用自己的光位/半径/色调，单独 screen 回画面 */
+  Scene2D.prototype._bandLight = function (g, W, H, lx, ly, gains, gust) {
+    var B = this.bands;
+    if (!B) return 0;
+    var lg = this._lcv;
+    if (!lg || lg.width !== 256) {
+      lg = this._lcv = document.createElement('canvas');
+      lg.width = 256; lg.height = 256;
+    }
+    var lx2 = lg.getContext('2d');
+    var defs = [
+      // 近景：贴着光源、小半径、对比强 —— 主体是"被一盏灯照到"
+      {m: B.near, ox: 0.00, oy: 0.00, r: 0.22, col: B.colors[0], a: gains[0]},
+      // 中景：错开半步，半径大一些
+      {m: B.mid, ox: 0.09, oy: -0.05, r: 0.40, col: B.colors[1], a: gains[1]},
+      // 远景：反向错开，最宽最淡（环境光/天光）
+      {m: B.far, ox: -0.12, oy: 0.09, r: 0.62, col: B.colors[2], a: gains[2]}
+    ];
+    var drew = 0;
+    for (var i = 0; i < defs.length; i++) {
+      var D = defs[i];
+      if (!(D.a > 0.01)) continue;
+      var px = Math.max(0, Math.min(1, lx + D.ox)), py = Math.max(0, Math.min(1, ly + D.oy));
+      lx2.globalCompositeOperation = 'source-over';
+      lx2.clearRect(0, 0, 256, 256);
+      var rg = lx2.createRadialGradient(px * 256, py * 256, 0, px * 256, py * 256, D.r * 256);
+      var cl = 'rgba(' + Math.round(D.col[0] * 255) + ',' + Math.round(D.col[1] * 255) + ',' +
+               Math.round(D.col[2] * 255) + ',';
+      rg.addColorStop(0, cl + '1)');
+      rg.addColorStop(0.45, cl + '0.42)');
+      rg.addColorStop(1, cl + '0)');
+      lx2.fillStyle = rg;
+      lx2.fillRect(0, 0, 256, 256);
+      lx2.globalCompositeOperation = 'destination-in';
+      lx2.drawImage(D.m, 0, 0, 256, 256);
+      lx2.globalCompositeOperation = 'source-over';
+
+      g.globalCompositeOperation = 'screen';
+      g.globalAlpha = Math.min(0.95, D.a * (1 - 0.35 * gust));
+      g.drawImage(lg, 0, 0, W, H);
+      drew++;
+    }
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    return drew;
+  };
+
+  /* 明暗/虚化交替：慢速阵风事件 —— 一层雾影扫过 + 整幅轻微失焦 */
+  Scene2D.prototype._gust = function (g, W, H, gust, lx, ly) {
+    if (!(gust > 0.06)) return;
+    var t = this.t;
+    if (this.blurImg) {
+      g.globalCompositeOperation = 'source-over';
+      g.globalAlpha = Math.min(0.34, gust * 0.34);
+      g.drawImage(this.blurImg, 0, 0, W, H);
+      g.globalAlpha = 1;
+    }
+    // 云影：一团很宽的暗区横着扫过
+    var cx = ((0.5 - lx) * 0.6 + 0.2 + 0.12 * Math.sin(t * 0.13)) * W;
+    var cy = (0.35 + 0.18 * Math.sin(t * 0.09 + 1.7)) * H;
+    var rr2 = (0.75 + 0.20 * Math.sin(t * 0.07)) * W;
+    var dg = g.createRadialGradient(cx, cy, 0, cx, cy, rr2);
+    dg.addColorStop(0, 'rgba(0,0,0,' + (gust * 0.34).toFixed(3) + ')');
+    dg.addColorStop(0.55, 'rgba(0,0,0,' + (gust * 0.16).toFixed(3) + ')');
+    dg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.globalCompositeOperation = 'multiply';
+    g.fillStyle = dg;
+    g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'source-over';
+  };
+
   Scene2D.prototype._base = function (g, W, H) {
     var A = this.audio, t = this.t;
     g.globalCompositeOperation = 'source-over';
     g.globalAlpha = 1;
     g.drawImage(this.img, 0, 0, W, H);
 
+    // 光源：多谐波叠加（不是单一正弦），看起来像"有人拿着灯/云在动"，不是机器臂
+    var lx = this._bind('light_x', t, A,
+      0.5 + 0.26 * Math.sin(t * 0.21) + 0.12 * Math.sin(t * 0.53 + 1.1) + 0.07 * Math.sin(t * 1.31 + 2.3));
+    var ly = this._bind('light_y', t, A,
+      0.46 + 0.20 * Math.sin(t * 0.17 + 0.7) + 0.10 * Math.sin(t * 0.47 + 2.0) + 0.05 * Math.sin(t * 1.07));
+    this.light.x = lx; this.light.y = ly;
+    var relight = this._bind('relight', t, A, 0.30 + 0.22 * A.mid);
+    var gust = this._bind('gust', t, A,
+      Math.max(0, Math.pow(0.5 + 0.5 * Math.sin(t * 0.19 + 0.6), 3) * (0.55 + 0.45 * A.high) - 0.30) * 1.7);
+    gust = Math.max(0, Math.min(1, gust));
+    var nearG = this._bind('near_gain', t, A, 0.40 + 0.18 * A.onset + 0.08 * A.high);
+    var farG = this._bind('far_gain', t, A, 0.26 + 0.14 * A.bass + 0.08 * A.mid);
+    var midG = (nearG + farG) * 0.42;
+    var contrast = this._bind('contrast', t, A, 0.16 + 0.14 * A.bass);
+
+    // 先做失焦+云影（在光之前，免得把元素一起糊掉；元素永远最后画）
+    try { this._gust(g, W, H, gust, lx, ly); } catch (e) {}
+
     // 微光层：封面自身高光的点/线羽化层在漂移闪烁（不依赖光场与元素）
     try {
-      this._shimmerDraw(g, W, H);     // 整体羽化层：随视差缓慢流动
-      this._glintsDraw(g, W, H);      // 点状高光：一颗颗自己闪、自己漂
-    } catch (e) { /* 遮罩构建失败时静默降级 */ }
+      this._shimmerDraw(g, W, H);
+      this._glintsDraw(g, W, H);
+    } catch (e) {}
 
-    // 光源位置与各项强度：优先走 scene.json 的 bindings（和 WebGL 同一套表达式）
-    var lx = this._bind('light_x', t, A, 0.5 + 0.30 * Math.sin(t * 0.35));
-    var ly = this._bind('light_y', t, A, 0.47 + 0.20 * Math.sin(t * 0.27 + 1.2));
-    this.light.x = lx; this.light.y = ly;
-    var relight = this._bind('relight', t, A, 0.26 + 0.26 * A.mid);
-    var spec = this._bind('spec_amt', t, A, 0.04 + 0.10 * A.onset);
-    var shadow = this._bind('shadow_bass', t, A, 0.10 + 0.26 * A.bass);
-    var glintH = this._bind('glint_high', t, A, 0.03 + 0.06 * A.high);
-    var glintO = this._bind('glint_onset', t, A, 0.04 + 0.12 * A.onset);
-    var breath = this._bind('subject_breath', t, A, 0.10 + 0.14 * A.mid);
+    var lightOff = relight <= 0.001 && nearG <= 0.001 && farG <= 0.001 && gust <= 0.001;
+    if (lightOff) return;
 
-    var lightOff = relight <= 0.001 && spec <= 0.001 && shadow <= 0.001 &&
-                   breath <= 0.001 && glintH <= 0.001 && glintO <= 0.001;
-    if (lightOff) return;          // 光场全关（只想看微光层/元素）时不画任何泛光
-
-    // ① 表面光照：按光源方位混合两张烘焙软光图（这张是"立体感"的来源）
+    // ① 伪法线立体感（软光，只压表面明暗，不铺白雾）
     if (this.shades && this.shades.length) {
       var dirs = this.shades.length;
       var ang = Math.atan2(ly - 0.5, lx - 0.5);
@@ -863,51 +1197,60 @@
       var i0 = ((Math.floor(f) % dirs) + dirs) % dirs;
       var i1 = (i0 + 1) % dirs;
       var wgt = f - Math.floor(f);
-      var amt = Math.max(0.12, Math.min(0.95, 0.24 + 0.85 * relight));
+      var amt = Math.max(0.06, Math.min(0.62, 0.16 + 0.55 * relight));
       g.globalCompositeOperation = 'soft-light';
-      g.globalAlpha = amt * (1 - wgt) * 1.25;
+      g.globalAlpha = amt * (1 - wgt);
       g.drawImage(this.shades[i0], 0, 0, W, H);
-      g.globalAlpha = amt * wgt * 1.25;
+      g.globalAlpha = amt * wgt;
       g.drawImage(this.shades[i1], 0, 0, W, H);
       g.globalAlpha = 1;
       g.globalCompositeOperation = 'source-over';
     }
 
-    // ② 主体呼吸光：光源中心的暖色泛光（随中频/起音呼吸）
-    var rad = (0.56 + 0.10 * Math.sin(t * 0.9)) * W;
-    var rg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, Math.max(W * 0.30, rad));
-    var top = Math.min(0.66, 0.12 + relight * 0.72 + breath * 0.34);
-    rg.addColorStop(0, 'rgba(255,247,226,' + top.toFixed(3) + ')');
-    rg.addColorStop(0.38, 'rgba(255,238,206,' + (top * 0.40).toFixed(3) + ')');
-    rg.addColorStop(1, 'rgba(255,236,204,0)');
-    g.globalCompositeOperation = 'screen';
-    g.fillStyle = rg;
-    g.fillRect(0, 0, W, H);
+    // ② 分层独立打光：近/中/远各自一盏灯（这是"层次感"的来源）
+    var drew = 0;
+    try { drew = this._bandLight(g, W, H, lx, ly, [nearG, midG, farG], gust); } catch (e) {}
 
-    // ③ 镜面高光：小半径、跟着光源走，起音时闪一下
-    var sr = (0.16 + 0.05 * A.high + 0.05 * glintO) * W;
-    var sg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, sr);
-    sg.addColorStop(0, 'rgba(255,255,248,' + Math.min(0.50, spec + glintH + glintO * 0.6).toFixed(3) + ')');
-    sg.addColorStop(0.45, 'rgba(255,250,232,' + Math.min(0.16, spec * 0.5).toFixed(3) + ')');
-    sg.addColorStop(1, 'rgba(255,250,235,0)');
-    g.fillStyle = sg;
-    g.fillRect(0, 0, W, H);
+    // ③ 对侧暗面：只作用在远景层上，近景仍亮 → 前后分离更明显
+    if (this.bands && contrast > 0.01) {
+      var ox = (1 - lx) * W, oy = (1 - ly) * H;
+      var dg2 = g.createRadialGradient(ox, oy, 0, ox, oy, W * 0.72);
+      dg2.addColorStop(0, 'rgba(0,0,0,' + Math.min(0.55, contrast).toFixed(3) + ')');
+      dg2.addColorStop(1, 'rgba(0,0,0,0)');
+      g.globalCompositeOperation = 'multiply';
+      g.globalAlpha = 0.85;
+      g.fillStyle = dg2;
+      g.fillRect(0, 0, W, H);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'source-over';
+    }
 
-    // ④ 对侧暗面：把"受光/背光"拉出来，比全屏压暗更有体积感
-    var ox = (1 - lx) * W, oy = (1 - ly) * H;
-    var dr = (0.55 + 0.15 * A.bass) * W;
-    var dg = g.createRadialGradient(ox, oy, 0, ox, oy, dr);
-    dg.addColorStop(0, 'rgba(0,0,0,' + Math.min(0.62, shadow * 1.15).toFixed(3) + ')');
-    dg.addColorStop(1, 'rgba(0,0,0,0)');
-    g.globalCompositeOperation = 'multiply';
-    g.fillStyle = dg;
-    g.fillRect(0, 0, W, H);
+    // ③.5 曝光泵浦：低频/起音把整体"呼吸"一下（幅度很小，只到 8%，不铺白雾）
+    var pump = 0.08 * (A.bass * 0.55 + A.onset * 0.45);
+    if (pump > 0.004) {
+      var pg = g.createRadialGradient(lx * W, ly * H, 0, lx * W, ly * H, W * 0.92);
+      pg.addColorStop(0, 'rgba(255,255,255,' + (pump * 0.85).toFixed(3) + ')');
+      pg.addColorStop(0.55, 'rgba(255,255,255,' + (pump * 0.35).toFixed(3) + ')');
+      pg.addColorStop(1, 'rgba(255,255,255,0)');
+      g.globalCompositeOperation = 'screen';
+      g.fillStyle = pg;
+      g.fillRect(0, 0, W, H);
+      g.globalCompositeOperation = 'source-over';
+    }
+    // 静音时压一点暗面，让"响/不响"看得出来（不是靠闪烁）
+    var dip = 0.10 * (1 - Math.min(1, A.bass * 1.2));
+    if (dip > 0.004) {
+      g.globalCompositeOperation = 'multiply';
+      g.fillStyle = 'rgba(190,190,196,' + dip.toFixed(3) + ')';
+      g.fillRect(0, 0, W, H);
+      g.globalCompositeOperation = 'source-over';
+    }
 
-    // ⑤ 边缘压暗（保留一点，别盖掉④）
-    var vig = 0.08 + 0.22 * A.bass;
-    var vg = g.createRadialGradient(W * 0.5, H * 0.52, W * 0.34, W * 0.5, H * 0.52, W * 0.80);
+    // ④ 轻微暗角（不再全屏压暗，避免"整幅发灰"）
+    var vig = 0.05 + 0.10 * A.bass;
+    var vg = g.createRadialGradient(W * 0.5, H * 0.5, W * 0.40, W * 0.5, H * 0.5, W * 0.86);
     vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.36, vig).toFixed(3) + ')');
+    vg.addColorStop(1, 'rgba(0,0,0,' + Math.min(0.22, vig).toFixed(3) + ')');
     g.fillStyle = vg;
     g.fillRect(0, 0, W, H);
     g.globalCompositeOperation = 'source-over';
@@ -1033,6 +1376,11 @@
   Scene2D.prototype.setShimmer = function (on) { this.shimOn = on !== false; };
   Scene2D.prototype.destroy = function () {
     this.stop(); this.img = null; this.shades = null; this.shim = null;
+    this.bands = null; this.blurImg = null;
+  };
+  Scene2D.bandsOf = function (inst) {
+    if (!inst || !inst.bands) return null;
+    return {cov: inst.bands.cov, colors: inst.bands.colors};
   };
   Scene2D.shimmerOf = function (inst) {
     return (inst && inst.shim && inst.shim.info) ? inst.shim.info : null;

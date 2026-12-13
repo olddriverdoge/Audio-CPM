@@ -544,3 +544,13 @@ body.float-mode #pf-resize{display:block}
 .fx-custom-list{display:flex;flex-direction:column;gap:4px;margin:2px 0 4px}
 .fx-custom-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
 .fx-custom-item b{color:var(--text);font-weight:500}
+
+/* VFX 管理表格（0.7.7） */
+.vfx-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line, #2a2f39); border-radius: 8px; margin: 8px 0 6px; }
+.vfx-table { border-collapse: collapse; font-size: 12px; min-width: 560px; width: 100%; }
+.vfx-table th, .vfx-table td { padding: 4px 6px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line, #222731); }
+.vfx-table th { font-weight: 600; opacity: .8; position: sticky; top: 0; background: var(--panel, #171b22); }
+.vfx-table tr.off { opacity: .45; }
+.vfx-table tr.custom .vfx-name { color: #ffd9a0; }
+.vfx-table .vfx-num { width: 62px; padding: 2px 4px; font-size: 12px; background: transparent; border: 1px solid var(--line, #2a2f39); border-radius: 4px; color: inherit; }
+.vfx-table .vfx-hit { text-align: center; color: #7ddc8a; }

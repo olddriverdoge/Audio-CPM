@@ -284,6 +284,7 @@ const CoverFx = (() => {
       }
       if (!st.renderer.ok) { report({webgl2: kind === 'scene', rendered: false, why: 'renderer_not_ok'}); return false; }
       var seed = window.SceneRenderer.fnv((st.path || '') + '|' + (scene.tag || ''));
+      st.seed = seed;
       st.renderer.load(scene, scene.layers[0].src, {seed: seed, shimmer: cfg.shimmer !== false}).then(function () {
         if (token !== st.sceneToken) return;          // 已被更新的请求取代
         st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
@@ -454,6 +455,24 @@ const CoverFx = (() => {
     return true;
   }
 
+  /* 当前这一帧到底生效了什么（给 VFX 管理模块做实时展示） */
+  function composition() {
+    var ls = (st.renderer && st.renderer.layers) || [];
+    return {
+      tag: st.sceneTag || '',
+      seed: st.seed || 0,
+      mode: st.mode,
+      on: enabled(),
+      bands: (st.renderer && window.Scene2D && Scene2D.bandsOf) ? Scene2D.bandsOf(st.renderer) : null,
+      shimmer: (st.renderer && window.Scene2D && Scene2D.shimmerOf) ? Scene2D.shimmerOf(st.renderer) : null,
+      layers: ls.filter(function (L) { return L && L.type === 'particle'; }).map(function (L) {
+        var p = L.params || {};
+        return {element: L.element, custom: L.custom || '', count: L.count || 0,
+                size: p.size || 0, life: p.life || 0, alpha: p.alpha || 0, tint: L.tint || ''};
+      })
+    };
+  }
+
   /* 当前曲目信息（给设置页展示诊断） */
   function current() {
     return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam, scene: st.sceneTag};
@@ -539,7 +558,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current, reload,
+    options, setOptions, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

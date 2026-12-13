@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.3"
+SCENE_VER = "1.4"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -134,6 +134,12 @@ RECIPES = {
 # 可选元素池：同专辑不同曲目按 seed 抽取，保证"基调一致、细节不同"
 POOL = {
     "forest": [
+        {"element": "seed", "count": "low", "motion": "fall",
+         "region": [0.05, -0.05, 0.95, 1.0], "color": [0.96, 0.94, 0.88], "audio": "high"},
+        {"element": "sakura", "count": "low", "motion": "fall",
+         "region": [0.08, -0.05, 0.92, 1.0], "color": [1.0, 0.88, 0.92], "audio": "mid"},
+        {"element": "ash", "count": "low", "motion": "fall",
+         "region": [0.05, 0.1, 0.95, 1.0], "color": [0.78, 0.76, 0.72], "audio": "low"},
         {"element": "petal", "count": "low", "motion": "fall",
          "region": [0.10, -0.05, 0.95, 1.0], "color": [1.0, 0.90, 0.92], "audio": "mid"},
         {"element": "feather", "count": "low", "motion": "fall",
@@ -152,6 +158,12 @@ POOL = {
          "region": [0.0, 0.55, 1.0, 1.0], "color": [0.92, 0.96, 1.0], "audio": "low"},
     ],
     "water": [
+        {"element": "bead", "count": "mid", "motion": "fall",
+         "region": [0.05, 0.3, 0.95, 1.0], "color": [0.92, 0.97, 1.0], "audio": "high"},
+        {"element": "plankton", "count": "mid", "motion": "drift",
+         "region": [0.02, 0.25, 0.98, 0.92], "color": [0.8, 0.96, 1.0], "audio": "high"},
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.35, 1.0, 0.75], "color": [0.9, 0.97, 1.0], "audio": "mid"},
         {"element": "ripple", "count": "low", "motion": "drift",
          "region": [0.0, 0.60, 1.0, 1.0], "color": [0.90, 0.96, 1.0], "audio": "mid"},
         {"element": "spark", "count": "low", "motion": "rise",
@@ -164,6 +176,12 @@ POOL = {
          "region": [0.0, 0.20, 1.0, 0.90], "color": [0.96, 0.99, 1.0], "audio": "high"},
     ],
     "sky": [
+        {"element": "seed", "count": "mid", "motion": "fall",
+         "region": [0.02, -0.05, 0.98, 1.0], "color": [0.98, 0.96, 0.9], "audio": "high"},
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.18, 1.0, 0.62], "color": [1.0, 0.98, 0.92], "audio": "mid"},
+        {"element": "wisp", "count": "low", "motion": "rise",
+         "region": [0.05, 0.3, 0.95, 1.0], "color": [0.96, 0.97, 1.0], "audio": "low"},
         {"element": "petal", "count": "mid", "motion": "fall",
          "region": [0.0, -0.05, 1.0, 1.0], "color": [1.0, 0.92, 0.90], "audio": "mid"},
         {"element": "butterfly", "count": "low", "motion": "fly",
@@ -176,6 +194,12 @@ POOL = {
          "region": [0.0, 0.02, 1.0, 0.50], "color": [1.0, 0.98, 0.92], "audio": "high"},
     ],
     "night": [
+        {"element": "spore", "count": "mid", "motion": "rise",
+         "region": [0.02, 0.2, 0.98, 0.95], "color": [0.72, 0.98, 0.82], "audio": "high"},
+        {"element": "plankton", "count": "mid", "motion": "drift",
+         "region": [0.02, 0.18, 0.98, 0.92], "color": [0.76, 0.94, 1.0], "audio": "high"},
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.3, 1.0, 0.8], "color": [0.9, 0.96, 1.0], "audio": "onset"},
         {"element": "firefly", "count": "mid", "motion": "wander",
          "region": [0.0, 0.25, 1.0, 0.92], "color": [1.0, 0.90, 0.56], "audio": "high"},
         {"element": "dust", "count": "mid", "motion": "drift",
@@ -188,6 +212,12 @@ POOL = {
          "region": [0.0, 0.40, 1.0, 1.0], "color": [0.72, 0.78, 0.92], "audio": "low"},
     ],
     "fire": [
+        {"element": "ash", "count": "mid", "motion": "fall",
+         "region": [0.02, -0.05, 0.98, 1.0], "color": [0.86, 0.82, 0.78], "audio": "mid"},
+        {"element": "wisp", "count": "low", "motion": "rise",
+         "region": [0.05, 0.2, 0.95, 0.95], "color": [0.98, 0.92, 0.84], "audio": "low"},
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.35, 1.0, 0.85], "color": [1.0, 0.82, 0.52], "audio": "onset"},
         {"element": "spark", "count": "high", "motion": "rise",
          "region": [0.05, 0.30, 0.95, 1.0], "color": [1.0, 0.62, 0.28], "audio": "onset"},
         {"element": "smoke", "count": "mid", "motion": "rise",
@@ -198,6 +228,22 @@ POOL = {
          "region": [0.15, 0.50, 0.85, 1.0], "color": [1.0, 0.66, 0.30], "audio": "onset"},
     ],
     "bloom": [
+        {"element": "seed", "count": "mid", "motion": "fall",
+         "region": [0.02, -0.05, 0.98, 1.0], "color": [0.98, 0.95, 0.88], "audio": "high"},
+        {"element": "sakura", "count": "low", "motion": "fall",
+         "region": [0.05, -0.05, 0.95, 1.0], "color": [1.0, 0.88, 0.92], "audio": "mid"},
+        {"element": "spore", "count": "mid", "motion": "rise",
+         "region": [0.02, 0.18, 0.98, 0.95], "color": [0.8, 0.98, 0.86], "audio": "high"},
+        {"element": "bead", "count": "low", "motion": "fall",
+         "region": [0.08, 0.3, 0.92, 1.0], "color": [0.94, 0.98, 1.0], "audio": "high"},
+        {"element": "plankton", "count": "mid", "motion": "drift",
+         "region": [0.02, 0.22, 0.98, 0.92], "color": [0.8, 0.96, 1.0], "audio": "high"},
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.28, 1.0, 0.78], "color": [1.0, 0.96, 0.88], "audio": "onset"},
+        {"element": "wisp", "count": "low", "motion": "rise",
+         "region": [0.05, 0.25, 0.95, 1.0], "color": [0.96, 0.95, 0.92], "audio": "low"},
+        {"element": "ash", "count": "low", "motion": "fall",
+         "region": [0.02, 0.12, 0.98, 1.0], "color": [0.8, 0.78, 0.74], "audio": "low"},
         {"element": "feather", "count": "low", "motion": "fall",
          "region": [0.0, 0.02, 1.0, 1.0], "color": [1.0, 0.92, 0.94], "audio": "mid"},
         {"element": "ember", "count": "low", "motion": "rise",
@@ -218,6 +264,12 @@ POOL = {
          "region": [0.0, 0.55, 1.0, 1.0], "color": [0.90, 0.88, 0.92], "audio": "low"},
     ],
     "character": [
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.12, 1.0, 0.78], "color": [0.96, 0.94, 0.9], "audio": "mid"},
+        {"element": "ash", "count": "low", "motion": "fall",
+         "region": [0.02, 0.1, 0.98, 1.0], "color": [0.8, 0.78, 0.74], "audio": "low"},
+        {"element": "bead", "count": "low", "motion": "fall",
+         "region": [0.1, 0.35, 0.9, 1.0], "color": [0.92, 0.96, 1.0], "audio": "high"},
         {"element": "ember", "count": "low", "motion": "rise",
          "region": [0.15, 0.55, 0.85, 1.0], "color": [1.0, 0.80, 0.52], "audio": "onset"},
         {"element": "petal", "count": "low", "motion": "fall",
@@ -230,6 +282,12 @@ POOL = {
          "region": [0.0, 0.05, 1.0, 1.0], "color": [0.96, 0.95, 0.92], "audio": "mid"},
     ],
     "minimal": [
+        {"element": "streak", "count": "low", "motion": "fly",
+         "region": [0.0, 0.25, 1.0, 0.8], "color": [1.0, 0.98, 0.94], "audio": "mid"},
+        {"element": "bead", "count": "low", "motion": "fall",
+         "region": [0.1, 0.3, 0.9, 1.0], "color": [0.94, 0.98, 1.0], "audio": "high"},
+        {"element": "plankton", "count": "mid", "motion": "drift",
+         "region": [0.02, 0.2, 0.98, 0.92], "color": [0.82, 0.96, 1.0], "audio": "high"},
         {"element": "pollen", "count": "mid", "motion": "rise",
          "region": [0.0, 0.15, 1.0, 0.95], "color": [1.0, 0.98, 0.92], "audio": "high"},
         {"element": "spark", "count": "low", "motion": "rise",
@@ -485,17 +543,28 @@ def build_scene(cover_path: str, stats: Optional[Dict] = None,
                        "shadow_bass": 0.16, "glint_high": 0.05,
                        "glint_onset": 0.08, "subject_breath": 0.14,
                        # 微光层：封面自身点状/线状高光的三层羽化漂移，独立于光场和元素
-                       "shimmer": 0.52},
+                       "shimmer": 0.52,
+                       # 分层打光：近/中/远三盏灯 + 阵风（明暗与虚化交替）
+                       "near_gain": 0.42, "far_gain": 0.30,
+                       "gust": 0.35, "contrast": 0.18},
             "bindings": {
-                "light_x": "0.5+0.31*sin(t*0.35)+0.05*sin(t*1.9)",
-                "light_y": "0.46+0.22*sin(t*0.27+1.2)+0.04*sin(t*1.4+0.7)",
-                "relight": "0.30+0.26*a.mid+0.10*a.bass",
+                # 光位改成多谐波叠加：不再是一条匀速正弦（那看起来像机械臂在扫）
+                "light_x": "0.5+0.26*sin(t*0.21)+0.12*sin(t*0.53+1.1)+0.07*sin(t*1.31+2.3)",
+                "light_y": "0.46+0.20*sin(t*0.17+0.7)+0.10*sin(t*0.47+2.0)+0.05*sin(t*1.07)",
+                "relight": "0.30+0.22*a.mid+0.10*a.bass",
                 "spec_amt": "0.05+0.10*a.onset+0.04*a.high",
                 "shadow_bass": "0.12+0.26*a.bass",
                 "glint_onset": "0.04+0.14*a.onset",
                 "glint_high": "0.03+0.06*a.high",
                 "subject_breath": "0.12+0.16*a.mid+0.06*a.bass",
                 "shimmer": "0.34+0.18*a.high+0.14*a.mid+0.10*a.onset",
+                # 分层打光强度：近景点亮得更快（起音），远景跟低频
+                "near_gain": "0.40+0.20*a.onset+0.10*a.high",
+                "far_gain": "0.26+0.16*a.bass+0.10*a.mid",
+                # 阵风：~20s 一次的尖峰，叠加高频 → 明暗与虚化交替
+                # 阵风是"一阵一阵"的：平时几乎为 0（画面保持清晰），只有峰值时才糊一下
+                "gust": "max(0, pow(0.5+0.5*sin(t*0.19+0.6),3)*(0.55+0.45*a.high) - 0.30) * 1.7",
+                "contrast": "0.16+0.16*a.bass+0.06*a.onset",
             },
         }]
         for i, s in enumerate(slots):

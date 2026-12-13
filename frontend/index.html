@@ -691,6 +691,27 @@
       </details>
     </div>
 
+    <div class="upd-section" id="vfx-section">
+      <div class="upd-head">
+        <h3>VFX 管理</h3>
+        <span id="vfx-now" class="upd-badge" data-i18n-skip>未播放</span>
+      </div>
+      <div class="hint" id="vfx-comp" data-i18n-skip>在这里逐项调尺寸/数量/透明度/寿命，改完立刻生效；“本场景”一列表示这一层此刻真的在画。</div>
+      <div class="vfx-wrap">
+        <table class="vfx-table">
+          <thead><tr>
+            <th>元素</th><th>轨迹</th><th>尺寸</th><th>数量</th><th>透明</th><th>寿命</th>
+            <th>本场景</th><th>启用</th><th></th>
+          </tr></thead>
+          <tbody id="vfx-rows"></tbody>
+        </table>
+      </div>
+      <div class="row upd-actions" style="justify-content:flex-start">
+        <button type="button" class="small" id="vfx-refresh">刷新当前</button>
+        <span class="hint" id="vfx-tip" data-i18n-skip></span>
+      </div>
+    </div>
+
     <div class="hint lang-hint" data-i18n-skip lang="en">
       Can't find your language? No problem — open <a id="lang-hint-open" href="http://127.0.0.1:8765/" target="_blank" rel="noopener">http://127.0.0.1:8765/</a> in a browser and turn on auto-translate.
     </div>

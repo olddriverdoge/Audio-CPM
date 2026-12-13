@@ -418,7 +418,9 @@ const customRender = await p.evaluate(async () => {
   const r = new Scene2D(cv);
   const sc = {v: '1.2', canvas: [720, 720], tag: 'forest',
     layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg',
-              text_boxes: [], params: {}, bindings: {}}],
+              text_boxes: [], params: {}, bindings: {relight: '0', spec_amt: '0', shadow_bass: '0',
+                glint_high: '0', glint_onset: '0', subject_breath: '0', shimmer: '0',
+                near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}],
     pool: []};
   await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 3});
   const mk = (tint) => ({id: 'cu', type: 'particle', element: 'pollen', custom: '金色花粉', tint,
@@ -427,23 +429,25 @@ const customRender = await p.evaluate(async () => {
   r.setAudio({bass: 0.6, mid: 0.6, high: 0.6, onset: 0.4});
   const score = (tint) => {
     r.layers = [mk(tint)];
-    let best = 0;
+    let best = {n: 0, peak: 0};
     for (const t of [1, 2, 3, 4, 5, 6, 7, 8]) {
       r.drawAt(t);
       const d = r.ctx.getImageData(0, 0, 720, 720).data;
-      let n = 0;
+      let n = 0, peak = 0;
       for (let i = 0; i < d.length; i += 4) {
-        if (d[i] - d[i + 2] > 30 && d[i] > 60) n++;
+        const rb = d[i] - d[i + 2];
+        if (rb > 30 && d[i] > 60) n++;
+        if (rb > peak) peak = rb;
       }
-      if (n > best) best = n;
+      if (n > best.n) best = {n, peak};
     }
     return best;
   };
   return {warm: score('#ffcc33'), plain: score(null)};
 });
 check('自定义元素按 tint 渲染出暖色（明显多于未染色）',
-  customRender.warm > 50 && customRender.warm > Math.max(15, customRender.plain * 3 + 5),
-  `tint=${customRender.warm} plain=${customRender.plain}`);
+  customRender.warm.n > 25 && customRender.warm.peak > 40 && customRender.warm.n > customRender.plain.n * 3 + 5,
+  `tint=${customRender.warm.n}/peak${customRender.warm.peak} plain=${customRender.plain.n}/peak${customRender.plain.peak}`);
 
 
 /* 微光层（shimmer）：从封面自身高光长出点/线羽化层，不依赖光场与元素也能自己动 */
@@ -470,7 +474,8 @@ const shim = await p.evaluate(async () => {
               params: {shimmer: 0.62},
               bindings: {light_x: '0.5', light_y: '0.5', relight: '0', spec_amt: '0',
                          shadow_bass: '0', glint_high: '0', glint_onset: '0',
-                         subject_breath: '0', shimmer: '0.62'}}],
+                         subject_breath: '0', shimmer: '0.62',
+                         near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}],
     pool: []};
   document.querySelectorAll('canvas').forEach(c => c.remove());
   const cv = document.createElement('canvas'); document.body.appendChild(cv);
@@ -500,6 +505,184 @@ check('微光层：只有光场关掉、没有元素时画面自己也在变', s
 check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,
   `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
 check('微光层：再打开能恢复运动', shim.back > 1.2, 'diff=' + shim.back.toFixed(2));
+
+
+/* 分层打光（0.7.7）：清晰度=对焦切近/中/远，各自一盏灯；阵风只虚化背景 */
+const bands = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const TEX = '/packaging/tests/.tex.jpg';
+  const mkScene = (bind) => ({v: '1.4', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'g', type: 'base', src: TEX, text_boxes: [],
+              params: {}, bindings: Object.assign({shimmer: '0', relight: '0', spec_amt: '0',
+                shadow_bass: '0', glint_high: '0', glint_onset: '0', subject_breath: '0',
+                contrast: '0', near_gain: '0', far_gain: '0', gust: '0'}, bind)}], pool: []});
+  await r.load(mkScene({}), TEX, {seed: 9});
+  r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: 0.2});
+  const grab = async (bind, t) => {
+    await r.load(mkScene(bind), TEX, {seed: 9});
+    r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: 0.2});
+    r.drawAt(t);
+    return r.ctx.getImageData(0, 0, 720, 720).data;
+  };
+  const info = Scene2D.bandsOf(r);
+  const diff = (a, b) => { let s = 0, n = 0; for (let i = 0; i < a.length; i += 4) { s += Math.abs(a[i] - b[i]); n++; } return s / n; };
+  const hf = (d) => { // 简单高频能量：相邻像素差
+    let s = 0, n = 0, W = 720;
+    for (let y = 1; y < 719; y += 2) for (let x = 1; x < 719; x += 2) {
+      const i = (y * W + x) * 4;
+      s += Math.abs(d[i] - d[i + 4]) + Math.abs(d[i] - d[i + W * 4]); n++;
+    }
+    return s / n;
+  };
+  const off = await grab({}, 3);
+  const near = await grab({near_gain: '0.62'}, 3);
+  const far = await grab({far_gain: '0.62'}, 3);
+  const gusty = await grab({gust: '1'}, 3);
+  return {cov: info ? info.cov : null, colors: info ? info.colors : null,
+          nearVsOff: diff(near, off), farVsOff: diff(far, off), nearVsFar: diff(near, far),
+          hfOff: hf(off), hfNear: hf(near), hfGust: hf(gusty)};
+});
+check('分层掩膜：近/中/远三层都有面积', !!bands.cov && bands.cov.length === 3 &&
+  bands.cov.every(v => v > 0.01 && v < 0.95), JSON.stringify(bands.cov));
+check('分层掩膜：三层各带自己的平均色', !!bands.colors && bands.colors.length === 3 &&
+  bands.colors.some((c, i) => i > 0 && c.join(',') !== bands.colors[0].join(',')),
+  JSON.stringify(bands.colors));
+check('分层打光：近景灯与远景灯效果不同（不是同一盏全屏泛光）',
+  bands.nearVsOff > 1 && bands.farVsOff > 1 && bands.nearVsFar > 1.5,
+  `near=${bands.nearVsOff.toFixed(2)} far=${bands.farVsOff.toFixed(2)} gap=${bands.nearVsFar.toFixed(2)}`);
+check('阵风事件：gust 拉满时画面变虚（高频能量下降）',
+  bands.hfGust < bands.hfOff * 0.97, `hf off=${bands.hfOff.toFixed(2)} gust=${bands.hfGust.toFixed(2)}`);
+
+/* 元素不被打光糊掉：光全开时元素边缘仍清晰 */
+const crisp = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  const mk = (bind) => ({v: '1.4', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [], params: {},
+              bindings: Object.assign({shimmer: '0'}, bind)}].concat([
+      {id: 'p1', type: 'particle', element: 'leaf', count: 14, motion: 'fall',
+       region: [0, 0, 1, 1], params: {size: 0.032, size_depth: 0.02, life: 9, sway: 0.05, alpha: 0.9, alpha_far: 0.3},
+       bindings: {}}]), pool: []});
+  const edge = async (bind) => {
+    await r.load(mk(bind), '/packaging/tests/.gray.jpg', {seed: 21});
+    r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: 0.2});
+    let best = 0;
+    for (const t of [2, 3, 4, 5]) {
+      r.drawAt(t);
+      const d = r.ctx.getImageData(0, 0, 720, 720).data;
+      let s = 0, n = 0;
+      for (let y = 1; y < 719; y += 2) for (let x = 1; x < 719; x += 2) {
+        const i = (y * 720 + x) * 4;
+        s += Math.abs(d[i] - d[i + 4]); n++;
+      }
+      best = Math.max(best, s / n);
+    }
+    return best;
+  };
+  const dark = await edge({relight: '0', near_gain: '0', far_gain: '0', gust: '0', contrast: '0'});
+  const lit = await edge({relight: '0.9', near_gain: '0.6', far_gain: '0.45', gust: '0.2', contrast: '0.3'});
+  return {dark, lit};
+});
+check('打光不会把元素糊掉（开启后边缘锐度基本不降）',
+  crisp.lit > crisp.dark * 0.85, `dark=${crisp.dark.toFixed(2)} lit=${crisp.lit.toFixed(2)}`);
+
+/* 只留落叶也要出现（小集合兜底） */
+const leafOnly = await p.evaluate(() => {
+  FxLib.builtinIds().forEach(id => FxLib.setOn(id, id === 'leaf'));
+  const sc = {v: '1.4', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [], params: {}, bindings: {}}],
+    pool: [{type: 'particle', element: 'petal', count: 14, motion: 'fall'},
+           {type: 'particle', element: 'spark', count: 12, motion: 'rise'},
+           {type: 'particle', element: 'pollen', count: 14, motion: 'rise'}]};
+  const seen = [];
+  for (let k = 1; k <= 6; k++) {
+    const ls = SceneRenderer.buildLayers(sc, k * 31).filter(l => l.type === 'particle');
+    seen.push(ls.map(l => l.element).join(','));
+  }
+  FxLib.builtinIds().forEach(id => FxLib.setOn(id, true));
+  return seen;
+});
+check('只启用落叶时，落叶在 bloom 场景也会被补进来',
+  leafOnly.every(s => s.split(',').includes('leaf')), leafOnly.join(' | '));
+
+/* 参数覆盖：VFX 管理里改的数值要真的落到层上 */
+const over = await p.evaluate(() => {
+  FxLib.setParam('leaf', 'size', 0.05);
+  FxLib.setParam('leaf', 'count', 9);
+  const sc = {v: '1.4', canvas: [720, 720], tag: 'forest',
+    layers: [{id: 'g', type: 'base', src: '/x.jpg', text_boxes: [], params: {}, bindings: {}}],
+    pool: [{type: 'particle', element: 'leaf', count: 16, motion: 'fall', params: {size: 0.03}},
+           {type: 'particle', element: 'leaf', count: 12, motion: 'fall', params: {size: 0.03}}]};
+  const ls = SceneRenderer.buildLayers(sc, 5).filter(l => l.element === 'leaf');
+  const got = {size: ls[0] && ls[0].params.size, count: ls[0] && ls[0].count};
+  FxLib.resetParam('leaf');
+  const after = SceneRenderer.buildLayers(sc, 5).filter(l => l.element === 'leaf')[0];
+  return {got, restored: after && after.params.size, clamp: FxLib.setParam('leaf', 'size', 99)};
+});
+check('VFX 参数覆盖生效（尺寸/数量写进层）',
+  over.got.size === 0.05 && over.got.count === 9, JSON.stringify(over.got));
+check('VFX 参数复位回到默认', over.restored !== 0.05, String(over.restored));
+check('VFX 参数有范围钳制', over.clamp && over.clamp.size === 0.075, JSON.stringify(over.clamp));
+
+
+/* 新增元素（0.7.7）：每个都要真的画出东西，且轨迹各不相同 */
+const newEls = await p.evaluate(async () => {
+  const ids = ['ash', 'seed', 'sakura', 'spore', 'plankton', 'streak', 'bead', 'wisp'];
+  const out = {};
+  const sc = (el, motion) => ({v: '1.4', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [], params: {},
+              bindings: {shimmer: '0', relight: '0', near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}},
+             {id: 'p', type: 'particle', element: el, count: 8, motion,
+              region: [0.1, 0.1, 0.9, 0.9],
+              params: {size: 0.05, size_depth: 0.02, life: 9, sway: 0.06, alpha: 1, alpha_far: 1},
+              bindings: {}}], pool: []});
+  for (const el of ids) {
+    document.querySelectorAll('canvas').forEach(c => c.remove());
+    const cv = document.createElement('canvas'); document.body.appendChild(cv);
+    const r = new Scene2D(cv);
+    await r.load(sc(el, (Scene2D.motionTable && Scene2D.motionTable[el]) ? (el === 'streak' ? 'fly' :
+      (el === 'spore' || el === 'wisp' ? 'rise' : (el === 'plankton' ? 'drift' : 'fall'))) : 'fall'),
+      '/packaging/tests/.tex.jpg', {seed: 11});
+    r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: 0.2});
+    r.drawAt(4);
+    const d = r.ctx.getImageData(0, 0, 720, 720).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 300) n++;
+    out[el] = n;
+  }
+  return out;
+});
+check('新增 8 种元素都能画出来（不是只有名字）',
+  Object.values(newEls).every(v => v > 200), JSON.stringify(newEls));
+const lib29 = await p.evaluate(() => ({fx: Object.keys(FxLib.BUILTIN).length,
+  s2d: (Scene2D.elements || []).length}));
+check('元素库扩到 29 种（fxlib 与渲染器一致）',
+  lib29.fx === 29 && lib29.s2d === 29, JSON.stringify(lib29));
+
+/* 不同封面 → 元素组合不同（同一场景池里按 seed 抽，不是永远那两三个） */
+const variety = await p.evaluate(() => {
+  const sc = {v: '1.4', canvas: [720, 720], tag: 'bloom',
+    layers: [{id: 'g', type: 'base'}],
+    pool: [{type: 'particle', element: 'seed', count: 14, motion: 'fall'},
+           {type: 'particle', element: 'sakura', count: 12, motion: 'fall'},
+           {type: 'particle', element: 'spore', count: 18, motion: 'rise'},
+           {type: 'particle', element: 'bead', count: 10, motion: 'fall'},
+           {type: 'particle', element: 'plankton', count: 16, motion: 'drift'},
+           {type: 'particle', element: 'streak', count: 8, motion: 'fly'},
+           {type: 'particle', element: 'wisp', count: 10, motion: 'rise'},
+           {type: 'particle', element: 'ash', count: 14, motion: 'fall'}]};
+  const sets = [];
+  for (let k = 1; k <= 40; k++) {
+    sets.push(SceneRenderer.buildLayers(sc, k * 131 + 7).filter(l => l.type === 'particle')
+      .map(l => l.element).sort().join(','));
+  }
+  return {uniq: new Set(sets).size, sample: sets.slice(0, 3)};
+});
+check('同一场景不同 seed 抽到不同元素组合（换封面会变）',
+  variety.uniq >= 8, 'uniq=' + variety.uniq + ' ' + JSON.stringify(variety.sample));
 
 check('无页面异常', errs.length === 0, errs.join(';'));
 
