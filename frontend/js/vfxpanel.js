@@ -18,6 +18,17 @@
 
   /* 跟随节奏时，把当前真实生效的 5 个参数刷到滑杆旁（只读展示） */
   function tickShimLive() {
+    var box = document.querySelector('[data-live="shim"]');
+    if (box) {
+      var c0 = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
+      var D0 = c0 && c0.auto && c0.auto.drive;
+      var vis = c0 && c0.vis;
+      box.textContent = D0
+        ? ('当前：强度 ' + D0.amt.toFixed(2) + ' · 速度 ' + D0.speed.toFixed(2) +
+           ' · 尺寸 ' + D0.size.toFixed(2) + ' · 密度 ' + D0.density.toFixed(2) +
+           ' · 闪烁 ' + D0.twinkle.toFixed(2) + (vis ? (' · 冲击 ' + (vis.shock || 0).toFixed(2)) : ''))
+        : '当前：未播放';
+    }
     if (!shimLive) return;
     var c = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
     var D = c && c.auto && c.auto.drive;
@@ -170,13 +181,77 @@
 
   function fmt(v, step) { return (step >= 1) ? String(Math.round(v)) : Number(v).toFixed(2); }
 
-  /* ---------- 效果页 ---------- */
+  /* ---------- 效果页（父子分组，不把开关平铺） ---------- */
+  /* 分组：父行 + 折叠的子弹。子项默认收起，点父行右侧箭头展开。
+   * 目的：9 个开关平铺会让人看不出"谁管谁"（打光下面才有分层/阵风）。 */
+  function group(host, opt) {
+    var wrap = document.createElement('div');
+    wrap.className = 'vfx-group';
+    wrap.dataset.grp = opt.id || '';
+    var head = document.createElement('div');
+    head.className = 'vfx-group-head';
+    var pr = row({
+      kind: opt.kind, thumb: opt.thumb || opt.kind, label: opt.label, desc: opt.desc,
+      on: opt.on, change: opt.change
+    });
+    head.appendChild(pr);
+    var caret = document.createElement('button');
+    caret.type = 'button';
+    caret.className = 'vfx-caret';
+    caret.setAttribute('aria-expanded', opt.open ? 'true' : 'false');
+    caret.textContent = opt.open ? '▾' : '▸';
+    head.appendChild(caret);
+    wrap.appendChild(head);
+    var body = document.createElement('div');
+    body.className = 'vfx-group-body' + (opt.open ? '' : ' hidden');
+    (opt.children || []).forEach(function (n) { body.appendChild(n); });
+    wrap.appendChild(body);
+    var toggle = function () {
+      var hid = body.classList.toggle('hidden');
+      caret.textContent = hid ? '▸' : '▾';
+      caret.setAttribute('aria-expanded', hid ? 'false' : 'true');
+    };
+    caret.onclick = toggle;
+    head.addEventListener('click', function (e) {
+      if (e.target.closest('.vfx-switch')) return;   // 点开关不要同时展开
+      if (e.target === caret) return;
+      toggle();
+    });
+    host.appendChild(wrap);
+    return {wrap: wrap, body: body, caret: caret};
+  }
+
+  function subRow(opt) {
+    var r = row(opt);
+    r.classList.add('vfx-subrow');
+    return r;
+  }
+
+  function selectRow(label, hintTxt, value, options, onChange) {
+    var d = document.createElement('div');
+    d.className = 'vfx-row vfx-subrow';
+    var txt = document.createElement('div');
+    txt.className = 'vfx-row-txt';
+    txt.innerHTML = '<b>' + label + '</b>' + (hintTxt ? '<span>' + hintTxt + '</span>' : '');
+    var sel = document.createElement('select');
+    options.forEach(function (o) {
+      var op = document.createElement('option');
+      op.value = o[0]; op.textContent = o[1];
+      if (String(o[0]) === String(value)) op.selected = true;
+      sel.appendChild(op);
+    });
+    sel.onchange = function () { onChange(sel.value); };
+    d.appendChild(txt); d.appendChild(sel);
+    return d;
+  }
+
   function paintFx() {
     var host = $('vfx-tab-fx');
     if (!host) return;
     var o = (root.CoverFx && CoverFx.options()) || {};
     var F = o.fx || {};
     var P = o.shim || {};
+    var autoOn = F.shimAuto !== false;
     host.innerHTML = '';
 
     host.appendChild(row({
@@ -186,101 +261,108 @@
       change: function (v) { root.CoverFx && CoverFx.setOptions({on: v}); syncAll(); }
     }));
 
-    host.appendChild(row({
-      kind: 'light', label: '动态打光',
-      desc: '总闸。关掉后伪法线/分层灯/阵风全部停，画面回到原图',
+    /* ---- 主体自发光（父）：跟随节奏是它的二级；手调参数只在关闭跟随时出现 ---- */
+    var shimKids = [];
+    shimKids.push(subRow({
+      kind: 'shimAuto', label: '跟随节奏',
+      desc: '强度·速度·尺寸·密度·闪烁全部由电平/拍点决定；灵敏度与触发阈值在「调参 / 状态 → 高级」',
+      on: autoOn,
+      change: function (v) {
+        root.CoverFx && CoverFx.setFx({shimAuto: v});
+        paintFx();
+      }
+    }));
+    if (autoOn) {
+      var live = document.createElement('div');
+      live.className = 'vfx-live-mini';
+      live.dataset.live = 'shim';
+      shimKids.push(live);
+      var tipA = document.createElement('div');
+      tipA.className = 'vfx-hint';
+      tipA.textContent = '全自动：这里没有可调参数，只有当前生效值。想手调就关掉「跟随节奏」。';
+      shimKids.push(tipA);
+    } else {
+      var sp = document.createElement('div');
+      sp.className = 'vfx-subparams';
+      shimLive = {};
+      Object.keys(SHIM_CN).forEach(function (k) {
+        var w = document.createElement('label');
+        w.className = 'vfx-param';
+        w.innerHTML = '<span>' + SHIM_CN[k] + '</span>';
+        var inp = document.createElement('input');
+        inp.type = 'range';
+        var rng = ({amt: [0, 1.6, 0.05], speed: [0.2, 3, 0.05], size: [0.4, 2, 0.05],
+                    density: [0.2, 2, 0.05], twinkle: [0.3, 3, 0.05]})[k];
+        inp.min = rng[0]; inp.max = rng[1]; inp.step = rng[2];
+        inp.value = (P[k] === undefined ? 1 : P[k]);
+        inp.dataset.shim = k;
+        var val = document.createElement('em');
+        val.textContent = Number(inp.value).toFixed(2);
+        inp.oninput = function () {
+          val.textContent = Number(inp.value).toFixed(2);
+          root.CoverFx && CoverFx.setShimParams(JSON.parse('{"' + k + '":' + inp.value + '}'));
+        };
+        w.appendChild(inp); w.appendChild(val);
+        sp.appendChild(w);
+      });
+      var tipM = document.createElement('div');
+      tipM.className = 'vfx-hint';
+      tipM.textContent = '手动：强度=整体亮度；速度=漂移快慢；尺寸=光斑大小；密度=光点多少；闪烁=明灭节奏。';
+      sp.appendChild(tipM);
+      shimKids.push(sp);
+    }
+    var shimGroup = group(host, {
+      id: 'shim', kind: 'shimmer', label: '主体自发光',
+      desc: '封面自身高光长出的点/线羽化层，独立于打光；拍点会把它推出去',
+      on: o.shimmer !== false,
+      open: true,
+      change: function (v) { root.CoverFx && CoverFx.setOptions({shimmer: v}); },
+      children: shimKids
+    });
+    if (autoOn) shimLive = null;
+
+    /* ---- 动态打光（父）：总闸 + 4 个子效果 ---- */
+    var lightKids = [
+      subRow({kind: 'relight', label: '立体明暗（伪法线）', desc: '按封面自身凹凸压表面明暗',
+        on: F.relight !== false, change: function (v) { root.CoverFx && CoverFx.setFx({relight: v}); }}),
+      subRow({kind: 'bands', label: '分层打光（近/中/远）', desc: '每层一盏自己的灯，取该层色系做 overlay',
+        on: F.bands !== false, change: function (v) { root.CoverFx && CoverFx.setFx({bands: v}); }}),
+      subRow({kind: 'gust', label: '阵风（明暗+虚化交替）', desc: '平时清晰，起风时才短暂失焦',
+        on: F.gust !== false, change: function (v) { root.CoverFx && CoverFx.setFx({gust: v}); }}),
+      subRow({kind: 'contrast', label: '对侧暗面', desc: '只在远景层压暗，拉前后层次',
+        on: F.contrast !== false, change: function (v) { root.CoverFx && CoverFx.setFx({contrast: v}); }})
+    ];
+    group(host, {
+      id: 'light', kind: 'light', label: '动态打光',
+      desc: '总闸。关掉后子项全部停，画面回到原图',
       on: F.light !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({light: v}); }
-    }));
-
-    host.appendChild(row({
-      kind: 'relight', label: '立体明暗（伪法线）',
-      desc: '按封面自身凹凸压表面明暗',
-      on: F.relight !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({relight: v}); }
-    }));
-
-    host.appendChild(row({
-      kind: 'bands', label: '分层打光（近/中/远）',
-      desc: '每层一盏自己的灯，取该层色系做 overlay，不是叠白光',
-      on: F.bands !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({bands: v}); }
-    }));
-
-    host.appendChild(row({
-      kind: 'gust', label: '阵风（明暗+虚化交替）',
-      desc: '平时清晰，起风时才短暂失焦',
-      on: F.gust !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({gust: v}); }
-    }));
-
-    host.appendChild(row({
-      kind: 'contrast', label: '对侧暗面',
-      desc: '只在远景层压暗，拉前后层次',
-      on: F.contrast !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({contrast: v}); }
-    }));
+      change: function (v) { root.CoverFx && CoverFx.setFx({light: v}); },
+      children: lightKids
+    });
 
     host.appendChild(row({
       kind: 'elements', label: '程序化元素',
-      desc: '落叶/种子/光条等，独立轨迹',
+      desc: '落叶/种子/光条等；元素库与场景排名在「元素」页管理',
       on: F.elements !== false,
       change: function (v) { root.CoverFx && CoverFx.setFx({elements: v}); }
     }));
 
-    host.appendChild(row({
-      kind: 'shimmer', label: '主体自发光（微光层）',
-      desc: '从封面自身高光长出点/线羽化层，独立于打光',
-      on: o.shimmer !== false,
-      change: function (v) { root.CoverFx && CoverFx.setOptions({shimmer: v}); }
-    }));
-
-    host.appendChild(row({
-      kind: 'shimAuto', label: '自发光跟随节奏',
-      desc: 'BPM/拍点/声音变化率自动调强度·速度·密度·闪烁（手调值仍然乘在上面）',
-      on: F.shimAuto !== false,
-      change: function (v) { root.CoverFx && CoverFx.setFx({shimAuto: v}); }
-    }));
-
-    // 自发光参数（5 项）
-    var autoOn = F.shimAuto !== false;
-    var sp = document.createElement('div');
-    sp.className = 'vfx-subparams' + (autoOn ? ' vfx-automode' : '');
-    shimLive = {};
-    Object.keys(SHIM_CN).forEach(function (k) {
-      var w = document.createElement('label');
-      w.className = 'vfx-param';
-      w.innerHTML = '<span>' + SHIM_CN[k] + '</span>';
-      var inp = document.createElement('input');
-      inp.type = 'range';
-      var rng = ({amt: [0, 1.6, 0.05], speed: [0.2, 3, 0.05], size: [0.4, 2, 0.05],
-                  density: [0.2, 2, 0.05], twinkle: [0.3, 3, 0.05]})[k];
-      inp.min = rng[0]; inp.max = rng[1]; inp.step = rng[2];
-      inp.value = (P[k] === undefined ? 1 : P[k]);
-      inp.dataset.shim = k;
-      var val = document.createElement('em');
-      val.textContent = Number(inp.value).toFixed(2);
-      inp.oninput = function () {
-        val.textContent = Number(inp.value).toFixed(2);
-        root.CoverFx && CoverFx.setShimParams(JSON.parse('{"' + k + '":' + inp.value + '}'));
-      };
-      if (autoOn) {
-        // 跟随节奏：这 5 个数值完全由音频决定，滑杆置灰只作"当前生效值"的展示
-        inp.disabled = true;
-        w.title = '跟随节奏时由音频自动决定；关掉"自发光跟随节奏"才可手调';
-      }
-      shimLive[k] = val;
-      w.appendChild(inp); w.appendChild(val);
-      sp.appendChild(w);
+    /* ---- 高级：计算上限 / 节奏档（原来在设置页，统一收进来） ---- */
+    group(host, {
+      id: 'adv', kind: 'adv', thumb: 'contrast', label: '高级',
+      desc: '计算上限与动效节奏档；一般不用动',
+      on: true, open: false,
+      children: [
+        selectRow('计算上限', '超过该尺寸的封面先降采样再计算', String(o.maxPx || 720),
+          [['480', '480px（最省内存）'], ['720', '720px（默认）'], ['1080', '1080px'], ['1440', '1440px（旗舰）']],
+          function (v) { root.CoverFx && CoverFx.setOptions({maxPx: parseInt(v, 10) || 720}); }),
+        selectRow('动效节奏', '未启用音频驱动时的兜底节奏', o.tier || 'standard',
+          [['calm', '舒缓 · 14s'], ['standard', '标准 · 10s'], ['lively', '轻快 · 6s']],
+          function (v) { root.CoverFx && CoverFx.setOptions({tier: v}); })
+      ]
     });
-    var tip = document.createElement('div');
-    tip.className = 'vfx-hint';
-    tip.textContent = autoOn
-      ? '跟随节奏：强度/速度/尺寸/密度/闪烁全部由 BPM、拍点、声音变化率实时决定（滑杆只显示当前值）。要手调就先关掉上一项。'
-      : '强度=整体亮度；速度=漂移快慢；尺寸=光斑大小；密度=光点多少；闪烁=明灭节奏。';
-    sp.appendChild(tip);
-    host.appendChild(sp);
-    tickShimLive();
+
+    if (autoOn) tickShimLive();
   }
 
   /* ---------- 元素页 ---------- */
@@ -310,7 +392,8 @@
 
     var grid = document.createElement('div');
     grid.className = 'vfx-grid';
-    var ids = FxLib.builtinIds().concat(FxLib.custom.map(function (c) { return 'c:' + c.id; }));
+    // 0.7.18：自定义元素入口已剔除，只展示内置元素库
+    var ids = FxLib.builtinIds();
     ids.forEach(function (id) {
       var custom = id.indexOf('c:') === 0;
       var cid = custom ? id.slice(2) : '';
@@ -338,7 +421,7 @@
     host.appendChild(grid);
     var add = document.createElement('div');
     add.className = 'vfx-hint';
-    add.innerHTML = '自定义元素仍在「设置 → 封面动效」里添加；添加后会立刻进入上面的候选并参与语义排序。';
+    add.textContent = '关闭某个元素后它立刻退出候选池；点要素可按场景排名查看为什么出现/不出现。';
     host.appendChild(add);
   }
 
@@ -389,6 +472,19 @@
     }
     d.appendChild(why);
 
+    // 启用/停用：元素库是"管理"的地方，关闭立刻退出候选池
+    var tg = document.createElement('button');
+    tg.type = 'button';
+    tg.className = 'small';
+    tg.dataset.toggle = id;
+    tg.textContent = FxLib.isOn(id) ? '停用此元素' : '启用此元素';
+    tg.onclick = function () {
+      FxLib.setOn(id, !FxLib.isOn(id));
+      if (root.CoverFx) CoverFx.reload();
+      paintElems();
+    };
+    d.appendChild(tg);
+
     var reset = document.createElement('button');
     reset.type = 'button';
     reset.className = 'small';
@@ -399,62 +495,62 @@
     return d;
   }
 
-  /* ---------- 诊断页 ---------- */
-  function paintDiag() {
-    var host = $('vfx-tab-diag');
-    if (!host) return;
+  /* ---------- 诊断文本（合并进「调参 / 状态」页） ---------- */
+  function diagText() {
     var c = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
     var lines = [];
-    if (!c) { lines.push('尚未取到当前场景（未播放或动效关闭）。'); }
-    else {
-      lines.push('场景：' + (c.tag || '—') + '   seed：' + c.seed + '   渲染器：' + (c.mode || '—'));
-      lines.push('效果：动效' + (c.on ? '开' : '关') +
-        ' · 打光' + (c.fx && c.fx.light === false ? '关' : '开') +
-        ' · 分层' + (c.fx && c.fx.bands === false ? '关' : '开') +
-        ' · 阵风' + (c.fx && c.fx.gust === false ? '关' : '开') +
-        ' · 元素' + (c.fx && c.fx.elements === false ? '关' : '开') +
-        ' · 自发光' + (c.shimmer ? '开' : '关') +
-        (c.fx && c.fx.shimAuto === false ? '（手动）' : '（跟随节奏）'));
-      if (c.auto) {
-        lines.push('节奏：BPM ' + (c.auto.bpm ? c.auto.bpm.toFixed(1) : '—') +
-          '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
-          '   拍点 ' + (c.auto.beat || 0).toFixed(2) +
-          '   响度 ' + (c.auto.dyn || 0).toFixed(2));
-        if (c.auto.drive) {
-          var D = c.auto.drive;
-          lines.push('自发光生效值（音频驱动）：强度 ' + D.amt.toFixed(2) + '  速度 ' + D.speed.toFixed(2) +
-            '  尺寸 ' + D.size.toFixed(2) + '  密度 ' + D.density.toFixed(2) + '  闪烁 ' + D.twinkle.toFixed(2));
-        }
+    if (!c) { lines.push('尚未取到当前场景（未播放或动效关闭）。'); return lines.join('\n'); }
+    lines.push('场景：' + (c.tag || '—') + '   seed：' + c.seed + '   渲染器：' + (c.mode || '—'));
+    lines.push('效果：动效' + (c.on ? '开' : '关') +
+      ' · 打光' + (c.fx && c.fx.light === false ? '关' : '开') +
+      ' · 分层' + (c.fx && c.fx.bands === false ? '关' : '开') +
+      ' · 阵风' + (c.fx && c.fx.gust === false ? '关' : '开') +
+      ' · 元素' + (c.fx && c.fx.elements === false ? '关' : '开') +
+      ' · 自发光' + (c.shimmer ? '开' : '关') +
+      (c.fx && c.fx.shimAuto === false ? '（手动）' : '（跟随节奏）'));
+    if (c.auto) {
+      lines.push('节奏：BPM ' + (c.auto.bpm ? c.auto.bpm.toFixed(1) : '—') +
+        '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
+        '   拍点 ' + (c.auto.beat || 0).toFixed(2) +
+        '   响度 ' + (c.auto.dyn || 0).toFixed(2));
+      if (c.auto.bn) {
+        lines.push('频段（相对底噪）：低 ' + (c.auto.bn.bass || 0).toFixed(2) +
+          '  中 ' + (c.auto.bn.mid || 0).toFixed(2) + '  高 ' + (c.auto.bn.high || 0).toFixed(2));
       }
-      if (c.bands && c.bands.cov) {
-        lines.push('三层覆盖率：近 ' + (c.bands.cov[0] * 100).toFixed(1) + '% / 中 ' +
-          (c.bands.cov[1] * 100).toFixed(1) + '% / 远 ' + (c.bands.cov[2] * 100).toFixed(1) + '%');
-      }
-      lines.push('生效层（' + (c.layers || []).length + '）：' + (c.layers || []).map(function (L) {
-        return (L.custom || L.element) + '×' + Math.round(L.count) + '@' + Number(L.size).toFixed(3);
-      }).join('，'));
-      if (root.FxLib && c.tag) {
-        var r = FxLib.rankFor(String(c.tag).split('/')[0], {}) .slice(0, 8);
-        lines.push('语义排序前 8：' + r.map(function (x) { return x.id + '(' + x.score.toFixed(2) + ')'; }).join(' '));
+      if (c.auto.drive) {
+        var D = c.auto.drive;
+        lines.push('自发光生效值：强度 ' + D.amt.toFixed(2) + '  速度 ' + D.speed.toFixed(2) +
+          '  尺寸 ' + D.size.toFixed(2) + '  密度 ' + D.density.toFixed(2) + '  闪烁 ' + D.twinkle.toFixed(2));
       }
     }
-    host.innerHTML = '<pre class="vfx-diag">' + lines.join('\n') + '</pre>';
-    var b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'small';
-    b.textContent = '复制诊断';
-    b.onclick = function () {
-      var txt = lines.join('\n');
-      try { navigator.clipboard.writeText(txt); } catch (_) {}
-      b.textContent = '已复制';
-    };
-    host.appendChild(b);
+    if (c.vis) {
+      lines.push('实际绘制：amt ' + c.vis.amt + '  size ' + c.vis.size + '  冲击 ' + c.vis.shock +
+        '  拍点 ' + c.vis.beat + '  gate ' + c.vis.gate);
+    }
+    if (c.tune) {
+      lines.push('高级：灵敏度 ' + (c.tune.sens === undefined ? 1 : c.tune.sens) +
+        '  触发阈值 ' + (c.tune.thr === undefined ? 0.012 : c.tune.thr));
+    }
+    if (c.bands && c.bands.cov) {
+      lines.push('三层覆盖率：近 ' + (c.bands.cov[0] * 100).toFixed(1) + '% / 中 ' +
+        (c.bands.cov[1] * 100).toFixed(1) + '% / 远 ' + (c.bands.cov[2] * 100).toFixed(1) + '%');
+    }
+    lines.push('生效层（' + (c.layers || []).length + '）：' + (c.layers || []).map(function (L) {
+      return (L.custom || L.element) + '×' + Math.round(L.count) + '@' + Number(L.size).toFixed(3);
+    }).join('，'));
+    if (root.FxLib && c.tag) {
+      var r = FxLib.rankFor(String(c.tag).split('/')[0], {}).slice(0, 8);
+      lines.push('语义排序前 8：' + r.map(function (x) { return x.id + '(' + x.score.toFixed(2) + ')'; }).join(' '));
+    }
+    return lines.join('\n');
   }
+
+  function paintDiag() { /* 兼容旧调用：诊断页已并入调参页 */ }
 
   /* ---------- 收尾：标签切换 / 同步 ---------- */
   function showTab(t) {
     curTab = t;
-    ['fx', 'elems', 'diag', 'tune'].forEach(function (k) {
+    ['fx', 'elems', 'tune'].forEach(function (k) {
       var el = $('vfx-tab-' + k);
       if (el) el.classList.toggle('hidden', k !== t);
     });
@@ -463,7 +559,6 @@
     });
     if (t === 'fx') paintFx();
     if (t === 'elems') paintElems();
-    if (t === 'diag') paintDiag();
     if (t === 'tune') {
       var el = $('vfx-tab-tune');
       if (el && root.VfxTune) root.VfxTune.build(el);
@@ -512,7 +607,7 @@
     syncAll();
   }
 
-  root.VfxPanel = {build: build, open: open, showTab: showTab, sync: syncAll,
+  root.VfxPanel = {build: build, open: open, showTab: showTab, sync: syncAll, diagText: diagText,
                    paintFx: paintFx, paintElems: paintElems, paintDiag: paintDiag,
                    get tab() { return curTab; }};
 

@@ -195,7 +195,8 @@ const CoverFx = (() => {
 
   /* 音频特征：优先原生桥（本地播放），其次 WebAudio analyser（WebDAV），都没有则 0 */
   function audioTap() {
-    const out = {bass: 0, mid: 0, high: 0, onset: 0};
+    const out = {bass: 0, mid: 0, high: 0, onset: 0, dt: 0.048};
+    const nowMs = Date.now();
     const tdiag = (st.tap = st.tap || {n: 0, at: 0, src: 'none', raw: out, seq: -1, seqMove: 0, bandsN: 0, bandsSum: 0, err: null, native: false, zero: 0});
     try {
       const nat = (typeof window.AudioCpmNative === 'object' && window.AudioCpmNative
@@ -216,11 +217,33 @@ const CoverFx = (() => {
           out.bass = Math.min(1, Math.max(0, meter[2] || 0));
           out.mid = Math.min(1, Math.max(0, meter[3] || 0));
           out.high = Math.min(1, Math.max(0, meter[4] || 0));
+          // 采样间隔用"实际写进 DAC 的帧数"换算，而不是看调用方多久问一次。
+          // 这样无论谁在轮询（封面 48ms / 声谱 rAF 60Hz），时间基准都一样。
+          if (mf >= 0 && mPrev >= 0 && mf > mPrev) {
+            const dtA = (mf - mPrev) / 48000;
+            out.dt = Math.max(0.004, Math.min(0.20, dtA));
+          } else {
+            out.dt = st.lastTapAt ? Math.max(0.004, Math.min(0.20, (nowMs - st.lastTapAt) / 1000)) : 0.048;
+          }
+          st.lastTapAt = nowMs;
           const low = (meter[0] || 0) * 0.70 + (meter[1] || 0) * 0.30;
-          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+          // 包络按"秒"衰减，与轮询频率无关；否则声谱一开（高频轮询）onset 就会被算爆
+          const kEnv = st.env === undefined ? 1 : Math.min(1, out.dt * 4.0);
+          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * kEnv;
           out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
           st.lastLow = low;
           st.audioSrc = 'aaudio';
+          st.lastOut = {bass: out.bass, mid: out.mid, high: out.high, onset: out.onset};
+          stampTap(tdiag, out, 'aaudio', null);
+          return out;
+        }
+        // 帧计数没推进 = 这一瞬没有新数据（暂停/直出空档）。用上一次的值顶上，
+        // 绝不能返回 0：那会让"归一化"把 0 当底噪，随后一有数据就炸成一个假拍点。
+        if (st.audioSrc === 'aaudio' && st.lastOut && meter) {
+          out.bass = st.lastOut.bass; out.mid = st.lastOut.mid;
+          out.high = st.lastOut.high; out.onset = Math.min(0.5, st.lastOut.onset * 0.6);
+          out.dt = st.lastTapAt ? Math.max(0.004, Math.min(0.2, (nowMs - st.lastTapAt) / 1000)) : 0.048;
+          st.lastTapAt = nowMs;
           stampTap(tdiag, out, 'aaudio', null);
           return out;
         }
@@ -255,7 +278,9 @@ const CoverFx = (() => {
           out.high = Math.min(1, avg(0.45, 0.95) * 1.5);
           const low = out.bass * 0.65 + out.mid * 0.50 + out.high * 0.15;
           // 相对"慢包络"的上升量：鼓点来了给正值，稳定音量给 0，比纯帧差稳定
-          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+          out.dt = st.lastTapAt ? Math.max(0.004, Math.min(0.2, (nowMs - st.lastTapAt) / 1000)) : 0.048;
+          st.lastTapAt = nowMs;
+          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * Math.min(1, out.dt * 4.0);
           out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
           st.lastLow = low;
           st.audioSrc = 'native';
@@ -279,7 +304,9 @@ const CoverFx = (() => {
         out.mid = band(150, 2000);
         out.high = band(2000, 16000);
         const low = out.bass * 0.65 + out.mid * 0.50 + out.high * 0.15;
-        st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+        out.dt = st.lastTapAt ? Math.max(0.004, Math.min(0.2, (nowMs - st.lastTapAt) / 1000)) : 0.048;
+        st.lastTapAt = nowMs;
+        st.env = (st.env === undefined) ? low : st.env + (low - st.env) * Math.min(1, out.dt * 4.0);
         out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
         st.lastLow = low;
         st.audioSrc = 'webaudio';

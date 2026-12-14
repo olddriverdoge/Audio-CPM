@@ -894,14 +894,17 @@
    *   smooth  平滑（越小越跟手，越大越稳）
    * 分析侧全部改成自适应：AGC 归一 + 相对上升量触发拍点，
    * 压缩得很狠的流行乐也能跑满量程（这是"没变化"的根因）。 */
-  var TUNE = {v: 2, amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.10, smooth: 0.30};
+  var TUNE = {v: 2, amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.10, smooth: 0.30,
+              sens: 1.00, thr: 0.012};
   function cloneTune(t) {
     var o = {v: 2};
     var src = t || TUNE;
+    var RANGE = {sens: [0.2, 3], thr: [0.004, 0.08]};
     Object.keys(TUNE).forEach(function (k) {
       if (k === 'v') return;
       var val = Number(src[k]);
-      o[k] = isFinite(val) ? Math.max(0, Math.min(3, val)) : TUNE[k];
+      var rg = RANGE[k] || [0, 3];
+      o[k] = isFinite(val) ? Math.max(rg[0], Math.min(rg[1], val)) : TUNE[k];
     });
     return o;
   }
@@ -946,8 +949,19 @@
   Scene2D.prototype._analyze = function () {
     var A = this.audio, T = this.tune || TUNE;
     var now = this.t || 0;
-    var dt = this._aLast ? (now - this._aLast) : 0.048;
-    if (!(dt > 0.004) || dt > 0.4) dt = 0.048;
+    // dt 以音频侧为准（AAudio 写出的帧数换算），这样 48ms 定时器和 60Hz 声谱 rAF
+    // 谁先来问都不影响时间基准——之前声谱一展开就"疯狂闪"，就是两套节拍打架。
+    var dt = Number(A.dt);
+    if (!(dt > 0.004) || dt > 0.4) {
+      dt = this._aLast ? (now - this._aLast) : 0.048;
+      if (!(dt > 0.004) || dt > 0.4) dt = 0.048;
+    }
+    // 同一次音频帧被重复问（< 12ms）时直接跳过重算，避免把噪声当拍点
+    if (this._aWall && (performance.now ? performance.now() : Date.now()) - this._aWall < 12 &&
+        this._auto && A.dt) {
+      return;
+    }
+    this._aWall = performance.now ? performance.now() : Date.now();
     this._aLast = now;
 
     // ---- 每频段归一：除以 2.5s 中位数（不是最大值）----
@@ -987,9 +1001,14 @@
     var rb = this._rbuf;
     if (rb.length < 64) rb.push(beatE);
     else { rb[this._ri % 64] = beatE; this._ri = (this._ri || 0) + 1; }
-    var below = 0;
-    for (var i = 0; i < rb.length; i++) if (rb[i] < beatE) below++;
-    var E = rb.length ? (below / rb.length) : 0.5;
+    // E 用"相对底噪抬升多少"来定标：噪声（±3%）只给 0.1 左右，真实鼓点（≥15%）才接近 1。
+    // 之前用百分位（秩）会把 3% 的噪声也铺满 0~1 —— 声谱一展开就"疯狂闪"正是这么来的。
+    var medBE0 = 0, srt0 = rb.slice().sort(function (x, y) { return x - y; });
+    if (srt0.length) medBE0 = srt0[Math.floor(srt0.length * 0.5)];
+    var rel = beatE / Math.max(0.08, medBE0 || 1);
+    // 窗口没攒够时不做归一：否则前几帧会把"启动噪声"当成满幅起伏
+    var Eraw = rb.length < 12 ? 0 : Math.max(0, Math.min(1, (rel - 1) / 0.14));
+    var E = this._E === undefined ? Eraw : this._E + (Eraw - this._E) * 0.45;
     this._E = E;
 
     // ---- 拍点：高出"中位数 + 动态余量"，带 120ms 不应期 ----
@@ -998,10 +1017,11 @@
     var medBE = srt.length ? srt[Math.floor(srt.length * 0.5)] : beatE;
     var over = beatE - medBE;
     this._peak = Math.max(over, (this._peak === undefined ? 0.05 : this._peak) * Math.pow(0.72, dt * 20));
-    var margin = Math.max(0.012, this._peak * 0.35);
+    var margin = Math.max(T.thr === undefined ? 0.012 : T.thr, this._peak * 0.35);
     // 同时要求"确实高于底噪 2%"，避免静音时把抖动当鼓点
     var isBeat = (over > margin) && (beatE > 1.02) && (!this._lastOn || now - this._lastOn > 0.12);
-    if (isBeat) {
+    if (isBeat && (!this._lastOnW || (performance.now ? performance.now() : Date.now()) - this._lastOnW > 180)) {
+      this._lastOnW = performance.now ? performance.now() : Date.now();
       this._lastOn = now;
       this._beatT = now;
       this._beatV = Math.min(1, 0.55 + 2.2 * over);   // 越重的拍点弹得越高
@@ -1124,7 +1144,7 @@
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.75 * beat) * (1 + 0.9 * shock);
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.55 * beat) * (1 + 0.55 * shock);
       if (a < 0.02) continue;
       // 漂移半径放大到画面的 2~7%：小位移在散景上是看不出来的
       var drW = (D.dr || 0.01) * 2.6, drH = (D.dr || 0.01) * 2.6;
@@ -1133,12 +1153,12 @@
       // 冲击：沿"画面中心 → 光点"方向外扩，形成呼吸式的爆散
       if (shock > 0.02) {
         var rx = D.x - 0.5, ry = D.y - 0.5, rl = Math.sqrt(rx * rx + ry * ry) || 0.001;
-        px += (rx / rl) * 0.075 * base * shock;
-        py += (ry / rl) * 0.075 * base * shock;
+        px += (rx / rl) * 0.050 * base * shock;
+        py += (ry / rl) * 0.050 * base * shock;
       }
-      var size = D.r * base * 1.9 * sMul * (0.62 + 0.80 * tw2) *
+      var size = D.r * base * 1.6 * sMul * (0.62 + 0.80 * tw2) *
                  (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.35 * beat) *
-                 (1 + 0.85 * shock);
+                 (1 + 0.55 * shock);
       g.globalAlpha = Math.min(0.92, a);
       g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
       drawn++;
@@ -1164,13 +1184,16 @@
     var dep = Math.max(0, Math.min(2, T.depth));
     // 中心线在 0.55 左右：安静段也有基础微光，副歌整体抬起来
     var BN = this._bn || {bass: 0.5, mid: 0.5, high: 0.5};
-    var core = 0.55 + (0.85 * E * dep) + 0.55 * beat;
+    // 灵敏度：直接乘在"被音频驱动的那部分"上，而不是乘整条基线。
+    // 所以 1.0 时安静段仍是 0.55 的底光，拉高只放大起伏，不会把画面洗白。
+    var sn = Math.max(0.2, Math.min(3, T.sens === undefined ? 1 : T.sens));
+    var core = 0.55 + (0.85 * E * dep + 0.45 * beat) * sn;
     var out = {
       amt: core * T.amt,
-      speed: (0.55 + 0.85 * E + 0.30 * beat) * T.speed,
-      size: 0.94 + 0.16 * E + 0.18 * beat,
-      density: (core + 0.25 * BN.mid) * T.amt,
-      twinkle: (0.50 + 0.80 * E + 1.30 * beat + 0.35 * BN.high) * T.sparkle
+      speed: (0.55 + (0.85 * E + 0.30 * beat) * sn) * T.speed,
+      size: 0.94 + (0.16 * E + 0.18 * beat) * sn,
+      density: (core + 0.25 * BN.mid * sn) * T.amt,
+      twinkle: (0.50 + (0.80 * E + 1.30 * beat + 0.35 * BN.high) * sn) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {
@@ -1213,7 +1236,7 @@
     var bandMod = 0.55 + 0.55 * BN.high;
     var sinceB0 = this._beatT ? (t0 - this._beatT) : 9;
     var shock = Math.max(0, Math.exp(-sinceB0 * 3.0)) * (this._beatV || 0);
-    var surge = 1 + 0.85 * beat;
+    var surge = 1 + 0.55 * beat;
     var autoOn = !(this.fx && this.fx.shimAuto === false);
     var D = this._autoDrive();
     // 跟随节奏：参数完全由音频决定；关掉才用场景 binding × 手调滑杆

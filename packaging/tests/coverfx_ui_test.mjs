@@ -186,7 +186,10 @@ check('默认只开"主体自发光"，打光/分层/阵风/元素都关',
   JSON.stringify(fxDefaults));
 check('自发光有"跟随节奏"开关且默认开', fxDefaults.shimAuto === true, String(fxDefaults.shimAuto));
 const shimRanges = d.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]');
-check('自发光有 5 个可调参数（强度/速度/尺寸/密度/闪烁）', shimRanges.length === 5, 'n=' + shimRanges.length);
+check('跟随节奏开着时不出手调滑杆（只读当前值）', shimRanges.length === 0, 'n=' + shimRanges.length);
+const liveMini = d.querySelector('#vfx-tab-fx [data-live="shim"]');
+check('跟随节奏时显示当前生效值', !!liveMini && /当前/.test(liveMini.textContent),
+  liveMini ? liveMini.textContent.slice(0, 40) : 'none');
 
 // 总开关：关掉 → CoverFx off；再开 → 恢复
 const masterCb = d.querySelector('#vfx-tab-fx .vfx-row[data-kind="master"] input[type=checkbox]');
@@ -199,7 +202,7 @@ masterCb.dispatchEvent(new w.Event('change', {bubbles: true}));
 await sleep(60);
 check('再开回来动效恢复', CoverFx.options().on === true, String(CoverFx.options().on));
 
-// 动态打光总闸
+// 动态打光总闸（0.7.18 变成父子分组：父行开关 + 折叠子项）
 const lightCb = d.querySelector('#vfx-tab-fx .vfx-row[data-kind="light"] input[type=checkbox]');
 lightCb.checked = false;
 lightCb.dispatchEvent(new w.Event('change', {bubbles: true}));
@@ -210,25 +213,45 @@ lightCb.checked = true;
 lightCb.dispatchEvent(new w.Event('change', {bubbles: true}));
 await sleep(30);
 
-// 跟随节奏：5 个滑杆置灰，只做生效值展示
-const autoMode = w.eval(`(() => {
-  const rows = [...document.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]')];
-  return {n: rows.length, disabled: rows.filter(i => i.disabled).length,
-          hint: (document.querySelector('#vfx-tab-fx .vfx-subparams.vfx-automode .vfx-hint') || {}).textContent || ''};
+/* ---------- 0.7.18 父子分组：子项默认收起，点父行展开 ---------- */
+const groupUI = w.eval(`(() => {
+  const g = document.querySelector('#vfx-tab-fx .vfx-group[data-grp="light"]');
+  const body = g && g.querySelector('.vfx-group-body');
+  const hiddenBefore = !!body && body.classList.contains('hidden');
+  const caret = g && g.querySelector('.vfx-caret');
+  if (caret) caret.click();
+  const hiddenAfter = !!body && body.classList.contains('hidden');
+  const kids = body ? body.querySelectorAll('.vfx-row').length : 0;
+  return {hasGroup: !!g, hiddenBefore, hiddenAfter, kids};
 })()`);
-check('跟随节奏开启时 5 个参数滑杆置灰（参数完全由音频决定）',
-  autoMode.n === 5 && autoMode.disabled === 5 && /跟随节奏/.test(autoMode.hint),
-  JSON.stringify(autoMode));
+check('打光是父子分组且子项默认收起',
+  groupUI.hasGroup && groupUI.hiddenBefore === true && groupUI.hiddenAfter === false && groupUI.kids >= 4,
+  JSON.stringify(groupUI));
 
-// 自发光参数落盘
+/* ---------- 跟随节奏关闭 → 才出现 5 个手调滑杆 ---------- */
+const manualUI = w.eval(`(() => {
+  const cb = document.querySelector('#vfx-tab-fx .vfx-row[data-kind="shimAuto"] input[type=checkbox]');
+  cb.checked = false; cb.dispatchEvent(new Event('change', {bubbles: true}));
+  return {auto: CoverFx.options().fx.shimAuto};
+})()`);
+await sleep(80);
+const manualSliders = d.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]');
+check('关闭跟随后才展开 5 个手调滑杆', manualUI.auto === false && manualSliders.length === 5,
+  'n=' + manualSliders.length);
 const amtInp = d.querySelector('#vfx-tab-fx .vfx-subparams input[data-shim="amt"]');
-amtInp.value = '0.42';
-amtInp.dispatchEvent(new w.Event('input', {bubbles: true}));
-await sleep(40);
-check('自发光参数改动会保存', Math.abs((CoverFx.options().shim || {}).amt - 0.42) < 1e-6,
+if (amtInp) {
+  amtInp.value = '0.42';
+  amtInp.dispatchEvent(new w.Event('input', {bubbles: true}));
+  await sleep(40);
+}
+check('手调参数改动会保存', Math.abs((CoverFx.options().shim || {}).amt - 0.42) < 1e-6,
   JSON.stringify(CoverFx.options().shim));
-amtInp.value = '1';
-amtInp.dispatchEvent(new w.Event('input', {bubbles: true}));
+w.eval(`(() => {
+  const cb = document.querySelector('#vfx-tab-fx .vfx-row[data-kind="shimAuto"] input[type=checkbox]');
+  cb.checked = true; cb.dispatchEvent(new Event('change', {bubbles: true}));
+})()`);
+await sleep(80);
+check('再打开跟随节奏后滑杆收起', d.querySelectorAll('#vfx-tab-fx .vfx-subparams input[data-shim]').length === 0);
 
 // 元素页：缩略图 + 命中标记 + 展开参数
 d.querySelector('[data-vfx-tab="elems"]').dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
@@ -244,12 +267,10 @@ check('点元素展开参数与场景适配说明',
   !!card && card.querySelectorAll('input[type=range]').length >= 4 && /适用场景/.test(card.textContent),
   card ? card.textContent.slice(0, 60) : 'no card');
 
-// 诊断页
-d.querySelector('[data-vfx-tab="diag"]').dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
-await sleep(40);
-const diag = d.querySelector('#vfx-tab-diag pre');
-check('诊断页给出现场信息（场景/效果/层）', !!diag && /场景/.test(diag.textContent),
-  diag ? diag.textContent.slice(0, 40) : 'none');
+// 0.7.18：诊断页并入「调参 / 状态」，不再单独占标签
+check('不再有独立的诊断标签', !d.querySelector('[data-vfx-tab="diag"]'));
+const diagTxt = w.eval(`(() => (window.VfxPanel && VfxPanel.diagText) ? VfxPanel.diagText() : '')()`);
+check('诊断信息仍可取到（场景/效果）', /场景/.test(diagTxt), String(diagTxt).slice(0, 40));
 
 // 关掉面板，后续测试按"关"走
 VfxPanelOpenOff();
@@ -271,22 +292,17 @@ CoverFx.setOptions({on: true});
 await sleep(400);
 check('同一首重新开启效果恢复', bg.classList.contains('pfx-on'), bg.className);
 
-/* ---------- 微光层开关（默认开，可关可回） ---------- */
-const shimEl = d.getElementById('fx-shimmer');
-check('设置页有微光层开关', !!shimEl);
-check('微光层默认开启', !!shimEl && shimEl.checked === true && CoverFx.options().shimmer !== false,
-  JSON.stringify(CoverFx.options()));
-if (shimEl) {
-  shimEl.checked = false;
-  shimEl.dispatchEvent(new w.Event('change', {bubbles: true}));
-  await sleep(30);
-  check('可关闭微光层并持久化', CoverFx.options().shimmer === false,
-    JSON.stringify(CoverFx.options()));
-  shimEl.checked = true;
-  shimEl.dispatchEvent(new w.Event('change', {bubbles: true}));
-  await sleep(30);
-  check('可重新开启微光层', CoverFx.options().shimmer === true);
-}
+/* ---------- 0.7.18：设置页不再有封面动效参数 ---------- */
+check('设置页已无动效参数开关（自发光/节奏/上限/元素库/自定义）',
+  !d.getElementById('fx-shimmer') && !d.getElementById('fx-tier') &&
+  !d.getElementById('fx-max') && !d.getElementById('fx-elems') && !d.getElementById('fxc-add'));
+check('微光层默认开启', CoverFx.options().shimmer !== false, JSON.stringify(CoverFx.options()));
+CoverFx.setOptions({shimmer: false});
+await sleep(20);
+check('可关闭微光层并持久化', CoverFx.options().shimmer === false, JSON.stringify(CoverFx.options()));
+CoverFx.setOptions({shimmer: true});
+await sleep(20);
+check('可重新开启微光层', CoverFx.options().shimmer === true);
 
 /* ---------- 频谱/声谱默认收起 ---------- */
 const sfSec = d.getElementById('pf-sf-sec');
@@ -296,31 +312,26 @@ check('频谱/声谱默认收起（不被自动展开）', !!sfSec && sfSec.clas
 /* ---------- 元素库管理 UI ---------- */
 const FxLib = w.FxLib;
 check('元素库已挂载', !!FxLib);
-const chips = d.querySelectorAll('#fx-elems .fx-elem');
+w.eval(`(() => { VfxPanel.open(); VfxPanel.showTab('elems'); })()`);
+await sleep(60);
+const chips = d.querySelectorAll('#vfx-tab-elems .vfx-chip');
 check('元素库列出内置元素（>=21）', chips.length >= 21, 'n=' + chips.length);
 const leafChip = [...chips].find(c => c.dataset.el === 'leaf');
-check('找到落叶开关', !!leafChip);
-leafChip.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
-await sleep(30);
-check('可关闭不喜欢的元素', FxLib.isOn('leaf') === false, String(FxLib.isOn('leaf')));
-leafChip.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
-await sleep(30);
-check('可重新打开元素', FxLib.isOn('leaf') === true, String(FxLib.isOn('leaf')));
+check('找到落叶入口', !!leafChip);
+const leafTg = d.querySelector('#vfx-tab-elems [data-toggle="leaf"]');
+check('元素卡片里有启用/停用开关', !!leafTg, leafTg ? leafTg.textContent : 'none');
+if (leafTg) {
+  leafTg.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
+  await sleep(60);
+  check('可关闭不喜欢的元素', FxLib.isOn('leaf') === false, String(FxLib.isOn('leaf')));
+  const back = d.querySelector('#vfx-tab-elems [data-toggle="leaf"]');
+  if (back) { back.dispatchEvent(new w.MouseEvent('click', {bubbles: true})); await sleep(60); }
+  check('可重新打开元素', FxLib.isOn('leaf') === true, String(FxLib.isOn('leaf')));
+}
 
-const nameEl = d.getElementById('fxc-name');
-const addBtn2 = d.getElementById('fxc-add');
-if (nameEl) nameEl.value = '金色花粉';
-if (d.getElementById('fxc-shape')) d.getElementById('fxc-shape').value = 'pollen';
-if (addBtn2) addBtn2.dispatchEvent(new w.MouseEvent('click', {bubbles: true}));
-await sleep(40);
-const mine = FxLib.custom.filter(c => c.name === '金色花粉');
-check('可添加自定义元素', mine.length === 1, JSON.stringify(FxLib.custom));
-check('自定义元素出现在列表', !!d.querySelector('#fxc-list b'),
-  (d.getElementById('fxc-list') || {}).textContent || '');
-check('自定义元素进入候选池', FxLib.candidatesFor('forest').length >= 0);
-FxLib.custom.forEach(c => FxLib.removeCustom(c.id));
-await sleep(20);
-check('删除自定义元素', FxLib.custom.length === 0, JSON.stringify(FxLib.custom));
+// 0.7.18：自定义元素入口整体剔除（设置页表单 + 元素页提示都不再有）
+check('自定义元素入口已剔除（无表单、无提示）',
+  !d.getElementById('fxc-add') && !/自定义元素/.test(d.querySelector('#vfx-tab-elems').textContent || ''));
 
 
 /* VFX 配置全在播放管理面板里：改了就落盘、复位能清掉 */
@@ -368,7 +379,7 @@ check('播放管理里的 VFX 开关与当前状态一致（默认开）',
   vfxPlay.has && vfxPlay.on === vfxPlay.lib, JSON.stringify(vfxPlay));
 
 
-/* ---------- 调参台 v2：五个旋钮 ---------- */
+/* ---------- 调参台 v3：只留灵敏度/触发阈值 + 状态观察 ---------- */
 const vtBuild = w.eval(`(() => {
   VfxPanel.open(); VfxPanel.showTab('tune');
   const knobs = document.querySelectorAll('#vfx-tab-tune #vt-knobs input[data-knob]');
@@ -377,18 +388,18 @@ const vtBuild = w.eval(`(() => {
           defaults: !!(window.Scene2D && Scene2D.tuneDefaults),
           defKeys: window.Scene2D ? Object.keys(Scene2D.tuneDefaults).sort() : []};
 })()`);
-check('调参台只留五个旋钮 + 通道状态',
-  vtBuild.knobs === 5 && vtBuild.hasChan && vtBuild.hasLive, JSON.stringify(vtBuild));
-check('调参表 v2 只有强度/速度/闪烁/起伏/平滑',
-  JSON.stringify(vtBuild.defKeys) === JSON.stringify(['amt','depth','smooth','sparkle','speed','v']),
-  JSON.stringify(vtBuild.defKeys));
+check('调参页只剩灵敏度/触发阈值两个旋钮 + 通道状态',
+  vtBuild.knobs === 2 && vtBuild.hasChan && vtBuild.hasLive, JSON.stringify(vtBuild));
+check('调参表 v3 含 sens/thr，呈现型参数仍保留在数据里',
+  vtBuild.defKeys.indexOf('sens') >= 0 && vtBuild.defKeys.indexOf('thr') >= 0 &&
+  vtBuild.defKeys.indexOf('amt') >= 0, JSON.stringify(vtBuild.defKeys));
 
 const vtExport = w.eval(`(() => {
   const p = JSON.parse(VfxTune.exportJson());
   return {kind: p.kind, ver: p.ver, keys: Object.keys(p.tune).sort(), hasSample: !!p.sample};
 })()`);
-check('导出的预设是 v2 结构（五旋钮 + 现场快照）',
-  vtExport.kind === 'vfx-tune' && vtExport.ver === 2 && vtExport.hasSample &&
+check('导出的预设是 v3 结构（含现场快照）',
+  vtExport.kind === 'vfx-tune' && vtExport.ver === 3 && vtExport.hasSample &&
   vtExport.keys.indexOf('amt') >= 0 && vtExport.keys.indexOf('depth') >= 0, JSON.stringify(vtExport));
 
 const vtImport = w.eval(`(() => {
@@ -404,12 +415,12 @@ check('导入预设后写入配置并生效',
   JSON.stringify(vtImport));
 
 const vtInput = w.eval(`(() => {
-  const el = document.querySelector('#vfx-tab-tune input[data-knob="sparkle"]');
-  el.value = '1.35';
+  const el = document.querySelector('#vfx-tab-tune input[data-knob="sens"]');
+  el.value = '2.1';
   el.dispatchEvent(new Event('input', {bubbles: true}));
-  return CoverFx.options().tune.sparkle;
+  return CoverFx.options().tune.sens;
 })()`);
-check('旋钮拖动直接落盘', Math.abs(vtInput - 1.35) < 1e-6, String(vtInput));
+check('旋钮拖动直接落盘', Math.abs(vtInput - 2.1) < 1e-6, String(vtInput));
 
 const vtReset = w.eval(`(() => {
   VfxTune.applyPreset('std');
@@ -432,8 +443,8 @@ const senseGone = w.eval(`(() => {
   VfxPanel.showTab('tune');
   return {hasSense: !!document.getElementById('vt-sense'), knobs: document.querySelectorAll('#vt-knobs input[data-knob]').length};
 })()`);
-check('v2 去掉"灵敏度拉满"这类隐参数按钮（只留五个旋钮）',
-  senseGone.hasSense === false && senseGone.knobs === 5, JSON.stringify(senseGone));
+check('灵敏度现在是正式参数（不再有隐式"拉满"按钮）',
+  senseGone.hasSense === false && senseGone.knobs === 2, JSON.stringify(senseGone));
 
 /* ---------- 0.7.14 AAudio 输出端计量 ---------- */
 const aaTap = w.eval(`(() => {

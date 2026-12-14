@@ -1,23 +1,20 @@
-/* VfxTune v2 — 自发光调参台
+/* VfxTune v3 — 「调参 / 状态」页（0.7.18）
  *
- * v1 把 18 个分析系数 + 5×6 权重全摊在面板上，结果是"看不懂就调不动"。
- * v2 只留四个能靠耳朵判断的旋钮，分析侧全部改成自适应（AGC 归一 + 相对上升触发）。
- *
- *   amt     强度      整体亮多少
- *   speed   速度      漂移快慢
- *   sparkle 闪烁      细闪/高光抖动幅度
- *   depth   起伏      跟随音乐的深浅（0 = 恒定）
- *   smooth  平滑      越小越跟手，越大越稳
+ * 全自动化之后，"调呈现"没有意义了：亮度/速度/闪烁本来就该由电平决定。
+ * 所以这一页只留两件事：
+ *   1) 观察：通道状态、频段、E、拍点、实际绘制值、画面变化量；
+ *   2) 两个真正影响"跟得紧不紧"的高级系数：灵敏度 sens、触发阈值 thr。
+ * 呈现型的 5 个旋钮挪回「效果 → 主体自发光」，且只在关闭「跟随节奏」时出现。
+ * 诊断信息也并进这一页（折叠），不再单独占一个标签。
  */
 (function (root) {
   'use strict';
 
   var KNOBS = [
-    {k: 'amt', label: '强度', min: 0.2, max: 2.4, step: 0.05, desc: '整体亮度。觉得"看不出来"先动这个。'},
-    {k: 'speed', label: '速度', min: 0.3, max: 2.4, step: 0.05, desc: '光斑漂移/呼吸的快慢。'},
-    {k: 'sparkle', label: '闪烁', min: 0.2, max: 2.4, step: 0.05, desc: '细闪与高光抖动的幅度。'},
-    {k: 'depth', label: '起伏', min: 0, max: 2.0, step: 0.05, desc: '跟随音乐的深浅。0 = 恒定光晕，1 = 正常，2 = 夸张。'},
-    {k: 'smooth', label: '平滑', min: 0, max: 1.0, step: 0.05, desc: '越小越跟手，越大越稳。'}
+    {k: 'sens', label: '灵敏度', min: 0.2, max: 3.0, step: 0.05,
+     desc: '音频起伏被放大的倍数，只作用于"被驱动的那部分"，不抬高底光。1=原始，2=明显，3=夸张。'},
+    {k: 'thr', label: '触发阈值', min: 0.004, max: 0.08, step: 0.002,
+     desc: '拍点判定要高出底噪多少才算一拍。越小越灵敏（容易连击），越大只吃重拍。'}
   ];
 
   var host = null, built = false, timer = 0, tune = null;
@@ -184,7 +181,7 @@
     var opt = (root.CoverFx && CoverFx.options) ? CoverFx.options() : {};
     var a = autoInfo() || {};
     var pack = {
-      app: 'Audio-CPM', kind: 'vfx-tune', ver: 2,
+      app: 'Audio-CPM', kind: 'vfx-tune', ver: 3,
       createdAt: new Date().toISOString(),
       shim: opt.shim || null,
       tune: current(),
@@ -232,7 +229,10 @@
 
     var kn = document.createElement('div');
     kn.className = 'vt-sec';
-    kn.innerHTML = '<b>五个旋钮</b><div id="vt-knobs" class="vt-knobs"></div>';
+    kn.innerHTML = '<details class="vt-adv"><summary>高级（灵敏度 / 触发阈值）</summary>' +
+      '<div id="vt-knobs" class="vt-knobs"></div>' +
+      '<div class="vt-hint">这两个直接改分析侧：灵敏度乘在"被音频驱动的那部分"上；' +
+      '触发阈值决定多大的抬升才算一拍。改完立刻生效，不用重开面板。</div></details>';
     el.appendChild(kn);
 
     var tools = document.createElement('div');
@@ -251,12 +251,28 @@
       '<button type="button" class="small" id="vt-copy">复制</button>' +
       '<button type="button" class="small" id="vt-import">导入</button></div>' +
       '<div class="vt-hint" id="vt-obs">切歌和拖进度会自动做 350ms 过渡，不会再"闪一下"。</div>' +
+      '<details class="vt-adv" id="vt-diag-box"><summary>诊断信息（场景 / seed / 生效层）</summary>' +
+      '<pre class="vfx-diag" id="vt-diag">展开时刷新</pre>' +
+      '<button type="button" class="small" id="vt-diag-copy">复制诊断</button></details>' +
       '<textarea id="vt-json" class="vt-json" spellcheck="false" placeholder="导出后复制发我；也可把预设 JSON 粘进来点导入"></textarea>';
     el.appendChild(tools);
 
     paintKnobs(); paintMeters();
 
     $('vt-reset').onclick = function () { tune = defaults(); apply(); paintKnobs(); };
+    var dbox = $('vt-diag-box');
+    if (dbox) dbox.addEventListener('toggle', function () {
+      if (!dbox.open) return;
+      var pre = $('vt-diag');
+      if (pre) pre.textContent = (root.VfxPanel && VfxPanel.diagText) ? VfxPanel.diagText() : '—';
+    });
+    var dcopy = $('vt-diag-copy');
+    if (dcopy) dcopy.onclick = function () {
+      var pre = $('vt-diag');
+      try { navigator.clipboard.writeText(pre ? pre.textContent : ''); } catch (_) {}
+      dcopy.textContent = '已复制';
+      setTimeout(function () { dcopy.textContent = '复制诊断'; }, 1400);
+    };
     $('vt-pulse').onclick = function () {
       var n = (root.CoverFx && CoverFx.pulse) ? CoverFx.pulse(4) : 0;
       var o = $('vt-obs');

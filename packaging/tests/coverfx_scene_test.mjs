@@ -818,9 +818,9 @@ const tuneChk = await p.evaluate(() => {
   if (!T) return {has: false};
   return {has: true, keys: Object.keys(T).sort(), amt: T.amt};
 });
-check('调参表 v2 只有五个旋钮', tuneChk.has &&
-  JSON.stringify(tuneChk.keys) === JSON.stringify(['amt','depth','smooth','sparkle','speed','v']),
-  JSON.stringify(tuneChk));
+check('调参表 v3 含 sens/thr（呈现型参数保留）', tuneChk.has &&
+  tuneChk.keys.indexOf('sens') >= 0 && tuneChk.keys.indexOf('thr') >= 0 &&
+  tuneChk.keys.indexOf('amt') >= 0, JSON.stringify(tuneChk));
 
 /* 关键回归：电平被压平的音乐也要跑满量程（这是"正常播放没变化"的根因） */
 const dyn = await p.evaluate(async () => {
@@ -907,6 +907,32 @@ const pulseOK = await p.evaluate(async () => {
 });
 check('实际绘制值对外可见（_vis）', pulseOK.hasVis === true, JSON.stringify(pulseOK));
 check('试打一拍能顶起冲击（不依赖音频通道）', pulseOK.after > 0.3, JSON.stringify(pulseOK));
+
+/* 0.7.18：声谱一展开就"疯狂闪"——高频轮询把噪声当鼓点。
+ * 分析侧必须按音频帧时间（A.dt）算，且带最小间隔保护；60Hz 轮询 + 3% 抖动不能连击。 */
+const pollUI = await p.evaluate(async () => {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 720;
+  const sc = {v: '1.5', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.6}, bindings: {shimmer: '0.6'}}]};
+  const R = new Scene2D(cv);
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 5});
+  let t = 0, beats = 0, prev = 0, amts = [];
+  // 60Hz 轮询、只给 3% 噪声、无真实鼓点
+  for (let i = 0; i < 120; i++) {
+    t += 1 / 60;
+    const j = 0.60 * (1 + 0.03 * Math.sin(i * 2.7));
+    R.setAudio({bass: j, mid: j, high: j, onset: 0, dt: 1 / 60});
+    R.drawAt(t);
+    if (R._auto.beat > 0.5 && prev <= 0.5) beats++;
+    prev = R._auto.beat;
+    if (i > 30) amts.push(R._auto.drive.amt);   // 跳过启动窗口
+  }
+  return {beats, amtRange: Math.max(...amts) - Math.min(...amts)};
+});
+check('60Hz 高频轮询下不会连击（声谱展开不再乱闪）', pollUI.beats <= 3, JSON.stringify(pollUI));
+check('无真实鼓点时幅度不起伏（噪声不被放大）', pollUI.amtRange < 0.25, JSON.stringify(pollUI));
 
 await b.close();
 srv.close();
