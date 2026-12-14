@@ -421,6 +421,35 @@ await sleep(80);
 check('预设档位能覆盖回出厂范围', Math.abs(vtReset.amtMin - 0.34) < 0.02 && Math.abs(vtReset.amtMax - 1.46) < 0.02,
   JSON.stringify(vtReset));
 
+
+/* ---------- 0.7.13 通道诊断 ---------- */
+const tapShape = w.eval(`(() => {
+  const d = CoverFx.tapDiag();
+  return {has: !!d, keys: Object.keys(d), alive: d.alive, src: d.src, hasRaw: !!(d.raw && 'bass' in d.raw)};
+})()`);
+check('暴露原始通道诊断（不依赖渲染器）',
+  tapShape.has && tapShape.hasRaw && 'alive' in tapShape && 'src' in tapShape, JSON.stringify(tapShape));
+
+const sense = w.eval(`(() => {
+  VfxPanel.showTab('tune');
+  document.getElementById('vt-sense').click();
+  const t = CoverFx.options().tune;
+  return {floor: t.in.peakFloor, trig: t.in.trigRatio, flux: t.in.fluxGain, gain: t.vis.gain};
+})()`);
+await sleep(100);
+check('灵敏度拉满把输入侧推到最灵敏且抬高总增益',
+  Math.abs(sense.floor - 0.04) < 1e-6 && Math.abs(sense.trig - 0.10) < 1e-6 &&
+  Math.abs(sense.flux - 2.0) < 1e-6 && Math.abs(sense.gain - 2.0) < 1e-6, JSON.stringify(sense));
+
+const senseOff = w.eval(`(() => {
+  document.getElementById('vt-sense-off').click();
+  const t = CoverFx.options().tune;
+  return {floor: t.in.peakFloor, gain: t.vis.gain};
+})()`);
+await sleep(100);
+check('可一键恢复出厂灵敏度', Math.abs(senseOff.floor - 0.22) < 1e-6 && Math.abs(senseOff.gain - 1.0) < 1e-6,
+  JSON.stringify(senseOff));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');

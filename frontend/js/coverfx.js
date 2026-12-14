@@ -186,13 +186,16 @@ const CoverFx = (() => {
   /* 音频特征：优先原生桥（本地播放），其次 WebAudio analyser（WebDAV），都没有则 0 */
   function audioTap() {
     const out = {bass: 0, mid: 0, high: 0, onset: 0};
+    const tdiag = (st.tap = st.tap || {n: 0, at: 0, src: 'none', raw: out, seq: -1, seqMove: 0, bandsN: 0, bandsSum: 0, err: null, native: false, zero: 0});
     try {
       const nat = (typeof window.AudioCpmNative === 'object' && window.AudioCpmNative
                   && typeof window.AudioCpmNative.spectrum === 'function');
       if (nat) {
         const r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
         let bands = r && r.ok !== false && r.bands;
+        tdiag.native = true;
         if (bands && bands.length) {
+          tdiag.bandsN = bands.length;
           // HiFi/AAudio 直出时 bands 可能是全 0（音频没过 ExoPlayer 的 processor），
           // 用 bars/linbars 顶上，别让光场彻底失去音频响应
           let sum = 0;
@@ -224,6 +227,7 @@ const CoverFx = (() => {
           out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
           st.lastLow = low;
           st.audioSrc = 'native';
+          stampTap(tdiag, out, 'native', bands);
           return out;
         }
       }
@@ -247,10 +251,40 @@ const CoverFx = (() => {
         out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
         st.lastLow = low;
         st.audioSrc = 'webaudio';
+        stampTap(tdiag, out, 'webaudio', null);
         return out;
       }
-    } catch (_) {}
+    } catch (e) { tdiag.err = String(e && e.message || e).slice(0, 80); }
+    stampTap(tdiag, out, 'none', null);
     return out;
+  }
+
+  // 把这一帧的原始读数记下来：面板靠它判断"通道通不通"，不依赖渲染器在不在跑
+  function stampTap(d, out, src, bands) {
+    d.n++;
+    d.at = Date.now();
+    d.src = src;
+    d.raw = {bass: out.bass, mid: out.mid, high: out.high, onset: out.onset};
+    if (bands) {
+      var sum = 0;
+      for (var i = 0; i < bands.length; i++) sum += Math.abs(bands[i] || 0);
+      d.bandsSum = sum;
+      if (sum < 0.004) d.zero++;
+    }
+  }
+
+  function tapDiag() {
+    var d = st.tap || null;
+    if (!d) return {alive: false, n: 0, src: 'none', raw: {bass: 0, mid: 0, high: 0, onset: 0}, age: -1,
+                    renderer: !!st.renderer, playing: !!st.playing, native: false, zeroRatio: 0};
+    return {
+      n: d.n, src: d.src, raw: d.raw, age: d.at ? (Date.now() - d.at) : -1,
+      alive: !!(d.at && Date.now() - d.at < 600 && d.n > 2),
+      renderer: !!st.renderer, playing: !!st.playing, native: !!d.native,
+      bandsN: d.bandsN, bandsSum: +(d.bandsSum || 0).toFixed(4),
+      zeroRatio: d.n ? +(d.zero / d.n).toFixed(2) : 0,
+      err: d.err || null, seq: (typeof d.seq === 'number' ? d.seq : -1)
+    };
   }
 
   function startAudio(stop) {
@@ -613,7 +647,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, setFx, setShimParams, setTune, stats, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

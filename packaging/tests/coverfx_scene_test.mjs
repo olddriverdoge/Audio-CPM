@@ -811,6 +811,17 @@ check('打光保留色系（点亮的同时不把画面洗成灰白）',
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 
+/* 0.7.13：调参表结构（输入侧 18 项 + 外观 5 项 + 输出 5 组） */
+const tuneChk = await p.evaluate(() => {
+  const T = window.Scene2D && Scene2D.tuneDefaults;
+  if (!T) return {has: false};
+  return {has: true, inN: Object.keys(T.in).length, visN: Object.keys(T.vis).length,
+          outN: Object.keys(T.out).length,
+          amt: T.out.amt.min + '-' + T.out.amt.max, gain: T.vis.gain};
+});
+check('调参表含完整输入/外观/输出三组系数', tuneChk.has && tuneChk.inN >= 18 && tuneChk.visN === 5 && tuneChk.outN === 5,
+  JSON.stringify(tuneChk));
+
 await b.close();
 srv.close();
 const okN = results.filter(r => r[0]).length;

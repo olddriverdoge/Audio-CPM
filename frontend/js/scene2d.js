@@ -998,7 +998,9 @@
     var dynT = (T.dynLevel * (A.level || 0) + T.dynBass * (A.bass || 0) + T.dynOnset * (A.onset || 0)) / wsum;
     this._dyn = (this._dyn === undefined) ? dynT : this._dyn + (dynT - this._dyn) * T.dynSmooth;
     this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0,
-                  dyn: Math.max(0, Math.min(1, this._dyn))};
+                  dyn: Math.max(0, Math.min(1, this._dyn)),
+                  raw: {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0,
+                        onset: A.onset || 0, level: A.level || 0}};
     this._auto.drive = this._autoDrive();
   };
 

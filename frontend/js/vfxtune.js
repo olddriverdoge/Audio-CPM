@@ -75,9 +75,17 @@
   /* ---------- 现场读数 ---------- */
   function meters() {
     var c = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
-    var a = (c && c.auto) || {};
+    var a = (c && c.auto) || null;
+    var d = tapInfo && tapInfo();
+    var raw = (d && d.raw) || (a && a.raw) || {};
+    if (!a) {
+      // 渲染器没建（还没开始播/封面还没加载）：拿原始信号换算一个粗略响度，
+      // 至少能看出"音频到底有没有进来"，而不是四条全 0 让人误判成参数不灵
+      var lvl = Math.max((raw.bass || 0) * 0.95, raw.mid || 0, (raw.high || 0) * 0.8, (raw.onset || 0) * 0.55);
+      return {dyn: lvl, flux: 0, beat: raw.onset || 0, bpm: 0, drive: null};
+    }
     return {
-      bass: 0, mid: 0, high: 0, onset: 0,
+      bass: raw.bass || 0, mid: raw.mid || 0, high: raw.high || 0, onset: raw.onset || 0,
       dyn: a.dyn || 0, flux: a.flux || 0, beat: a.beat || 0, bpm: a.bpm || 0,
       drive: a.drive || null
     };
@@ -91,7 +99,53 @@
     return w;
   }
 
+  function tapInfo() {
+    if (!(root.CoverFx && CoverFx.tapDiag)) return null;
+    try { return CoverFx.tapDiag(); } catch (_) { return null; }
+  }
+
+  function paintChan() {
+    var box = $('vt-chan');
+    if (!box) return;
+    var d = tapInfo();
+    var m = meters();
+    var raw = (d && d.raw) || {};
+    // 原始四条：直接来自 audioTap，不经过 _analyze，用来判断"通道通不通"
+    var rb = $('vt-raw');
+    if (rb) {
+      rb.innerHTML = '';
+      rb.appendChild(bar('B 低频', raw.bass || 0, '#ffcf6a'));
+      rb.appendChild(bar('M 中频', raw.mid || 0, '#7fe3b0'));
+      rb.appendChild(bar('H 高频', raw.high || 0, '#7fd4ff'));
+      rb.appendChild(bar('O 起音', raw.onset || 0, '#ff8fb0'));
+    }
+    var txt = '', cls = 'vt-chan';
+    if (!d || !d.n) {
+      txt = '✗ 一帧都没采到：VFX 没在跑，或音频 tap 没启动（先播一首歌，再打开 VFX）';
+      cls += ' bad';
+    } else if (!d.alive) {
+      txt = '✗ 采样已停 ' + (d.age > 0 ? (d.age / 1000).toFixed(1) + 's' : '') +
+            '（播放暂停，或后台服务被系统回收）· 累计 ' + d.n + ' 帧';
+      cls += ' bad';
+    } else if (d.src === 'none') {
+      txt = '✗ 原生桥没返回数据：AudioCpmNative.spectrum 不可用或报错' + (d.err ? '（' + d.err + '）' : '');
+      cls += ' bad';
+    } else if (d.zeroRatio > 0.9) {
+      txt = '✗ bands/linbars/bars 全为 0（占 ' + Math.round(d.zeroRatio * 100) + '%）：直出时频谱处理器没接上，' +
+            '这就是"读数一动不动"的原因';
+      cls += ' bad';
+    } else {
+      txt = '✓ 通道在采：' + d.src + ' · ' + d.n + ' 帧 · ' + (d.age >= 0 ? d.age + 'ms 前' : '') +
+            ' · Σbands ' + d.bandsSum + ' · 渲染器' + (d.renderer ? '在跑' : '未建');
+      if (!d.renderer) cls += ' warn';
+    }
+    if (m.bpm > 0) txt += ' · BPM ' + m.bpm.toFixed(0);
+    box.className = cls;
+    box.textContent = txt;
+  }
+
   function paintMeters() {
+    paintChan();
     var m = meters();
     var box = $('vt-meters');
     if (!box) return;
@@ -302,9 +356,19 @@
     host = el; built = true;
     el.innerHTML = '';
 
+    var ch = document.createElement('div');
+    ch.className = 'vt-sec';
+    ch.innerHTML = '<b>通道状态</b><div id="vt-chan" class="vt-chan">读取中…</div>' +
+      '<div id="vt-raw" class="vt-meters"></div>' +
+      '<div class="vt-tools">' +
+      '<button type="button" class="small" id="vt-sense">灵敏度拉满（测通道）</button>' +
+      '<button type="button" class="small" id="vt-sense-off">恢复正常</button></div>' +
+      '<div class="vt-hint">上面四条是**原始**读数（未经过任何换算）。原始不动 = 通道没通，调下面任何系数都没用。</div>';
+    el.appendChild(ch);
+
     var m = document.createElement('div');
     m.className = 'vt-sec';
-    m.innerHTML = '<b>现场读数</b><div id="vt-meters" class="vt-meters"></div>' +
+    m.innerHTML = '<b>派生特征 + 生效值</b><div id="vt-meters" class="vt-meters"></div>' +
       '<div class="vt-hint">先播一段副歌，看这四个条是否在动；不动就是音频链路没进来。</div>';
     el.appendChild(m);
 
@@ -339,6 +403,18 @@
 
     paintInputs(); paintOutputs(); paintMeters();
 
+    $('vt-sense').onclick = function () {
+      tune = current();
+      Object.assign(tune.in, {peakFloor: 0.04, trigRatio: 0.10, minGap: 0.08, peakDecay: 0.95,
+        fluxGain: 2.00, fluxSmooth: 0.60, dynSmooth: 0.50, beatSmooth: 0.90, beatDecay: 1.20});
+      tune.vis.gain = 2.0;
+      apply(); paintInputs();
+      var o = $('vt-obs'); if (o) o.textContent = '灵敏度已拉满：原始读数仍在 0 就说明通道没通，与系数无关';
+    };
+    $('vt-sense-off').onclick = function () {
+      tune = defaults(); apply(); paintInputs(); paintOutputs();
+      var o = $('vt-obs'); if (o) o.textContent = '已恢复正常参数';
+    };
     $('vt-obs-btn').onclick = startObserve;
     $('vt-reset').onclick = function () { tune = defaults(); apply(); paintInputs(); paintOutputs(); };
     $('vt-export').onclick = exportJson;
@@ -356,7 +432,7 @@
 
   root.VfxTune = {
     build: build, exportJson: exportJson, importJson: importJson,
-    get tune() { return current(); },
+    tapInfo: tapInfo, get tune() { return current(); },
     set tune(t) { tune = t; if (root.CoverFx && CoverFx.setTune) CoverFx.setTune(t); },
     defaults: defaults, startObserve: startObserve, finishObserve: finishObserve,
     applyPreset: applyPreset
