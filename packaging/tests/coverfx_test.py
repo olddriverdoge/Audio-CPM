@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import shutil
+import pathlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TMP = tempfile.mkdtemp(prefix='ac2fx_')
@@ -196,6 +197,31 @@ try:
     check('bloom 有整套 recipe', len(RECIPES.get('bloom') or []) >= 3)
     check('bloom 元素池足够多', len(POOL.get('bloom') or []) >= 6,
           str(len(POOL.get('bloom') or [])))
+
+    # ---- 0.7.19 电平通道解耦 ----
+    root = pathlib.Path(__file__).resolve().parents[2]
+    bridge = (root / 'packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/AudioCpmBridge.java').read_text(encoding='utf-8')
+    mainact = (root / 'packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/MainActivity.java').read_text(encoding='utf-8')
+    floatsvc = (root / 'packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/FloatingPlayService.java').read_text(encoding='utf-8')
+    covfx = (root / 'frontend/js/coverfx.js').read_text(encoding='utf-8')
+    scn = (root / 'frontend/js/scene2d.js').read_text(encoding='utf-8')
+    sink = (root / 'packaging/android/app/src/main/cpp/aaudio_sink.cpp').read_text(encoding='utf-8')
+
+    check('原生桥提供独立 meter()（不经过 spectrum 的 seq 缓存）',
+          'public static String meter()' in bridge and 'AaudioAudioSink.meterFrames()' in bridge)
+    check('两个 WebView 都暴露 meter() 给 JS',
+          mainact.count('public String meter()') >= 1 and floatsvc.count('public String meter()') >= 1)
+    # JS 里 meter() 必须排在 spectrum() 之前
+    i_meter = covfx.find("AudioCpmNative.meter === 'function'")
+    i_spec = covfx.find("AudioCpmNative.spectrum() || '{}'")
+    check('封面电平优先 meter()，spectrum() 只作回落', 0 <= i_meter < i_spec,
+          'meter@%d spec@%d' % (i_meter, i_spec))
+    check('电平衰减按秒（τ=0.10s），不随缓冲区大小变化',
+          'kDecay' in sink and '/ 0.10f' in sink)
+    check('分析步进按墙钟累计（调用次数不影响节奏）',
+          'Scene2D.setClock = function' in scn and '_analyzeStep' in scn and 'if (acc < 0.025)' in scn)
+    check('归一化窗口按时间淘汰（不是按帧数）',
+          "HT.shift(); BE.shift()" in scn and 'WIN * 1000' in scn)
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)

@@ -202,7 +202,17 @@ const CoverFx = (() => {
       const nat = (typeof window.AudioCpmNative === 'object' && window.AudioCpmNative
                   && typeof window.AudioCpmNative.spectrum === 'function');
       if (nat) {
-        const r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
+        /* 电平走 meter()：只读输出端 atomics，永远新鲜。
+         * spectrum() 的 JSON 按 seq 缓存，而"没展开声谱 → 分析不跑 → seq 不涨 → 缓存永不失效"，
+         * 封面就会拿到冻结的 meter —— 这正是"收起声谱就迟钝、展开就狂闪"的根。 */
+        let r, via = 'spectrum';
+        if (typeof window.AudioCpmNative.meter === 'function') {
+          try { r = JSON.parse(window.AudioCpmNative.meter() || '{}'); } catch (_) { r = null; }
+          if (r && r.ok === false) r = null;
+          if (r) via = 'meter';
+        }
+        if (!r) r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
+        tdiag.via = via;
         // ---- 输出端计量优先：AAudio 直出/offload 时 ExoPlayer 的 AudioProcessor 可能整段不跑，
         // bands 会一直是 0（"读不动"的根因）。meter 是 nativeWrite 里对真实 PCM 的统计，
         // 只要耳朵有声音，它就一定在动。
@@ -248,6 +258,13 @@ const CoverFx = (() => {
           return out;
         }
         let bands = r && r.ok !== false && r.bands;
+        // 只有"没有电平链"的场景（ExoPlayer 网页播放）才需要真去取频段
+        if (!bands && typeof window.AudioCpmNative.spectrum === 'function') {
+          try {
+            const rs = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
+            if (rs && rs.bands) { bands = rs.bands; r.bars = rs.bars; r.linbars = rs.linbars; r.seq = rs.seq; }
+          } catch (_) {}
+        }
         tdiag.native = true;
         if (bands && bands.length) {
           tdiag.bandsN = bands.length;
@@ -343,7 +360,7 @@ const CoverFx = (() => {
       bandsN: d.bandsN, bandsSum: +(d.bandsSum || 0).toFixed(4),
       zeroRatio: d.n ? +(d.zero / d.n).toFixed(2) : 0,
       err: d.err || null, seq: (typeof d.seq === 'number' ? d.seq : -1),
-      sink: d.sink || '', meterFrames: (typeof d.meterFrames === 'number' ? d.meterFrames : -1),
+      sink: d.sink || '', via: d.via || '', meterFrames: (typeof d.meterFrames === 'number' ? d.meterFrames : -1),
       meter: d.meter || null
     };
   }

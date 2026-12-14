@@ -311,9 +311,14 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
         }
         if (n > 0) {
             const float rms = (float)std::sqrt(sum2 / n);
-            auto decay = [](std::atomic<float> &slot, float v) {
-                float prev = slot.load(std::memory_order_relaxed) * 0.80f;
-                slot.store(std::max(v, prev), std::memory_order_relaxed);
+            // 峰值跟随按**秒**衰减（τ=0.10s），不按"每次 write 调用"。
+            // 原来固定 ×0.80/次：缓冲区一换（播放器 chunk 大小、是否开频谱、
+            // 是否 offload）衰减速度就跟着变，同一个鼓点在封面上的观感完全不同。
+            const float secs = (float)frames / (float)std::max(1, s->sampleRate);
+            const float kDecay = std::exp(-secs / 0.10f);
+            auto decay = [kDecay](std::atomic<float> &slot, float v) {
+                float prev = slot.load(std::memory_order_relaxed) * kDecay;
+                slot.store(v > prev ? v : prev, std::memory_order_relaxed);
             };
             decay(s->mRms, std::min(1.0f, rms));
             decay(s->mPeak, std::min(1.0f, pk));

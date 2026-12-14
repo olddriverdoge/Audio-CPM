@@ -908,6 +908,18 @@
     });
     return o;
   }
+  /* 分析步进用的时钟。默认墙钟；测试里可注入，便于"同一段音乐、不同轮询频率"
+   * 跑出可比较的曲线（声谱展开 = 60Hz + 48ms 两套节拍同时问）。 */
+  var _nowMs = function () {
+    return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  };
+  Scene2D.setClock = function (fn) {
+    _nowMs = (typeof fn === 'function') ? fn : function () {
+      return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    };
+  };
+  Scene2D.nowMs = function () { return _nowMs(); };
+
   Scene2D.tuneDefaults = cloneTune(TUNE);
 
   Scene2D.prototype.setAudio = function (a) {
@@ -918,9 +930,22 @@
     // onset 做"峰保持 + 慢衰减"：音频 tap 只有 15~20Hz，拍点有时只有一两帧，
     // 直接赋值会被下一帧的 0 冲掉，节奏分析就永远看不到拍。
     var on = Math.max(0, Math.min(1, a.onset || 0));
-    var kept = (this.audio.onset || 0) * 0.80;
+    // 峰保持的衰减也按秒：否则声谱展开（高频轮询）时"保持"会被迅速抽干，
+    // 拍点的痕迹反而变短——同一首歌的观感取决于哪个面板开着。
+    var nowS = _nowMs();
+    var dS = this._sWallMs ? (nowS - this._sWallMs) / 1000 : 0.048;
+    this._sWallMs = nowS;
+    if (!(dS > 0)) dS = 0.048;
+    var kept = (this.audio.onset || 0) * Math.pow(0.5, Math.min(0.3, dS) / 0.149);
     this.audio.onset = Math.max(on, kept < 0.04 ? 0 : kept);
     this.audio.level = Math.max(this.audio.bass * 0.95, this.audio.mid, this.audio.high * 0.8, on * 0.55);
+    // 峰值保持到下一次分析步进为止：分析按 33Hz 步进，音频可能以 200Hz 送来，
+    // 不保持就会"谁采到算谁"，同一首歌的幅度随轮询频率上下飘 20%+。
+    var H = this._held || (this._held = {bass: 0, mid: 0, high: 0, onset: 0});
+    H.bass = Math.max(H.bass, this.audio.bass);
+    H.mid = Math.max(H.mid, this.audio.mid);
+    H.high = Math.max(H.high, this.audio.high);
+    H.onset = Math.max(H.onset, on);
     this._analyze();
   };
 
@@ -946,29 +971,44 @@
    * 之前的实现用 3s 分位数归一：音乐被压平时 p15≈p85，E 会一直贴着 0，
    * 于是"滑块有用、音乐没用"。这里换成相对平均值的抬升量，天然有起伏。
    */
+  /* 定步长积分：分析永远按 1/30 秒一步推进，跟"每秒被问几次"无关。
+   * 声谱面板展开时它以 60Hz 调桥，主循环 48ms 定时器还会被 CPU 挤得抖，
+   * 旧实现"来一次算一次"（每帧 64 帧窗口 + 每帧固定平滑系数）导致
+   * 展开声谱 → 窗口缩水、E 被铺满 → 疯狂闪；收起 → 回到慢节奏。
+   * 现在多问几次只是把时间攒起来，1Hz 和 120Hz 问出来的曲线是同一条。 */
   Scene2D.prototype._analyze = function () {
-    var A = this.audio, T = this.tune || TUNE;
-    var now = this.t || 0;
-    // dt 以音频侧为准（AAudio 写出的帧数换算），这样 48ms 定时器和 60Hz 声谱 rAF
-    // 谁先来问都不影响时间基准——之前声谱一展开就"疯狂闪"，就是两套节拍打架。
-    var dt = Number(A.dt);
-    if (!(dt > 0.004) || dt > 0.4) {
-      dt = this._aLast ? (now - this._aLast) : 0.048;
-      if (!(dt > 0.004) || dt > 0.4) dt = 0.048;
-    }
-    // 同一次音频帧被重复问（< 12ms）时直接跳过重算，避免把噪声当拍点
-    if (this._aWall && (performance.now ? performance.now() : Date.now()) - this._aWall < 12 &&
-        this._auto && A.dt) {
-      return;
-    }
-    this._aWall = performance.now ? performance.now() : Date.now();
-    this._aLast = now;
+    var nowMs0 = _nowMs();
+    var dtRaw = this._aWallMs ? (nowMs0 - this._aWallMs) / 1000 : 0.048;
+    this._aWallMs = nowMs0;
+    if (!(isFinite(dtRaw) && dtRaw > 0)) dtRaw = 0.048;
+    var acc = (this._aAcc || 0) + Math.min(0.5, dtRaw);
+    if (acc < 0.025) { this._aAcc = acc; return; }      // 最快 40Hz，再密就攒着
+    var dt = Math.min(0.15, acc);                        // 步长取"真实经过时间"
+    this._aAcc = 0;
+    this._analyzeStep(dt);
+  };
 
-    // ---- 每频段归一：除以 2.5s 中位数（不是最大值）----
-    // 用中位数归一，底噪≈1.0，鼓点≈1.1~1.3，才有"抬起来"的余量；
-    // 用"近期最大"归一的话，鼓点自己就成了参照，之后每个鼓点都正好等于 1.0，永远不触发。
+  Scene2D.prototype._analyzeStep = function (dt) {
+    var A = this.audio, T = this.tune || TUNE;
+    var nowMs = _nowMs();
+    var now = this.t || 0;
+
+    /* ---- 步进时钟：只认墙钟的真实经过时间，与"被谁、多久问一次"彻底解耦 ----
+     * 声谱面板展开时它以 60Hz 直接调 Java 桥，主循环的 48ms 定时器在 CPU 挤占下还会抖。
+     * 旧实现"来一次算一次"（每帧 64 帧窗口 + 每帧固定平滑系数），于是谁问得勤谁决定节奏：
+     * 展开声谱 → 窗口缩水到 0.7s、E 被铺满 → 疯狂闪；收起 → 回到慢节奏。
+     * 现在按累计时间步进，多出来的调用先攒着，1Hz 和 120Hz 问出来的结果完全一致。 */
+    /* ---- 每频段归一：除以 2.6 秒（真实时间）中位数 ----
+     * 用中位数而不是最大值：底噪≈1.0、鼓点≈1.1~1.3，才有"抬起来"的余量；
+     * 用"近期最大"的话鼓点自己成了参照，之后每个鼓点都正好 1.0，永远不触发。 */
+    var WIN = 2.6;
     var HB = this._bh || (this._bh = {bass: [], mid: [], high: []});
-    var raw = {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0};
+    var HT = this._bhT || (this._bhT = []);
+    var BE = this._rbE || (this._rbE = []);
+    var H = this._held || (this._held = {bass: 0, mid: 0, high: 0, onset: 0});
+    var raw = {bass: Math.max(H.bass, A.bass || 0), mid: Math.max(H.mid, A.mid || 0),
+               high: Math.max(H.high, A.high || 0)};
+    H.bass = A.bass || 0; H.mid = A.mid || 0; H.high = A.high || 0; H.onset = 0;
     var med = function (arr, fb) {
       if (arr.length < 6) return fb;
       var c = arr.slice().sort(function (x, y) { return x - y; });
@@ -982,46 +1022,42 @@
       mid: raw.mid / Math.max(0.04, mb.mid),
       high: raw.high / Math.max(0.04, mb.high)
     };
-    ['bass', 'mid', 'high'].forEach(function (k) {
-      var a = HB[k];
-      a.push(raw[k]);
-      if (a.length > 64) a.shift();
-    });
     this._bn = bn;
     this._mb = mb;
 
     // ---- 即时能量（MilkDrop: beat = max(bass, mid, treb)）----
     var beatE = Math.max(bn.bass, bn.mid, bn.high);
-    var avg = this._avgE = (this._avgE === undefined) ? beatE : this._avgE + (beatE - this._avgE) * (1 - Math.pow(0.985, dt * 20));
+    var kAvg = 1 - Math.pow(0.5, dt / 3.3);
+    var avg = this._avgE = (this._avgE === undefined) ? beatE : this._avgE + (beatE - this._avgE) * kAvg;
 
-    // ---- 整体能量 E：2.5s 滑窗内的百分位（秩）----
-    // 为什么用秩而不是 (x-p15)/(p85-p15)：音乐被压平时 p15≈p85，
-    // 后者会永远得到 0；秩则把"任何微小的相对起伏"均匀铺满 0~1。
-    if (!this._rbuf) this._rbuf = [];
-    var rb = this._rbuf;
-    if (rb.length < 64) rb.push(beatE);
-    else { rb[this._ri % 64] = beatE; this._ri = (this._ri || 0) + 1; }
-    // E 用"相对底噪抬升多少"来定标：噪声（±3%）只给 0.1 左右，真实鼓点（≥15%）才接近 1。
-    // 之前用百分位（秩）会把 3% 的噪声也铺满 0~1 —— 声谱一展开就"疯狂闪"正是这么来的。
-    var medBE0 = 0, srt0 = rb.slice().sort(function (x, y) { return x - y; });
-    if (srt0.length) medBE0 = srt0[Math.floor(srt0.length * 0.5)];
-    var rel = beatE / Math.max(0.08, medBE0 || 1);
-    // 窗口没攒够时不做归一：否则前几帧会把"启动噪声"当成满幅起伏
-    var Eraw = rb.length < 12 ? 0 : Math.max(0, Math.min(1, (rel - 1) / 0.14));
-    var E = this._E === undefined ? Eraw : this._E + (Eraw - this._E) * 0.45;
+    // 窗内中位数（拍点基准 + E 的标定基准），同一份时间戳
+    var srt = BE.slice().sort(function (x, y) { return x - y; });
+    var medBE = srt.length ? srt[Math.floor(srt.length * 0.5)] : beatE;
+
+    /* ---- 整体能量 E：相对底噪抬升了多少 ----
+     * 噪声（±3%）只给 0.1 左右，真实鼓点（≥15%）才接近 1。
+     * 之前用百分位（秩）会把 3% 的噪声也铺满 0~1 —— 声谱一展开就"疯狂闪"正是这么来的。 */
+    var rel = beatE / Math.max(0.08, medBE || 1);
+    var warm = HT.length >= 8;                       // 窗口没攒够不做归一，否则启动噪声=满幅
+    var Eraw = warm ? Math.max(0, Math.min(1, (rel - 1) / 0.14)) : 0;
+    var kE = 1 - Math.pow(0.5, dt / 0.080);          // 平滑系数按秒，不按帧
+    var E = this._E === undefined ? Eraw : this._E + (Eraw - this._E) * kE;
     this._E = E;
 
+    // 窗口推进 + 按时间淘汰（不是按条数）
+    HB.bass.push(raw.bass); HB.mid.push(raw.mid); HB.high.push(raw.high);
+    BE.push(beatE); HT.push(nowMs);
+    while (HT.length && (nowMs - HT[0]) > WIN * 1000) {
+      HT.shift(); BE.shift(); HB.bass.shift(); HB.mid.shift(); HB.high.shift();
+    }
+
     // ---- 拍点：高出"中位数 + 动态余量"，带 120ms 不应期 ----
-    // 用中位数当基准而不是平均值：平均值会被鼓点一路推高，越听越不触发。
-    var srt = rb.slice().sort(function (x, y) { return x - y; });
-    var medBE = srt.length ? srt[Math.floor(srt.length * 0.5)] : beatE;
     var over = beatE - medBE;
     this._peak = Math.max(over, (this._peak === undefined ? 0.05 : this._peak) * Math.pow(0.72, dt * 20));
-    var margin = Math.max(T.thr === undefined ? 0.012 : T.thr, this._peak * 0.35);
-    // 同时要求"确实高于底噪 2%"，避免静音时把抖动当鼓点
+    var margin = Math.max(T.thr === undefined ? 0.012 : T.thr, this._peak * 0.35, over * 0.05);
     var isBeat = (over > margin) && (beatE > 1.02) && (!this._lastOn || now - this._lastOn > 0.12);
-    if (isBeat && (!this._lastOnW || (performance.now ? performance.now() : Date.now()) - this._lastOnW > 180)) {
-      this._lastOnW = performance.now ? performance.now() : Date.now();
+    if (isBeat && (!this._lastOnW || (nowMs - this._lastOnW) > 180)) {
+      this._lastOnW = nowMs;
       this._lastOn = now;
       this._beatT = now;
       this._beatV = Math.min(1, 0.55 + 2.2 * over);   // 越重的拍点弹得越高
@@ -1044,12 +1080,13 @@
 
     var fluxT = Math.min(1, Math.abs(E - (this._Eprev === undefined ? E : this._Eprev)) / Math.max(0.01, dt) * 0.25);
     this._Eprev = E;
-    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * 0.35;
+    var kF = 1 - Math.pow(0.5, dt / 0.11);
+    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * kF;
 
     this._dyn = E;
     this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0, dyn: E,
-                  E: E, lo: avg, hi: this._peak, bn: bn,
-                  raw: {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0,
+                  E: E, lo: avg, hi: this._peak, bn: bn, dt: dt,
+                  raw: {bass: raw.bass, mid: raw.mid, high: raw.high,
                         onset: A.onset || 0, level: A.level || 0}};
     this._auto.drive = this._autoDrive();
     this._auto.amax = this._amax = Math.max(this._amax || 0, this._auto.drive.amt);
@@ -1064,6 +1101,9 @@
     this._avgE = undefined; this._peak = undefined; this._beatV = 0.6;
     this._E = undefined; this._Eprev = undefined; this._bn = undefined;
     this._lastOn = 0; this._beatT = 0; this._silentSince = 0; this._riseMax = 0.05;
+    this._aAcc = 0; this._aWallMs = 0; this._sWallMs = 0;
+    this._bhT = []; this._rbE = []; this._lastOnW = 0;
+    this._held = {bass: 0, mid: 0, high: 0, onset: 0};
     this._amax = this._amin = undefined;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
   };

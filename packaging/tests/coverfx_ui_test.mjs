@@ -474,6 +474,46 @@ const exoTap = w.eval(`(() => {
 check('没有 AAudio 计量时仍回落到 bands（普通路径不受影响）',
   exoTap.src === 'native' && exoTap.bass > 0.3, JSON.stringify(exoTap));
 
+/* ---------- 0.7.19 电平不再寄生在声谱缓存上 ----------
+ * spectrum() 的 JSON 按 seq 缓存；声谱没展开时分析不跑、seq 不涨、缓存永不失效，
+ * 封面就会拿到冻结的 meter —— "收起就迟钝、展开就狂闪"的根。
+ * 现在必须优先走 meter()（永远新鲜），且完全不去碰 spectrum()。 */
+const meterFirst = w.eval(`(() => {
+  const prev = window.AudioCpmNative;
+  let specCalls = 0, meterCalls = 0, mf = 48000;
+  window.AudioCpmNative = {
+    meter: () => { meterCalls++; return JSON.stringify({ok: true, sink: 'aaudio', meterFrames: (mf += 1024),
+                   meter: [0.5, 0.7, 0.62, 0.35, 0.2]}); },
+    spectrum: () => { specCalls++; return JSON.stringify({ok: true, seq: 1, sink: 'aaudio',
+                   meterFrames: 1, bands: new Array(64).fill(0), meter: [0.1, 0.1, 0.1, 0.1, 0.1]}); }
+  };
+  const a = CoverFx.tapOnce();
+  const d = CoverFx.tapDiag();
+  window.AudioCpmNative = prev;
+  return {specCalls, meterCalls, via: d.via, src: d.src, bass: a.bass, dt: a.dt};
+})()`);
+check('电平优先走 meter()（不依赖声谱面板是否展开）',
+  meterFirst.via === 'meter' && meterFirst.meterCalls >= 1 && meterFirst.specCalls === 0, JSON.stringify(meterFirst));
+check('meter() 通道给出真实低频并带时间步长',
+  meterFirst.bass > 0.4 && meterFirst.dt > 0.004, JSON.stringify(meterFirst));
+
+/* 声谱缓存冻结（seq 不涨、meter 不变）时必须仍能从 meter() 拿到新值 */
+const notFrozen = w.eval(`(() => {
+  const prev = window.AudioCpmNative;
+  let mf = 100000;
+  window.AudioCpmNative = {
+    meter: () => JSON.stringify({ok: true, sink: 'aaudio', meterFrames: (mf += 1024), meter: [0.6, 0.8, 0.7, 0.4, 0.25]}),
+    spectrum: () => JSON.stringify({ok: true, seq: 42, sink: 'aaudio', meterFrames: 7, bands: [], meter: [0.02,0.02,0.02,0.02,0.02]})
+  };
+  const a1 = CoverFx.tapOnce();
+  const a2 = CoverFx.tapOnce();
+  const d = CoverFx.tapDiag();
+  window.AudioCpmNative = prev;
+  return {bass1: a1.bass, bass2: a2.bass, mf: d.meterFrames, via: d.via};
+})()`);
+check('声谱缓存不动时电平仍然每帧刷新', notFrozen.bass1 > 0.6 && notFrozen.bass2 > 0.6 &&
+  notFrozen.via === 'meter', JSON.stringify(notFrozen));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');

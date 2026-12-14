@@ -149,6 +149,12 @@ public class MainActivity extends Activity {
                 try { return AudioCpmBridge.spectrum(); } catch (Throwable t) { return "{}"; }
             }
 
+            // 封面动效用：只读电平，永远新鲜，不受声谱面板是否展开影响
+            @android.webkit.JavascriptInterface
+            public String meter() {
+                try { return AudioCpmBridge.meter(); } catch (Throwable t) { return "{}"; }
+            }
+
             @android.webkit.JavascriptInterface
             public String setParams(String json) {
                 try { return AudioCpmBridge.setParams(json); } catch (Throwable t) { return "{}"; }

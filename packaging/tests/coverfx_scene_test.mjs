@@ -831,9 +831,13 @@ const dyn = await p.evaluate(async () => {
               params: {shimmer: 0.5}, bindings: {shimmer: '0.5'}}]};
   const R = new Scene2D(cv);
   await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 7});
+  // 0.7.19 起分析按"真实经过时间"步进，测试里要注入模拟时钟，
+  // 否则 200 帧在几毫秒内跑完，一步都不会推进。
+  window.__st = 0;
+  Scene2D.setClock(() => window.__st * 1000);
   let t = 0; const amts = [], beats = [];
   for (let i = 0; i < 200; i++) {
-    t += 0.048;
+    t += 0.048; window.__st = t;
     const wob = 0.80 + 0.03 * Math.sin(t * 0.7);        // 压平：只在 0.77~0.83 抖
     const on = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 2.0)), 6);
     R.setAudio({bass: wob, mid: wob * 0.95, high: wob * 0.9, onset: on * 0.6});
@@ -842,8 +846,10 @@ const dyn = await p.evaluate(async () => {
   }
   const before = R._auto.drive.amt;
   R.resetEnv();
+  window.__st = t + 0.2;
   R.setAudio({bass: 0.8, mid: 0.75, high: 0.7, onset: 0.2});
   R.drawAt(t + 0.016);
+  Scene2D.setClock(null);
   return {range: Math.max(...amts) - Math.min(...amts), beatRange: Math.max(...beats) - Math.min(...beats),
           jump: Math.abs(R._auto.drive.amt - before)};
 });
@@ -933,6 +939,79 @@ const pollUI = await p.evaluate(async () => {
 });
 check('60Hz 高频轮询下不会连击（声谱展开不再乱闪）', pollUI.beats <= 3, JSON.stringify(pollUI));
 check('无真实鼓点时幅度不起伏（噪声不被放大）', pollUI.amtRange < 0.25, JSON.stringify(pollUI));
+
+/* 0.7.19：根因是"封面电平寄生在声谱缓存上"。
+ * spectrum() 的 JSON 按 SpectrumProcessor 的 seq 缓存，而声谱没展开时 setEnabled(false)
+ * → 分析不跑 → seq 不涨 → 缓存永不失效 → 封面拿到的 meter/meterFrames 是冻结值。
+ * 结果：没展开声谱=迟钝，一展开=突然活过来（甚至过冲）。
+ * 这里用同一段音乐分别喂"冻结电平"和"实时电平"，验证冻结必须是死的、实时必须会起伏。 */
+const frozenVsLive = await p.evaluate(async () => {
+  const sc = {v: '1.5', canvas: [360, 360], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.6}, bindings: {shimmer: '0.6'}}]};
+  async function run(frozen) {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 360;
+    window.__st = 0;
+    Scene2D.setClock(() => window.__st * 1000);
+    const R = new Scene2D(cv);
+    await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 5});
+    const amts = [];
+    for (let i = 0; i < 160; i++) {
+      window.__st += 0.048;
+      const t = window.__st;
+      const beat = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 2)), 8);
+      const a = frozen
+        ? {bass: 0.55, mid: 0.57, high: 0.54, onset: 0, dt: 0.048}
+        : {bass: 0.55 * (1 + 0.35 * beat), mid: 0.55 * (1 + 0.12 * beat),
+           high: 0.55 * (1 + 0.06 * beat), onset: beat * 0.8, dt: 0.048};
+      R.setAudio(a); R.drawAt(t);
+      if (i > 40) amts.push(R._auto.drive.amt);
+    }
+    Scene2D.setClock(null);
+    return Math.max(...amts) - Math.min(...amts);
+  }
+  return {frozen: await run(true), live: await run(false)};
+});
+check('电平被冻结时幅度是死的（修复前的声谱缓存行为）', frozenVsLive.frozen < 0.12, JSON.stringify(frozenVsLive));
+check('电平实时时幅度随鼓点起伏', frozenVsLive.live > 0.8, JSON.stringify(frozenVsLive));
+
+/* 0.7.19：声谱展开会让 bridge 以 60Hz 额外被问一次。
+ * 分析按"真实经过时间"步进，多问几次不许改变观感（差 >25% 就算没解耦）。 */
+const panelDrift = await p.evaluate(async () => {
+  const sc = {v: '1.5', canvas: [360, 360], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.6}, bindings: {shimmer: '0.6'}}]};
+  async function run(withSpec) {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 360;
+    window.__st = 0;
+    Scene2D.setClock(() => window.__st * 1000);
+    const R = new Scene2D(cv);
+    await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 5});
+    let next48 = 0.048, next60 = 1 / 60, amts = [];
+    const DUR = 6, TICK = 1 / 480;
+    while (window.__st < DUR) {
+      window.__st += TICK;
+      const t = window.__st;
+      const due48 = t + 1e-9 >= next48, due60 = withSpec && t + 1e-9 >= next60;
+      if (!due48 && !due60) continue;
+      const beat = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 2)), 8);
+      R.setAudio({bass: 0.55 * (1 + 0.35 * beat), mid: 0.55 * (1 + 0.12 * beat),
+                  high: 0.55 * (1 + 0.06 * beat), onset: beat * 0.8, dt: 0.048});
+      if (due48) next48 += 0.048;
+      if (due60) next60 += 1 / 60;
+      R.drawAt(t);
+      amts.push(R._auto.drive.amt);
+    }
+    Scene2D.setClock(null);
+    return Math.max(...amts) - Math.min(...amts);
+  }
+  return {closed: await run(false), open: await run(true)};
+});
+const drift = Math.abs(panelDrift.open - panelDrift.closed) / Math.max(1e-6, panelDrift.closed);
+check('展开声谱（60Hz 额外轮询）不应改变幅度（差 <25%）', drift < 0.25,
+      JSON.stringify(panelDrift) + ' drift=' + (drift * 100).toFixed(1) + '%');
 
 await b.close();
 srv.close();
