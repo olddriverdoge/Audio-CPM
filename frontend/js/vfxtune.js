@@ -111,6 +111,13 @@
       box.appendChild(bar('低频（相对底噪）', Math.min(1.5, bn.bass || 0) / 1.5, '#6ec3ff', 1));
       box.appendChild(bar('中频（相对底噪）', Math.min(1.5, bn.mid || 0) / 1.5, '#6effd2', 1));
       box.appendChild(bar('高频（相对底噪）', Math.min(1.5, bn.high || 0) / 1.5, '#ffd76e', 1));
+      var vis = null;
+      try { var c = root.CoverFx && CoverFx.composition && CoverFx.composition(); vis = c && c.vis; } catch (_) {}
+      if (vis) {
+        box.appendChild(bar('实际绘制 amt', Math.min(3, vis.amt || 0) / 3, '#8fb6ff', 1));
+        box.appendChild(bar('实际绘制 size', Math.min(2, vis.size || 0) / 2, '#c6a4ff', 1));
+        box.appendChild(bar('拍点冲击', Math.min(1, vis.shock || 0), '#ff7d7d', 1));
+      }
       var mo = (root.CoverFx && CoverFx.motion) ? CoverFx.motion() : 0;
       box.appendChild(bar('画面变化（应 >3）', Math.min(20, mo) / 20, '#ff9d6e', 1));
     }
@@ -238,6 +245,8 @@
       '<button type="button" class="small" data-preset="strong">强</button>' +
       '<button type="button" class="small" id="vt-reset">恢复出厂</button>' +
       '</div>' +
+      '<div class="vt-tools"><button type="button" class="small" id="vt-pulse">试打一拍</button>' +
+      '<span class="vt-hint" style="margin:0">不碰音频，直接给画面注一拍：跳了=绘制通，没跳=绘制侧有问题</span></div>' +
       '<div class="vt-tools"><button type="button" class="small" id="vt-export">导出参数</button>' +
       '<button type="button" class="small" id="vt-copy">复制</button>' +
       '<button type="button" class="small" id="vt-import">导入</button></div>' +
@@ -248,6 +257,11 @@
     paintKnobs(); paintMeters();
 
     $('vt-reset').onclick = function () { tune = defaults(); apply(); paintKnobs(); };
+    $('vt-pulse').onclick = function () {
+      var n = (root.CoverFx && CoverFx.pulse) ? CoverFx.pulse(4) : 0;
+      var o = $('vt-obs');
+      if (o) o.textContent = n ? '已注入 ' + n + ' 拍（不经过音频通道）' : '渲染器未就绪，先播放一曲';
+    };
     $('vt-export').onclick = exportJson;
     $('vt-copy').onclick = exportJson;
     $('vt-import').onclick = function () {

@@ -886,6 +886,28 @@ const beatMed = await p.evaluate(async () => {
 check('微小起伏的重复鼓点也能顶起拍点（中位数归一）', beatMed.beatMax > 0.3, JSON.stringify(beatMed));
 check('拍点带动画面运动（不是只改透明度）', beatMed.frameDiff > 2.0, JSON.stringify(beatMed));
 
+/* 0.7.17：绘制侧必须能"脱离音频"被试打一拍验证（injectBeat），并且实际绘制值要对外可见，
+ * 用来区分"音频没进来"和"画不出来"。 */
+const pulseOK = await p.evaluate(async () => {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 720;
+  const sc = {v: '1.5', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.6}, bindings: {shimmer: '0.6'}}]};
+  const R = new Scene2D(cv);
+  R.shimP = {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1};
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 3});
+  R.t = 2.0; R.setAudio({bass: 0.6, mid: 0.6, high: 0.6, onset: 0.1});
+  R.drawAt(2.0);
+  const before = R._vis ? R._vis.shock : -1;
+  R.injectBeat(0.45);
+  R.drawAt(2.05);
+  const out = {hasVis: !!R._vis, before, after: R._vis && R._vis.shock, amt: R._vis && R._vis.amt};
+  return out;
+});
+check('实际绘制值对外可见（_vis）', pulseOK.hasVis === true, JSON.stringify(pulseOK));
+check('试打一拍能顶起冲击（不依赖音频通道）', pulseOK.after > 0.3, JSON.stringify(pulseOK));
+
 await b.close();
 srv.close();
 const okN = results.filter(r => r[0]).length;

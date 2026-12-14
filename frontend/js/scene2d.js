@@ -1005,6 +1005,16 @@
       this._lastOn = now;
       this._beatT = now;
       this._beatV = Math.min(1, 0.55 + 2.2 * over);   // 越重的拍点弹得越高
+      this._beatSeed = (this._beatSeed || 0) + 1;
+      this._beatAng = Math.floor(now * 977) % 628 / 100;
+    }
+
+    // 手动试打一拍（调参台"试打一拍"按钮）：0.45s 内强制满拍点，
+    // 用来判断"是音频没进来"还是"画不出来"，不用靠听歌猜。
+    if (this._pulseUntil && now < this._pulseUntil) {
+      this._beatT = now; this._beatV = 1;
+      if (!this._lastOn) this._lastOn = now;
+      this._E = Math.max(this._E || 0, 0.85);
     }
 
     var since = this._beatT ? (now - this._beatT) : 9;
@@ -1036,6 +1046,15 @@
     this._lastOn = 0; this._beatT = 0; this._silentSince = 0; this._riseMax = 0.05;
     this._amax = this._amin = undefined;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
+  };
+
+  /* 手动注入一拍（不改音频输入，只走绘制侧），用于链路自检 */
+  Scene2D.prototype.injectBeat = function (hold) {
+    this._pulseUntil = (this.t || 0) + (hold || 0.45);
+    this._beatT = this.t || 0;
+    this._beatV = 1;
+    this._beatSeed = (this._beatSeed || 0) + 1;
+    return this._pulseUntil;
   };
 
   Scene2D.prototype.autoOf = function () { return this._auto || {bpm: 0, flux: 0, beat: 0}; };
@@ -1073,6 +1092,26 @@
     var BN = this._bn || {high: 0.5};
     var beat = Math.max(0, Math.min(1.2, (this._auto && this._auto.beat) || 0));
     var hiMod = 0.60 + 0.60 * BN.high;
+    // 拍点冲击：从画面中心向外扩散的一次性推力（0.35s 衰减）。
+    // 这是"一眼看得出在跟音乐"的关键——纯缩放/透明度变化在大面积柔光上几乎不可辨。
+    var sinceB = this._beatT ? (t - this._beatT) : 9;
+    var shock = Math.max(0, Math.exp(-sinceB * 3.0)) * (this._beatV || 0) * Math.min(1, beat * 1.6 + 0.25);
+    if (shock > 0.05) {
+      var bx = 0, by = 0, bw = 0;
+      for (var bi = 0; bi < G.length; bi++) { var gw = G[bi].w || 0.5; bx += G[bi].x * gw; by += G[bi].y * gw; bw += gw; }
+      if (bw > 0.001) {
+        var pcx = (bx / bw) * W, pcy = (by / bw) * H, pr = base * (0.30 + 0.40 * shock);
+        var pg = g.createRadialGradient(pcx, pcy, 0, pcx, pcy, pr);
+        var pc = SH.palette || [1, 0.9, 0.75];
+        var pcol = Math.round(pc[0] * 255) + ',' + Math.round(pc[1] * 255) + ',' + Math.round(pc[2] * 255);
+        pg.addColorStop(0, 'rgba(' + pcol + ',' + (0.30 * shock).toFixed(3) + ')');
+        pg.addColorStop(0.45, 'rgba(' + pcol + ',' + (0.13 * shock).toFixed(3) + ')');
+        pg.addColorStop(1, 'rgba(' + pcol + ',0)');
+        g.globalCompositeOperation = 'lighter';
+        g.fillStyle = pg;
+        g.fillRect(pcx - pr, pcy - pr, pr * 2, pr * 2);
+      }
+    }
     var dens = Math.max(0.1, autoOn ? D.density : (P.density === undefined ? 1 : P.density));
     var keep = Math.max(1, Math.min(G.length, Math.round(G.length * Math.min(1, dens))));
     var stride = Math.max(1, Math.floor(G.length / keep));
@@ -1085,12 +1124,21 @@
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.55 * beat);
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.75 * beat) * (1 + 0.9 * shock);
       if (a < 0.02) continue;
-      var px = D.x * W + D.dr * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
-      var py = D.y * H + D.dr * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
-      var size = D.r * base * sMul * (0.62 + 0.80 * tw2) *
-                 (1.06 + 0.18 * BN.high + 0.10 * (A.onset || 0) + 0.20 * beat);
+      // 漂移半径放大到画面的 2~7%：小位移在散景上是看不出来的
+      var drW = (D.dr || 0.01) * 2.6, drH = (D.dr || 0.01) * 2.6;
+      var px = D.x * W + drW * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
+      var py = D.y * H + drH * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
+      // 冲击：沿"画面中心 → 光点"方向外扩，形成呼吸式的爆散
+      if (shock > 0.02) {
+        var rx = D.x - 0.5, ry = D.y - 0.5, rl = Math.sqrt(rx * rx + ry * ry) || 0.001;
+        px += (rx / rl) * 0.075 * base * shock;
+        py += (ry / rl) * 0.075 * base * shock;
+      }
+      var size = D.r * base * 1.9 * sMul * (0.62 + 0.80 * tw2) *
+                 (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.35 * beat) *
+                 (1 + 0.85 * shock);
       g.globalAlpha = Math.min(0.92, a);
       g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
       drawn++;
@@ -1163,6 +1211,8 @@
     var beat = Math.max(0, Math.min(1.2, (this._auto && this._auto.beat) || 0));
     // 高频越亮，细闪越锐；拍点把整层"推"出去（位移也是可感知量，单纯改 alpha 看不出来）
     var bandMod = 0.55 + 0.55 * BN.high;
+    var sinceB0 = this._beatT ? (t0 - this._beatT) : 9;
+    var shock = Math.max(0, Math.exp(-sinceB0 * 3.0)) * (this._beatV || 0);
     var surge = 1 + 0.85 * beat;
     var autoOn = !(this.fx && this.fx.shimAuto === false);
     var D = this._autoDrive();
@@ -1188,7 +1238,7 @@
       var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
       // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
       var tw = 0.78 + 0.22 * Math.sin(t * L.tw + ph * 1.7);
-      var a = amt * L.base * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
+      var a = amt * L.base * 0.55 * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
               (1 + 0.45 * beat) * (V.base + V.high * BN.high + V.onset * (A.onset || 0));
       if (a <= 0.004) continue;
       g.save();
@@ -1201,6 +1251,9 @@
       g.drawImage(L.c, -dw / 2, -dh / 2, dw, dh);
       g.restore();
     }
+    this._vis = {amt: +amt.toFixed(3), speed: +t.toFixed(2), size: +sMul.toFixed(3),
+                 beat: +beat.toFixed(3), shock: +shock.toFixed(3),
+                 bnHigh: +BN.high.toFixed(3), gate: +gate.toFixed(3)};
     g.globalAlpha = 1;
     g.globalCompositeOperation = 'source-over';
     return amt;

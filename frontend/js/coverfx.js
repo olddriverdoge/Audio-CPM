@@ -16,7 +16,7 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 8,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 9,
     tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
@@ -57,6 +57,14 @@ const CoverFx = (() => {
     }
     // v<8：调参表从"18 个分析系数"重做成四个旋钮，旧表整份丢弃（结构不兼容）
     if ((o.v || 0) < 8) { o.tune = null; o.v = 8; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
+    // v<9：0.7.17 把"跟随节奏"从"乘子"改成唯一来源。老配置里 shimAuto 可能被关过，
+    // 一旦关着，音频就完全不参与 -> 表现就是"怎么调都没区别"。这里强制打开一次。
+    if ((o.v || 0) < 9) {
+      o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {}, {shimAuto: true});
+      o.shim = Object.assign({}, DEFAULTS.shim, o.shim || {});
+      o.v = 9;
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
+    }
     o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});
     return o;
   }
@@ -314,6 +322,19 @@ const CoverFx = (() => {
   }
 
   // 手动采一帧（诊断用：不依赖渲染器与定时器是否在跑）
+  /* 链路自检：注入一拍，完全不碰音频通道。点"试打一拍"应该看到画面明显一跳；
+   * 如果注入了还没反应，问题在绘制侧（掩膜/开关）；如果有反应但听歌不跳，问题在音频通道。 */
+  function pulse(times) {
+    var r = st.renderer;
+    if (!r || typeof r.injectBeat !== 'function') return 0;
+    var n = times || 1, i = 0;
+    (function step() {
+      try { r.injectBeat(0.45); } catch (_) {}
+      if (++i < n) setTimeout(step, 320);
+    })();
+    return n;
+  }
+
   function tapOnce() {
     const a = audioTap();
     if (st.renderer) { try { st.renderer.setAudio(a); } catch (_) {} }
@@ -567,6 +588,7 @@ const CoverFx = (() => {
       fx: (st.renderer && st.renderer.fxOf) ? st.renderer.fxOf() : (cfg.fx || {}),
       shimP: (st.renderer && st.renderer.shimP) ? st.renderer.shimP : (cfg.shim || {}),
       auto: (st.renderer && typeof st.renderer.autoOf === 'function') ? st.renderer.autoOf() : null,
+      vis: (st.renderer && st.renderer._vis) ? st.renderer._vis : null,
       tune: (st.renderer && typeof st.renderer.tuneOf === 'function') ? st.renderer.tuneOf() : (cfg.tune || null),
       layers: ls.filter(function (L) { return L && L.type === 'particle'; }).map(function (L) {
         var p = L.params || {};
@@ -715,7 +737,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, onSeek, force,
-    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, motion, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, motion, pulse, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick
