@@ -894,7 +894,7 @@
    *   smooth  平滑（越小越跟手，越大越稳）
    * 分析侧全部改成自适应：AGC 归一 + 相对上升量触发拍点，
    * 压缩得很狠的流行乐也能跑满量程（这是"没变化"的根因）。 */
-  var TUNE = {v: 2, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.35};
+  var TUNE = {v: 2, amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.10, smooth: 0.30};
   function cloneTune(t) {
     var o = {v: 2};
     var src = t || TUNE;
@@ -933,7 +933,16 @@
    * 并带 140ms 不应期 —— 稳定音量不会持续触发（v1 的 bug：onset 恒定 → ratio 恒 > 阈值
    * → 每帧都重置拍点 → beat 钉在 1，整幅画面死平）。
    */
-  var AGC_N = 64;              // 3s 滑窗（48ms 取样）
+  /* 音频 → 归一化能量 E + 拍点脉冲。
+   *
+   * 参考 MilkDrop/Butterchurn 的做法（它们能"一看就在跟音乐"，靠的不是平滑，而是三件事）：
+   *   1) 用**即时**的频段能量，不做长平滑；
+   *   2) 每个频段各自按"近期最大"归一（AGC），所以不同音量/不同歌曲都在 0~1 里跑满；
+   *   3) 拍点 = 即时能量高于"慢平均 + 动态余量"，并带不应期，而不是"比值 > 常数"。
+   *
+   * 之前的实现用 3s 分位数归一：音乐被压平时 p15≈p85，E 会一直贴着 0，
+   * 于是"滑块有用、音乐没用"。这里换成相对平均值的抬升量，天然有起伏。
+   */
   Scene2D.prototype._analyze = function () {
     var A = this.audio, T = this.tune || TUNE;
     var now = this.t || 0;
@@ -941,56 +950,75 @@
     if (!(dt > 0.004) || dt > 0.4) dt = 0.048;
     this._aLast = now;
 
-    // 电平：从 bass/mid/high 取一个偏"听感响度"的组合
-    var lvl = 0.55 * (A.bass || 0) + 0.30 * (A.mid || 0) + 0.15 * (A.high || 0);
-    // 拖动进度条/切歌时音频会瞬断 1~3 帧，直接归零会让画面抽一下；
-    // 用 300ms 保持 + 缓慢衰减，过渡是连续的。
-    if (lvl < 0.02 && (this._lvlHold || 0) > 0.02 && !this._silentSince) this._silentSince = now;
-    if (this._silentSince && now - this._silentSince > 0.30) this._silentSince = 0;
-    if (!this._silentSince) {
-      this._lvlHold = (this._lvlHold === undefined) ? lvl : Math.max(lvl, this._lvlHold * 0.90);
-    } else {
-      this._lvlHold = (this._lvlHold || 0) * 0.92;
-    }
-    var lv = this._lvlHold;
+    // ---- 每频段归一：除以 2.5s 中位数（不是最大值）----
+    // 用中位数归一，底噪≈1.0，鼓点≈1.1~1.3，才有"抬起来"的余量；
+    // 用"近期最大"归一的话，鼓点自己就成了参照，之后每个鼓点都正好等于 1.0，永远不触发。
+    var HB = this._bh || (this._bh = {bass: [], mid: [], high: []});
+    var raw = {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0};
+    var med = function (arr, fb) {
+      if (arr.length < 6) return fb;
+      var c = arr.slice().sort(function (x, y) { return x - y; });
+      return c[Math.floor(c.length * 0.5)];
+    };
+    var mb = {bass: med(HB.bass, Math.max(0.05, raw.bass)),
+              mid: med(HB.mid, Math.max(0.05, raw.mid)),
+              high: med(HB.high, Math.max(0.05, raw.high))};
+    var bn = {
+      bass: raw.bass / Math.max(0.04, mb.bass),
+      mid: raw.mid / Math.max(0.04, mb.mid),
+      high: raw.high / Math.max(0.04, mb.high)
+    };
+    ['bass', 'mid', 'high'].forEach(function (k) {
+      var a = HB[k];
+      a.push(raw[k]);
+      if (a.length > 64) a.shift();
+    });
+    this._bn = bn;
+    this._mb = mb;
 
-    // ---- AGC：滑窗分位数归一 ----
-    if (!this._agc) { this._agc = []; this._agcI = 0; }
-    var buf = this._agc;
-    if (buf.length < AGC_N) buf.push(lv);
-    else { buf[this._agcI % AGC_N] = lv; this._agcI++; }
-    var sorted = buf.slice().sort(function (x, y) { return x - y; });
-    var p15 = sorted[Math.floor(sorted.length * 0.15)] || 0;
-    var p85 = sorted[Math.floor(sorted.length * 0.85)] || 0;
-    var span = Math.max(0.05, p85 - p15);
-    var E = Math.max(0, Math.min(1, (lv - p15) / span));
+    // ---- 即时能量（MilkDrop: beat = max(bass, mid, treb)）----
+    var beatE = Math.max(bn.bass, bn.mid, bn.high);
+    var avg = this._avgE = (this._avgE === undefined) ? beatE : this._avgE + (beatE - this._avgE) * (1 - Math.pow(0.985, dt * 20));
+
+    // ---- 整体能量 E：2.5s 滑窗内的百分位（秩）----
+    // 为什么用秩而不是 (x-p15)/(p85-p15)：音乐被压平时 p15≈p85，
+    // 后者会永远得到 0；秩则把"任何微小的相对起伏"均匀铺满 0~1。
+    if (!this._rbuf) this._rbuf = [];
+    var rb = this._rbuf;
+    if (rb.length < 64) rb.push(beatE);
+    else { rb[this._ri % 64] = beatE; this._ri = (this._ri || 0) + 1; }
+    var below = 0;
+    for (var i = 0; i < rb.length; i++) if (rb[i] < beatE) below++;
+    var E = rb.length ? (below / rb.length) : 0.5;
     this._E = E;
 
-    // ---- 拍点：相对上升量 + 自适应阈值 + 不应期 ----
-    var env = (this._env === undefined) ? E : this._env;
-    var rise = Math.max(0, E - env);
-    this._env = env + (E - env) * 0.15;
-    this._riseMax = Math.max(rise, (this._riseMax || 0.05) * 0.985);
-    var thr = Math.max(0.05, this._riseMax * 0.45);
-    if (rise > thr && (!this._lastOn || now - this._lastOn > 0.14)) {
+    // ---- 拍点：高出"中位数 + 动态余量"，带 120ms 不应期 ----
+    // 用中位数当基准而不是平均值：平均值会被鼓点一路推高，越听越不触发。
+    var srt = rb.slice().sort(function (x, y) { return x - y; });
+    var medBE = srt.length ? srt[Math.floor(srt.length * 0.5)] : beatE;
+    var over = beatE - medBE;
+    this._peak = Math.max(over, (this._peak === undefined ? 0.05 : this._peak) * Math.pow(0.72, dt * 20));
+    var margin = Math.max(0.012, this._peak * 0.35);
+    // 同时要求"确实高于底噪 2%"，避免静音时把抖动当鼓点
+    var isBeat = (over > margin) && (beatE > 1.02) && (!this._lastOn || now - this._lastOn > 0.12);
+    if (isBeat) {
       this._lastOn = now;
       this._beatT = now;
+      this._beatV = Math.min(1, 0.55 + 2.2 * over);   // 越重的拍点弹得越高
     }
-    var since = this._beatT ? (now - this._beatT) : 9;
-    var pulse = Math.exp(-since * 4.6);
-    var sm = 0.30 + 0.50 * T.smooth;          // 平滑旋钮只作用在这条快线上
-    this._beat = (this._beat === undefined) ? pulse : this._beat + (pulse - this._beat) * (0.35 + 0.5 * sm);
 
-    // ---- 变化率（给诊断页看，也用于元素丰度）----
+    var since = this._beatT ? (now - this._beatT) : 9;
+    var decay = 3.2 - 1.4 * T.smooth;             // 平滑旋钮只影响拍点尾巴长度
+    var pulse = (this._beatV || 0.6) * Math.exp(-since * Math.max(1.0, decay));
+    this._beat = Math.max(0, Math.min(1.2, pulse));
+
     var fluxT = Math.min(1, Math.abs(E - (this._Eprev === undefined ? E : this._Eprev)) / Math.max(0.01, dt) * 0.25);
     this._Eprev = E;
-    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * (0.12 + 0.3 * T.smooth);
+    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * 0.35;
 
-    // 综合响度（元素丰度/打光继续用这个键）
     this._dyn = E;
-
     this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0, dyn: E,
-                  E: E, lo: p15, hi: p85,
+                  E: E, lo: avg, hi: this._peak, bn: bn,
                   raw: {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0,
                         onset: A.onset || 0, level: A.level || 0}};
     this._auto.drive = this._autoDrive();
@@ -1000,8 +1028,11 @@
 
   /* 拖动进度/切歌时清掉 AGC 与拍点状态，并把当前幅度作为过渡起点，避免"闪一下" */
   Scene2D.prototype.resetEnv = function () {
-    this._agc = []; this._agcI = 0;
-    this._env = undefined; this._E = undefined; this._Eprev = undefined;
+    this._bmx = {bass: 0.2, mid: 0.2, high: 0.2};
+    this._rbuf = []; this._ri = 0;
+    this._bh = {bass: [], mid: [], high: []};
+    this._avgE = undefined; this._peak = undefined; this._beatV = 0.6;
+    this._E = undefined; this._Eprev = undefined; this._bn = undefined;
     this._lastOn = 0; this._beatT = 0; this._silentSince = 0; this._riseMax = 0.05;
     this._amax = this._amin = undefined;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
@@ -1039,6 +1070,9 @@
     var amt = autoOn ? D.amt : gate * (P.amt === undefined ? 1 : P.amt);
     if (!(amt > 0.02) || (autoOn && !(gate > 0.02))) return 0;
     var G = SH.glints, base = Math.min(W, H), drawn = 0;
+    var BN = this._bn || {high: 0.5};
+    var beat = Math.max(0, Math.min(1.2, (this._auto && this._auto.beat) || 0));
+    var hiMod = 0.60 + 0.60 * BN.high;
     var dens = Math.max(0.1, autoOn ? D.density : (P.density === undefined ? 1 : P.density));
     var keep = Math.max(1, Math.min(G.length, Math.round(G.length * Math.min(1, dens))));
     var stride = Math.max(1, Math.floor(G.length / keep));
@@ -1051,11 +1085,12 @@
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w);
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.55 * beat);
       if (a < 0.02) continue;
       var px = D.x * W + D.dr * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
       var py = D.y * H + D.dr * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
-      var size = D.r * base * sMul * (0.62 + 0.80 * tw2) * (1.06 + 0.10 * A.high + 0.08 * A.onset);
+      var size = D.r * base * sMul * (0.62 + 0.80 * tw2) *
+                 (1.06 + 0.18 * BN.high + 0.10 * (A.onset || 0) + 0.20 * beat);
       g.globalAlpha = Math.min(0.92, a);
       g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
       drawn++;
@@ -1080,13 +1115,14 @@
     var beat = Math.max(0, Math.min(1.2, AU.beat !== undefined ? AU.beat : (this._beat || 0)));
     var dep = Math.max(0, Math.min(2, T.depth));
     // 中心线在 0.55 左右：安静段也有基础微光，副歌整体抬起来
+    var BN = this._bn || {bass: 0.5, mid: 0.5, high: 0.5};
     var core = 0.55 + (0.85 * E * dep) + 0.55 * beat;
     var out = {
       amt: core * T.amt,
-      speed: (0.60 + 0.80 * E) * T.speed,
-      size: 0.92 + 0.18 * E + 0.10 * beat,
-      density: core * T.amt,
-      twinkle: (0.55 + 0.75 * E + 1.10 * beat) * T.sparkle
+      speed: (0.55 + 0.85 * E + 0.30 * beat) * T.speed,
+      size: 0.94 + 0.16 * E + 0.18 * beat,
+      density: (core + 0.25 * BN.mid) * T.amt,
+      twinkle: (0.50 + 0.80 * E + 1.30 * beat + 0.35 * BN.high) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {
@@ -1123,6 +1159,11 @@
     if (!SH || this.shimOn === false || !SH.layers || !SH.layers.length) return 0;
     var P = this.shimP || {};
     var V = VFIX;
+    var BN = this._bn || {bass: 0.5, mid: 0.5, high: 0.5};
+    var beat = Math.max(0, Math.min(1.2, (this._auto && this._auto.beat) || 0));
+    // 高频越亮，细闪越锐；拍点把整层"推"出去（位移也是可感知量，单纯改 alpha 看不出来）
+    var bandMod = 0.55 + 0.55 * BN.high;
+    var surge = 1 + 0.85 * beat;
     var autoOn = !(this.fx && this.fx.shimAuto === false);
     var D = this._autoDrive();
     // 跟随节奏：参数完全由音频决定；关掉才用场景 binding × 手调滑杆
@@ -1139,16 +1180,16 @@
     for (var k = 0; k < Ls.length; k++) {
       var L = Ls[k], ph = L.phase;
       // 每层自己的漂移：两组不同周期的正弦合成，看起来是随机游走而不是整齐平移
-      var dx = L.amp * W * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
-      var dy = L.amp * H * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
+      var dx = L.amp * W * surge * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
+      var dy = L.amp * H * surge * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
       var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
-      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul;
+      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul * (1 + 0.14 * beat);
       // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
       var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
       // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
       var tw = 0.78 + 0.22 * Math.sin(t * L.tw + ph * 1.7);
-      var a = amt * L.base * (0.26 + 0.74 * br) * tw * V.gain *
-              (V.base + V.high * A.high + V.onset * A.onset);
+      var a = amt * L.base * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
+              (1 + 0.45 * beat) * (V.base + V.high * BN.high + V.onset * (A.onset || 0));
       if (a <= 0.004) continue;
       g.save();
       g.globalAlpha = Math.min(1, a);

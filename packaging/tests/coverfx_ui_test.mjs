@@ -418,7 +418,7 @@ const vtReset = w.eval(`(() => {
 })()`);
 await sleep(80);
 check('预设档位覆盖回标准值',
-  Math.abs(vtReset.amt - 1.0) < 1e-6 && Math.abs(vtReset.depth - 1.0) < 1e-6, JSON.stringify(vtReset));
+  Math.abs(vtReset.amt - 1.15) < 1e-6 && Math.abs(vtReset.depth - 1.1) < 1e-6, JSON.stringify(vtReset));
 
 /* ---------- 0.7.13 通道诊断 ---------- */
 const tapShape = w.eval(`(() => {

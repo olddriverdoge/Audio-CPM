@@ -851,6 +851,41 @@ check('压平的音乐上强度仍跑满量程（AGC）', dyn.range > 0.5, JSON.
 check('拍点有起伏而不是钉死在 1', dyn.beatRange > 0.3, JSON.stringify(dyn));
 check('拖进度/resetEnv 后幅度不跳变', dyn.jump < 0.06, JSON.stringify(dyn));
 
+/* ---------- 0.7.16 逐频段中位数归一 + 拍点带动几何 ----------
+ * 真机反馈"滑块有用、音乐没用"的两个成因：
+ *  ① 用近期最大值归一 → 鼓点自己成为参照，之后每个鼓点都等于 1.0，永远不触发；
+ *  ② 只改全局 alpha 在模糊光晕上几乎看不见，需要几何位移/缩放才能真正"动"。
+ * 这里用"幅度只有 ±1.6% 的重复鼓点"来守：中位数归一后仍必须能把拍点顶起来；
+ * 同时画面帧差要明显高于静帧。 */
+const beatMed = await p.evaluate(async () => {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 720;
+  const sc = {v: '1.5', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.6}, bindings: {shimmer: '0.6'}}]};
+  const R = new Scene2D(cv);
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 11});
+  const g = cv.getContext('2d');
+  let t = 0, prev = null, diff = 0, n = 0;
+  const beats = [];
+  for (let i = 0; i < 120; i++) {
+    t += 0.048;
+    const on = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 1.6)), 10);
+    const lvl = 0.62 + 0.04 * on;                       // 只有 6% 的鼓点起伏
+    R.setAudio({bass: lvl, mid: lvl, high: lvl, onset: on * 0.4});
+    R.drawAt(t);
+    beats.push(R._auto.beat);
+    if (i > 20) {
+      const d = g.getImageData(0, 0, 720, 720).data;
+      if (prev) { let sm = 0; for (let k = 0; k < d.length; k += 4) sm += Math.abs(d[k] - prev[k]); diff += sm / (d.length / 4); n++; }
+      prev = d;
+    }
+  }
+  return {beatMax: Math.max(...beats), frameDiff: diff / Math.max(1, n)};
+});
+check('微小起伏的重复鼓点也能顶起拍点（中位数归一）', beatMed.beatMax > 0.3, JSON.stringify(beatMed));
+check('拍点带动画面运动（不是只改透明度）', beatMed.frameDiff > 2.0, JSON.stringify(beatMed));
+
 await b.close();
 srv.close();
 const okN = results.filter(r => r[0]).length;

@@ -576,6 +576,29 @@ const CoverFx = (() => {
     };
   }
 
+  /* 画面变化量（0~255 的平均像素差）：给调参台一个不靠肉眼、不靠截图的可观测量。
+   * 发声时应在 3 以上；静音或效果没生效时接近 0。 */
+  var mst = {c: null, g: null, prev: null, v: 0};
+  function motion() {
+    var r = st.renderer;
+    if (!r || !r.canvas) return 0;
+    try {
+      if (!mst.c) {
+        mst.c = document.createElement('canvas');
+        mst.c.width = 48; mst.c.height = 48;
+        mst.g = mst.c.getContext('2d', {willReadFrequently: true});
+      }
+      mst.g.drawImage(r.canvas, 0, 0, 48, 48);
+      var d = mst.g.getImageData(0, 0, 48, 48).data;
+      if (!mst.prev) { mst.prev = new Uint8ClampedArray(d); return mst.v; }
+      var sum = 0, n = 0;
+      for (var i = 0; i < d.length; i += 4) { sum += Math.abs(d[i] - mst.prev[i]) + Math.abs(d[i + 1] - mst.prev[i + 1]) + Math.abs(d[i + 2] - mst.prev[i + 2]); n += 3; }
+      mst.prev.set(d);
+      mst.v = mst.v * 0.5 + (sum / n) * 0.5;
+      return +mst.v.toFixed(2);
+    } catch (_) { return 0; }
+  }
+
   /* 当前曲目信息（给设置页展示诊断） */
   function current() {
     return {path: st.path, album: st.album, mode: st.mode, enabled: enabled(), lowRam: st.lowRam, scene: st.sceneTag};
@@ -692,7 +715,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, onSeek, force,
-    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, motion, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

@@ -107,10 +107,16 @@
       box.appendChild(bar('拍点', a.beat || 0, '#ff8fb0'));
       box.appendChild(bar('变化率', a.flux || 0, '#7fe3b0'));
       box.appendChild(bar('强度', dr.amt || 0, '#a99bff', 2.4));
+      var bn = a.bn || {bass: 1, mid: 1, high: 1};
+      box.appendChild(bar('低频（相对底噪）', Math.min(1.5, bn.bass || 0) / 1.5, '#6ec3ff', 1));
+      box.appendChild(bar('中频（相对底噪）', Math.min(1.5, bn.mid || 0) / 1.5, '#6effd2', 1));
+      box.appendChild(bar('高频（相对底噪）', Math.min(1.5, bn.high || 0) / 1.5, '#ffd76e', 1));
+      var mo = (root.CoverFx && CoverFx.motion) ? CoverFx.motion() : 0;
+      box.appendChild(bar('画面变化（应 >3）', Math.min(20, mo) / 20, '#ff9d6e', 1));
     }
     var info = $('vt-span');
     if (info && a.lo !== undefined) {
-      info.textContent = 'AGC 窗口 ' + (a.lo || 0).toFixed(2) + ' ~ ' + (a.hi || 0).toFixed(2) +
+      info.textContent = '拍点余量 ' + (a.lo || 0).toFixed(2) + ' ~ ' + (a.hi || 0).toFixed(2) +
         '，当前 E ' + (a.E || 0).toFixed(2) + '，强度 ' + (dr.amt || 0).toFixed(2) +
         '（本次播放最高 ' + (a.amax || 0).toFixed(2) + '，最低 ' +
         ((a.amin === undefined || a.amin > 9) ? '—' : a.amin.toFixed(2)) + '）';
@@ -156,7 +162,7 @@
 
   var PRESETS = {
     light: {label: '轻', amt: 0.75, speed: 0.85, sparkle: 0.7, depth: 0.7, smooth: 0.5},
-    std: {label: '标准', amt: 1.0, speed: 1.0, sparkle: 1.0, depth: 1.0, smooth: 0.35},
+    std: {label: '标准', amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.1, smooth: 0.3},
     strong: {label: '强', amt: 1.6, speed: 1.25, sparkle: 1.5, depth: 1.3, smooth: 0.2}
   };
   function applyPreset(name) {
@@ -219,7 +225,7 @@
 
     var kn = document.createElement('div');
     kn.className = 'vt-sec';
-    kn.innerHTML = '<b>四个旋钮</b><div id="vt-knobs" class="vt-knobs"></div>';
+    kn.innerHTML = '<b>五个旋钮</b><div id="vt-knobs" class="vt-knobs"></div>';
     el.appendChild(kn);
 
     var tools = document.createElement('div');

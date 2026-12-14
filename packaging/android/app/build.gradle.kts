@@ -37,8 +37,8 @@ android {
         applicationId = "com.github.olddriverdoge.audiocpm$packageSuffix"
         minSdk = 24
         targetSdk = 35
-        versionCode = 156
-        versionName = "0.7.15"
+        versionCode = 157
+        versionName = "0.7.16"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
