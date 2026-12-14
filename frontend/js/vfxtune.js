@@ -127,12 +127,17 @@
       txt = '✗ 采样已停 ' + (d.age > 0 ? (d.age / 1000).toFixed(1) + 's' : '') +
             '（播放暂停，或后台服务被系统回收）· 累计 ' + d.n + ' 帧';
       cls += ' bad';
+    } else if (d.src === 'aaudio') {
+      txt = '✓ 在采：AAudio 输出端 · ' + d.n + ' 帧 · ' + (d.age >= 0 ? d.age + 'ms 前' : '') +
+            ' · 已写 ' + (d.meterFrames >= 0 ? d.meterFrames : '?') + ' 帧 PCM' +
+            (d.renderer ? '' : ' · 渲染器未建');
+      if (!d.renderer) cls += ' warn';
     } else if (d.src === 'none') {
       txt = '✗ 原生桥没返回数据：AudioCpmNative.spectrum 不可用或报错' + (d.err ? '（' + d.err + '）' : '');
       cls += ' bad';
     } else if (d.zeroRatio > 0.9) {
-      txt = '✗ bands/linbars/bars 全为 0（占 ' + Math.round(d.zeroRatio * 100) + '%）：直出时频谱处理器没接上，' +
-            '这就是"读数一动不动"的原因';
+      txt = '✗ bands/linbars/bars 全为 0（占 ' + Math.round(d.zeroRatio * 100) + '%），' +
+            '且输出端计量也没拿到（sink=' + (d.sink || '?') + '）';
       cls += ' bad';
     } else {
       txt = '✓ 通道在采：' + d.src + ' · ' + d.n + ' 帧 · ' + (d.age >= 0 ? d.age + 'ms 前' : '') +

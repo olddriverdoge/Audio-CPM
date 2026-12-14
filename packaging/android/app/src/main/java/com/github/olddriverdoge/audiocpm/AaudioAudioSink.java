@@ -67,6 +67,8 @@ public final class AaudioAudioSink implements AudioSink {
     private static volatile int sInputRate;
     private static volatile int sInputChannels;
     private static volatile int sInputEncoding;
+    /** 当前活动的 sink（一个进程只有一个播放输出），供频谱桥读输出端计量。 */
+    private static volatile AaudioAudioSink sCurrent;
 
     static {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -95,6 +97,28 @@ public final class AaudioAudioSink implements AudioSink {
         // 叠加 native blocking write 后容易出现“显示播放但没声音”。
         // 变速/变调请求直接回退 DefaultAudioSink，由它处理。
         return new AudioProcessingPipeline(b.build());
+    }
+
+    /** 输出端计量：[rms, peak, bass, mid, high]；未走 AAudio 时返回 null。 */
+    public static float[] meter() {
+        AaudioAudioSink s = sCurrent;
+        if (s == null) return null;
+        long h = s.nativeHandle;
+        if (h == 0 || !s.nativeActive) return null;
+        float[] out = new float[5];
+        try {
+            nativeMeter(h, out);
+        } catch (Throwable t) {
+            return null;
+        }
+        return out;
+    }
+
+    /** 已写入 AAudio 的帧数；单调递增说明输出端真在跑（可用来判断数据是否推进）。 */
+    public static long meterFrames() {
+        AaudioAudioSink s = sCurrent;
+        if (s == null || s.nativeHandle == 0 || !s.nativeActive) return -1;
+        try { return nativeMeterFrames(s.nativeHandle); } catch (Throwable t) { return -1; }
     }
 
     public static boolean isNativeActive() { return sActive; }
@@ -239,6 +263,7 @@ public final class AaudioAudioSink implements AudioSink {
             }
             nativeHandle = h;
             nativeActive = true;
+            sCurrent = this;
             sActive = true;
             sFallback = false;
             sRate = actualRate;
@@ -536,6 +561,7 @@ public final class AaudioAudioSink implements AudioSink {
             nativeActive = false;
         }
         sActive = false;
+        if (sCurrent == this) sCurrent = null;
         fallback.release();
     }
 
@@ -554,4 +580,6 @@ public final class AaudioAudioSink implements AudioSink {
     private static native int nativePendingFrames(long handle);
     private static native int nativeXRunCount(long handle);
     private static native String nativeLastError();
+    private static native void nativeMeter(long handle, float[] out);
+    private static native long nativeMeterFrames(long handle);
 }

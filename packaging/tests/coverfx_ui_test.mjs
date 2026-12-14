@@ -450,6 +450,35 @@ await sleep(100);
 check('可一键恢复出厂灵敏度', Math.abs(senseOff.floor - 0.22) < 1e-6 && Math.abs(senseOff.gain - 1.0) < 1e-6,
   JSON.stringify(senseOff));
 
+
+/* ---------- 0.7.14 AAudio 输出端计量 ---------- */
+const aaTap = w.eval(`(() => {
+  const prev = window.AudioCpmNative;
+  let seq = 1, frames = 1000;
+  window.AudioCpmNative = {spectrum: () => JSON.stringify({
+    ok: true, seq: seq++, sink: 'aaudio', meterFrames: frames += 2048,
+    bands: new Array(64).fill(0), linbars: [], bars: [],
+    meter: [0.42, 0.60, 0.55, 0.30, 0.12]})};
+  const a = CoverFx.tapOnce();
+  const d = CoverFx.tapDiag();
+  window.AudioCpmNative = prev;
+  return {src: d.src, bass: a.bass, mid: a.mid, onset: a.onset, hasMeter: !!d.meter, mf: d.meterFrames};
+})()`);
+check('bands 全 0 时用 AAudio 输出端计量顶上（直出也能动）',
+  aaTap.src === 'aaudio' && aaTap.bass > 0.4 && aaTap.hasMeter && aaTap.mf > 0, JSON.stringify(aaTap));
+
+const exoTap = w.eval(`(() => {
+  const prev = window.AudioCpmNative;
+  window.AudioCpmNative = {spectrum: () => JSON.stringify({
+    ok: true, seq: 7, sink: 'exo', meterFrames: -1, bands: new Array(64).fill(0.4), meter: []})};
+  const a = CoverFx.tapOnce();
+  const d = CoverFx.tapDiag();
+  window.AudioCpmNative = prev;
+  return {src: d.src, bass: a.bass};
+})()`);
+check('没有 AAudio 计量时仍回落到 bands（普通路径不受影响）',
+  exoTap.src === 'native' && exoTap.bass > 0.3, JSON.stringify(exoTap));
+
 const ok = results.filter(r => r[0] === 'OK  ').length;
 for (const [st, name, extra] of results) console.log(st + name + (st === 'FAIL' && extra ? '  → ' + extra : ''));
 console.log('-----------------------------------------');

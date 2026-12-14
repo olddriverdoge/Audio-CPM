@@ -192,6 +192,28 @@ const CoverFx = (() => {
                   && typeof window.AudioCpmNative.spectrum === 'function');
       if (nat) {
         const r = JSON.parse(window.AudioCpmNative.spectrum() || '{}');
+        // ---- 输出端计量优先：AAudio 直出/offload 时 ExoPlayer 的 AudioProcessor 可能整段不跑，
+        // bands 会一直是 0（"读不动"的根因）。meter 是 nativeWrite 里对真实 PCM 的统计，
+        // 只要耳朵有声音，它就一定在动。
+        const mf = (typeof r.meterFrames === 'number') ? r.meterFrames : -1;
+        const mPrev = (typeof tdiag.meterFrames === 'number') ? tdiag.meterFrames : -1;
+        if (mf >= 0) tdiag.meterFrames = mf;
+        tdiag.sink = r.sink || '';
+        const meterMoving = (mf >= 0 && mf !== mPrev);
+        const meter = (r.meter && r.meter.length >= 5) ? r.meter : null;
+        tdiag.meter = meter;
+        if (meter && (meterMoving || (meter[0] || 0) > 0.004)) {
+          out.bass = Math.min(1, Math.max(0, meter[2] || 0));
+          out.mid = Math.min(1, Math.max(0, meter[3] || 0));
+          out.high = Math.min(1, Math.max(0, meter[4] || 0));
+          const low = (meter[0] || 0) * 0.70 + (meter[1] || 0) * 0.30;
+          st.env = (st.env === undefined) ? low : st.env + (low - st.env) * 0.16;
+          out.onset = Math.max(0, Math.min(1, (low - st.env) * 8));
+          st.lastLow = low;
+          st.audioSrc = 'aaudio';
+          stampTap(tdiag, out, 'aaudio', null);
+          return out;
+        }
         let bands = r && r.ok !== false && r.bands;
         tdiag.native = true;
         if (bands && bands.length) {
@@ -283,8 +305,17 @@ const CoverFx = (() => {
       renderer: !!st.renderer, playing: !!st.playing, native: !!d.native,
       bandsN: d.bandsN, bandsSum: +(d.bandsSum || 0).toFixed(4),
       zeroRatio: d.n ? +(d.zero / d.n).toFixed(2) : 0,
-      err: d.err || null, seq: (typeof d.seq === 'number' ? d.seq : -1)
+      err: d.err || null, seq: (typeof d.seq === 'number' ? d.seq : -1),
+      sink: d.sink || '', meterFrames: (typeof d.meterFrames === 'number' ? d.meterFrames : -1),
+      meter: d.meter || null
     };
+  }
+
+  // 手动采一帧（诊断用：不依赖渲染器与定时器是否在跑）
+  function tapOnce() {
+    const a = audioTap();
+    if (st.renderer) { try { st.renderer.setAudio(a); } catch (_) {} }
+    return a;
   }
 
   function startAudio(stop) {
@@ -647,7 +678,7 @@ const CoverFx = (() => {
 
   return {
     init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
-    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, clearCache, skipAlbum, detectDevice, current, reload, composition,
+    options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },
     _tickOnce: tick

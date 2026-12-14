@@ -667,6 +667,15 @@ public class AudioCpmBridge {
             appendFloats(sb, lb);
             sb.append("],\"spec\":[");
             appendFloats(sb, sp);
+            // 输出端计量（AAudio 直出时唯一可信的音量来源：ExoPlayer 处理器可能整段不跑）
+            float[] meter = AaudioAudioSink.meter();
+            sb.append("],\"sink\":\"").append(AaudioAudioSink.isNativeActive() ? "aaudio" : "exo")
+              .append("\",\"meterFrames\":").append(AaudioAudioSink.meterFrames())
+              .append(",\"meter\":[");
+            if (meter != null) for (int i = 0; i < meter.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(Math.round(meter[i] * 1000) / 1000.0);
+            }
             sb.append("]}");
             cachedSpectrum = sb.toString();
             cachedSpectrumSeq = sq;

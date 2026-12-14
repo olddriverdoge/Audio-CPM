@@ -518,3 +518,24 @@ feat = { dyn: 响度, beat: 拍点脉冲, flux: 变化率, bpm: BPM/bpmRef }
   minGap 0.08 / peakDecay 0.95 / fluxGain 2.0 / dynSmooth 0.5 / beatSmooth 0.9）+ vis.gain 2.0；
   若此时原始四条仍然不动，问题在通道而不在任何系数。
 - `Scene2D._auto.raw` 同步带上原始四路，诊断页与外部脚本可直接读。
+
+## 0.7.14 输出端计量：AAudio 到底有没有被监控
+
+结论：之前**没有**。频谱数据全部来自 `SpectrumProcessor`（Media3 的 AudioProcessor）。它在
+ExoPlayer 的 AudioProcessingPipeline 里跑，但 HiFi/AAudio 直出、offload、以及部分 24bit 输入下
+这条处理器链可能整段不执行——于是 `seq` 不推进、`bands/bars/linbars` 全 0，
+表现就是"参数调到最大最小，四根条一动不动"。
+
+修复：在 `aaudio_sink.cpp` 的 `nativeWrite()` 里对**真正要写进 DAC 的 PCM**做计量：
+
+- mono 混音后统计 RMS、峰值；
+- 两级一极点分频（180Hz / 2kHz）得到 bass / mid / high 的平均幅度；
+- 每次写入都做 0.80 衰减 + 取大，保证暂停后缓慢回落而不是瞬间归零；
+- 标量存在 `std::atomic` 里，`nativeMeter(handle, float[5])` 与 `nativeMeterFrames(handle)` 读取。
+
+`AaudioAudioSink` 记住当前活动 sink（`sCurrent`），`meter()` / `meterFrames()` 静态度量；
+`AudioCpmBridge.spectrum()` 的 JSON 增加 `sink`、`meter`、`meterFrames` 三个字段。
+
+前端 `audioTap()` 优先级改为：**AAudio 计量（有帧推进或有电平）> 原生 bands > bars/linbars > WebAudio**，
+`tapDiag().src` 会直接显示 `aaudio`，通道状态行会同时报"已写 N 帧 PCM"。
+`CoverFx.tapOnce()` 可手动采一帧（不依赖渲染器/定时器），便于排查。

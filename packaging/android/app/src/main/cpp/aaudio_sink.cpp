@@ -8,6 +8,7 @@
 #include <cmath>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,17 @@ struct Sink {
     int sharingMode = 0;
     float volume = 1.0f;
     std::vector<uint8_t> scaledBuffer;
+    // 输出端计量：直接对即将写入 DAC 的 PCM 做统计。
+    // ExoPlayer 的 AudioProcessor 在 HiFi/直出/offload 路径上可能整段不运行，
+    // 那时 bands 恒为 0，但这里的样本永远是真的（因为它就是送进驱动的数据）。
+    std::atomic<float> mRms{0.0f};
+    std::atomic<float> mPeak{0.0f};
+    std::atomic<float> mBass{0.0f};
+    std::atomic<float> mMid{0.0f};
+    std::atomic<float> mHigh{0.0f};
+    std::atomic<uint64_t> mFrames{0};
+    float lpLo = 0.0f;
+    float lpHi = 0.0f;
 };
 
 static std::mutex gLock;
@@ -268,6 +280,50 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
         src = s->scaledBuffer.data();
     }
 
+    // ---- 计量：按 mono 混音算 RMS / 峰值 / 三频段能量 ----
+    {
+        const int ch = s->channels;
+        const int totalSamples = frames * ch;
+        const float aLo = 1.0f - std::exp(-2.0f * 3.14159265f * 180.0f / (float)s->sampleRate);
+        const float aHi = 1.0f - std::exp(-2.0f * 3.14159265f * 2000.0f / (float)s->sampleRate);
+        double sum2 = 0.0, sb = 0.0, sm = 0.0, sh = 0.0;
+        float pk = 0.0f;
+        int n = 0;
+        for (int i = 0; i + ch <= totalSamples; i += ch) {
+            float x = 0.0f;
+            if (s->format == AAUDIO_FORMAT_PCM_I16) {
+                const int16_t *p = reinterpret_cast<const int16_t *>(src);
+                for (int c = 0; c < ch; c++) x += p[i + c] / 32768.0f;
+            } else {
+                const float *p = reinterpret_cast<const float *>(src);
+                for (int c = 0; c < ch; c++) x += p[i + c];
+            }
+            x /= (float)ch;
+            s->lpLo += aLo * (x - s->lpLo);
+            s->lpHi += aHi * (x - s->lpHi);
+            const float lo = s->lpLo;
+            const float mi = s->lpHi - s->lpLo;
+            const float hi = x - s->lpHi;
+            sb += std::fabs(lo); sm += std::fabs(mi); sh += std::fabs(hi);
+            sum2 += (double)x * x;
+            if (std::fabs(x) > pk) pk = std::fabs(x);
+            n++;
+        }
+        if (n > 0) {
+            const float rms = (float)std::sqrt(sum2 / n);
+            auto decay = [](std::atomic<float> &slot, float v) {
+                float prev = slot.load(std::memory_order_relaxed) * 0.80f;
+                slot.store(std::max(v, prev), std::memory_order_relaxed);
+            };
+            decay(s->mRms, std::min(1.0f, rms));
+            decay(s->mPeak, std::min(1.0f, pk));
+            decay(s->mBass, std::min(1.0f, (float)(sb / n) * 2.2f));
+            decay(s->mMid, std::min(1.0f, (float)(sm / n) * 3.0f));
+            decay(s->mHigh, std::min(1.0f, (float)(sh / n) * 4.0f));
+            s->mFrames.fetch_add((uint64_t)frames, std::memory_order_relaxed);
+        }
+    }
+
     while (total < frames) {
         int64_t n = AAudioStream_write(s->stream, src + total * s->bytesPerFrame,
                                        frames - total, 2000000000LL); // 2s
@@ -310,6 +366,26 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeSetVolume(
 extern "C" JNIEXPORT jint JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeGetSampleRate(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle); return s ? s->sampleRate : 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeMeter(
+        JNIEnv *env, jclass, jlong handle, jfloatArray out) {
+    Sink *s = sinkOf(handle);
+    if (!s || !out) return;
+    float v[5];
+    v[0] = s->mRms.load(std::memory_order_relaxed);
+    v[1] = s->mPeak.load(std::memory_order_relaxed);
+    v[2] = s->mBass.load(std::memory_order_relaxed);
+    v[3] = s->mMid.load(std::memory_order_relaxed);
+    v[4] = s->mHigh.load(std::memory_order_relaxed);
+    env->SetFloatArrayRegion(out, 0, 5, v);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeMeterFrames(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    return s ? (jlong)s->mFrames.load(std::memory_order_relaxed) : 0;
 }
 
 extern "C" JNIEXPORT jint JNICALL
