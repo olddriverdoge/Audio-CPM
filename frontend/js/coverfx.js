@@ -16,7 +16,7 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 7,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 8,
     tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
@@ -55,6 +55,8 @@ const CoverFx = (() => {
       o.v = 6;
       try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
     }
+    // v<8：调参表从"18 个分析系数"重做成四个旋钮，旧表整份丢弃（结构不兼容）
+    if ((o.v || 0) < 8) { o.tune = null; o.v = 8; try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {} }
     o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});
     return o;
   }
@@ -469,6 +471,9 @@ const CoverFx = (() => {
   /* 命中缓存立刻出；没有缓存就当场算（本来 60s 预计算只是省电，用户已明确要"打开即有"）。
      预算失败也不阻塞播放：paint 会回落静态封面。 */
   async function setTrack(path, album) {
+    if (st.renderer && typeof st.renderer.resetEnv === 'function') {
+      try { st.renderer.resetEnv(); } catch (_) {}
+    }
     st.path = path || '';
     st.album = album || '';
     st.lastPeek = '';
@@ -481,6 +486,15 @@ const CoverFx = (() => {
     const d = await compute(path, st.album);
     if (d && d.ok && d.mode && d.mode !== 'none' && st.path === path) paint(d);
     syncRun();
+  }
+
+  /* 拖动进度：AGC 窗口必须清掉，否则旧段落的电平分布会把新段落"压平"；
+     同时记下当前幅度作为过渡起点，画面不会突然跳一下。 */
+  function onSeek() {
+    if (st.renderer && typeof st.renderer.resetEnv === 'function') {
+      try { st.renderer.resetEnv(); } catch (_) {}
+    }
+    st.lastUser = Date.now();
   }
 
   /* 用户任何播放控制：暂停/播放/seek/手动切歌。重置 60s 静默期 */
@@ -677,7 +691,7 @@ const CoverFx = (() => {
   }
 
   return {
-    init, setTrack, setPlaying, setNext, setVisible, userTouched, force,
+    init, setTrack, setPlaying, setNext, setVisible, userTouched, onSeek, force,
     options, setOptions, setFx, setShimParams, setTune, stats, tapDiag, tapOnce, clearCache, skipAlbum, detectDevice, current, reload, composition,
     get mode() { return st.mode; },
     get config() { return Object.assign({}, cfg); },

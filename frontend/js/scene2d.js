@@ -884,50 +884,27 @@
     return {layers: out, glints: glints, palette: palette, info: info};
   };
 
-  /* ---------------- 调参表：整条链路的所有系数 ----------------
-   * 设计原则：
-   *   输入侧 = "怎么从频谱里读出拍点/变化率/响度"
-   *   输出侧 = "每个参数用哪些特征、范围多大"
-   * 输出侧统一是 min + (max-min) * 归一化驱动，
-   * 且默认让 (max-min) 恰好等于权重之和 → 与早期加法式完全等价，
-   * 所以改任何一个权重都能预估影响，不会突然跑飞。 */
-  var TUNE = {
-    in: {
-      peakDecay: 0.72,      // onset 峰保持衰减（越大保持越久）
-      peakFloor: 0.22,      // 自适应峰值下限（越小越灵敏）
-      trigRatio: 0.34,      // 触发阈值（相对近期峰值）
-      minGap: 0.16,         // 两次拍点最小间隔 s
-      ioiMin: 0.24,         // 计入 BPM 的最短间隔
-      ioiMax: 2.2,          // 最长间隔
-      bpmLo: 70,            // BPM 归一区间下限（低于则 ×2）
-      bpmHi: 180,           // 上限（高于则 ÷2）
-      bpmRef: 150,          // 速度归一参考 BPM
-      bpmSmooth: 0.12,      // BPM 平滑
-      fluxGain: 0.55,       // 变化率增益（电平差分 × 该值）
-      fluxSmooth: 0.22,     // 变化率平滑
-      dynLevel: 0.60,       // 响度权重：level
-      dynBass: 0.28,        //           bass
-      dynOnset: 0.12,       //           onset
-      dynSmooth: 0.14,      // 响度平滑
-      beatDecay: 5.2,       // 拍点脉冲衰减速率（越大衰减越快）
-      beatSmooth: 0.42      // 拍点平滑
-    },
-    vis: {
-      gain: 1.00,           // 整体亮度总增益（最直接的一个"再明显一点/再淡一点"）
-      base: 0.72,           // 微光基础透明度
-      high: 0.34,           // 高频对微光亮度贡献
-      onset: 0.30,          // 拍点对微光亮度贡献
-      zoom: 1.04            // 绘制放大（越小越锐、越大越柔）
-    },
-    out: {
-      amt:     {min: 0.34, max: 1.46, dyn: 0.70, beat: 0.42, flux: 0.00, bpm: 0.00},
-      speed:   {min: 0.84, max: 2.00, dyn: 0.00, beat: 0.44, flux: 0.00, bpm: 0.72},
-      size:    {min: 0.88, max: 1.26, dyn: 0.10, beat: 0.28, flux: 0.00, bpm: 0.00},
-      density: {min: 0.48, max: 1.82, dyn: 0.34, beat: 0.38, flux: 0.62, bpm: 0.00},
-      twinkle: {min: 0.75, max: 2.70, dyn: 0.00, beat: 1.50, flux: 0.45, bpm: 0.00}
-    }
-  };
-  function cloneTune(t) { return JSON.parse(JSON.stringify(t || TUNE)); }
+  /* ---------------- 调参表 v2：四个旋钮，其余全部内置 ----------------
+   * v1 把 18 个分析系数和 5×6 权重全摆在外面，结果是"调了看不懂、看不懂就调不动"。
+   * v2 只留人耳能判断的量：
+   *   amt     强度（整体亮多少）
+   *   speed   速度（漂移快慢）
+   *   sparkle 闪烁（细闪/高光抖动的幅度）
+   *   depth   起伏（跟随音乐的深浅，0 = 恒定，1 = 全幅）
+   *   smooth  平滑（越小越跟手，越大越稳）
+   * 分析侧全部改成自适应：AGC 归一 + 相对上升量触发拍点，
+   * 压缩得很狠的流行乐也能跑满量程（这是"没变化"的根因）。 */
+  var TUNE = {v: 2, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.35};
+  function cloneTune(t) {
+    var o = {v: 2};
+    var src = t || TUNE;
+    Object.keys(TUNE).forEach(function (k) {
+      if (k === 'v') return;
+      var val = Number(src[k]);
+      o[k] = isFinite(val) ? Math.max(0, Math.min(3, val)) : TUNE[k];
+    });
+    return o;
+  }
   Scene2D.tuneDefaults = cloneTune(TUNE);
 
   Scene2D.prototype.setAudio = function (a) {
@@ -938,70 +915,96 @@
     // onset 做"峰保持 + 慢衰减"：音频 tap 只有 15~20Hz，拍点有时只有一两帧，
     // 直接赋值会被下一帧的 0 冲掉，节奏分析就永远看不到拍。
     var on = Math.max(0, Math.min(1, a.onset || 0));
-    var T = (this.tune || TUNE).in;
-    var kept = (this.audio.onset || 0) * T.peakDecay;
+    var kept = (this.audio.onset || 0) * 0.80;
     this.audio.onset = Math.max(on, kept < 0.04 ? 0 : kept);
     this.audio.level = Math.max(this.audio.bass * 0.95, this.audio.mid, this.audio.high * 0.8, on * 0.55);
     this._analyze();
   };
 
-  /* 节奏分析：只做三件事，全部低开销、无需 FFT——
-   *   bpm    onset 间隔的稳健中位数（50~180 归一到常用拍号区间），慢速平滑
-   *   flux   电平的一阶差分（"声音变化率"），平滑后 0~1
-   *   beat   每次 onset 拉一个指数衰减脉冲，用来做"拍点一亮"
-   * 自发光用它自动调参；关掉 shimAuto 就退回手调值。 */
+  /* 音频 → 一个归一化的"能量"E（0~1）+ 拍点脉冲。
+   *
+   * 为什么不再用绝对值：
+   *   现代流行乐的电平几乎被压平（副歌和主歌都是 -8 LUFS），
+   *   绝对值驱动会让 amt 长期贴着上限 → 看上去"一动不动"。
+   *   这里用 3 秒滑窗的 p15/p85 做 AGC 归一：安静段自动映射到 0，副歌映射到 1，
+   *   于是同一首歌内部就有了看得见的起伏，跨歌曲也不用重新标定。
+   *
+   * 拍点用"E 相对慢包络的上升量"，阈值按近期最大上升量自适应，
+   * 并带 140ms 不应期 —— 稳定音量不会持续触发（v1 的 bug：onset 恒定 → ratio 恒 > 阈值
+   * → 每帧都重置拍点 → beat 钉在 1，整幅画面死平）。
+   */
+  var AGC_N = 64;              // 3s 滑窗（48ms 取样）
   Scene2D.prototype._analyze = function () {
-    var A = this.audio, T = (this.tune || TUNE).in;
-    // 用渲染时间轴 t 而不是墙钟：暂停时 t 不走、节奏不会乱跳，也便于离线复现
+    var A = this.audio, T = this.tune || TUNE;
     var now = this.t || 0;
     var dt = this._aLast ? (now - this._aLast) : 0.048;
-    if (!(dt > 0.004) || dt > 0.6) dt = 0.048;   // 同一帧重复 setAudio / 停顿后的兜底
+    if (!(dt > 0.004) || dt > 0.4) dt = 0.048;
     this._aLast = now;
 
-    var prev = (this._aPrev === undefined) ? A.level : this._aPrev;
-    this._aPrev = A.level;
-    var fluxT = Math.min(1, Math.abs(A.level - prev) / dt * T.fluxGain);
-    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * T.fluxSmooth;
+    // 电平：从 bass/mid/high 取一个偏"听感响度"的组合
+    var lvl = 0.55 * (A.bass || 0) + 0.30 * (A.mid || 0) + 0.15 * (A.high || 0);
+    // 拖动进度条/切歌时音频会瞬断 1~3 帧，直接归零会让画面抽一下；
+    // 用 300ms 保持 + 缓慢衰减，过渡是连续的。
+    if (lvl < 0.02 && (this._lvlHold || 0) > 0.02 && !this._silentSince) this._silentSince = now;
+    if (this._silentSince && now - this._silentSince > 0.30) this._silentSince = 0;
+    if (!this._silentSince) {
+      this._lvlHold = (this._lvlHold === undefined) ? lvl : Math.max(lvl, this._lvlHold * 0.90);
+    } else {
+      this._lvlHold = (this._lvlHold || 0) * 0.92;
+    }
+    var lv = this._lvlHold;
 
-    // 自适应灵敏度：长期看不清 onset 绝对大小（不同设备/直出差异大），
-    // 用"近期峰值"当参照，弱信号也能触发拍点。
-    this._onPeak = Math.max(T.peakFloor, Math.max(A.onset || 0, (this._onPeak || Math.max(0.30, T.peakFloor)) * 0.94));
-    var onN = Math.min(1, (A.onset || 0) / this._onPeak);
-    if (onN > T.trigRatio && (!this._lastOn || now - this._lastOn > T.minGap)) {
-      if (this._lastOn) {
-        var iv = now - this._lastOn;
-        if (iv > T.ioiMin && iv < T.ioiMax) {
-          this._ioi = this._ioi || [];
-          this._ioi.push(iv);
-          if (this._ioi.length > 12) this._ioi.shift();
-        }
-      }
+    // ---- AGC：滑窗分位数归一 ----
+    if (!this._agc) { this._agc = []; this._agcI = 0; }
+    var buf = this._agc;
+    if (buf.length < AGC_N) buf.push(lv);
+    else { buf[this._agcI % AGC_N] = lv; this._agcI++; }
+    var sorted = buf.slice().sort(function (x, y) { return x - y; });
+    var p15 = sorted[Math.floor(sorted.length * 0.15)] || 0;
+    var p85 = sorted[Math.floor(sorted.length * 0.85)] || 0;
+    var span = Math.max(0.05, p85 - p15);
+    var E = Math.max(0, Math.min(1, (lv - p15) / span));
+    this._E = E;
+
+    // ---- 拍点：相对上升量 + 自适应阈值 + 不应期 ----
+    var env = (this._env === undefined) ? E : this._env;
+    var rise = Math.max(0, E - env);
+    this._env = env + (E - env) * 0.15;
+    this._riseMax = Math.max(rise, (this._riseMax || 0.05) * 0.985);
+    var thr = Math.max(0.05, this._riseMax * 0.45);
+    if (rise > thr && (!this._lastOn || now - this._lastOn > 0.14)) {
       this._lastOn = now;
       this._beatT = now;
     }
-    var bpm = 0;
-    if (this._ioi && this._ioi.length >= 3) {
-      var s = this._ioi.slice().sort(function (x, y) { return x - y; });
-      var med = s[Math.floor(s.length / 2)];
-      if (med > 0) {
-        bpm = 60 / med;
-        while (bpm < T.bpmLo) bpm *= 2;
-        while (bpm > T.bpmHi) bpm /= 2;
-      }
-    }
-    this._bpm = (this._bpm && bpm) ? this._bpm + (bpm - this._bpm) * T.bpmSmooth : (bpm || this._bpm || 0);
     var since = this._beatT ? (now - this._beatT) : 9;
-    var pulse = Math.exp(-since * T.beatDecay);
-    this._beat = (this._beat === undefined) ? pulse : this._beat + (pulse - this._beat) * T.beatSmooth;
-    // 综合响度（平滑），元素丰度与自发光都拿它当主驱动
-    var wsum = Math.max(0.001, T.dynLevel + T.dynBass + T.dynOnset);
-    var dynT = (T.dynLevel * (A.level || 0) + T.dynBass * (A.bass || 0) + T.dynOnset * (A.onset || 0)) / wsum;
-    this._dyn = (this._dyn === undefined) ? dynT : this._dyn + (dynT - this._dyn) * T.dynSmooth;
-    this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0,
-                  dyn: Math.max(0, Math.min(1, this._dyn)),
+    var pulse = Math.exp(-since * 4.6);
+    var sm = 0.30 + 0.50 * T.smooth;          // 平滑旋钮只作用在这条快线上
+    this._beat = (this._beat === undefined) ? pulse : this._beat + (pulse - this._beat) * (0.35 + 0.5 * sm);
+
+    // ---- 变化率（给诊断页看，也用于元素丰度）----
+    var fluxT = Math.min(1, Math.abs(E - (this._Eprev === undefined ? E : this._Eprev)) / Math.max(0.01, dt) * 0.25);
+    this._Eprev = E;
+    this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * (0.12 + 0.3 * T.smooth);
+
+    // 综合响度（元素丰度/打光继续用这个键）
+    this._dyn = E;
+
+    this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0, dyn: E,
+                  E: E, lo: p15, hi: p85,
                   raw: {bass: A.bass || 0, mid: A.mid || 0, high: A.high || 0,
                         onset: A.onset || 0, level: A.level || 0}};
     this._auto.drive = this._autoDrive();
+    this._auto.amax = this._amax = Math.max(this._amax || 0, this._auto.drive.amt);
+    this._auto.amin = this._amin = Math.min(this._amin === undefined ? 9 : this._amin, this._auto.drive.amt);
+  };
+
+  /* 拖动进度/切歌时清掉 AGC 与拍点状态，并把当前幅度作为过渡起点，避免"闪一下" */
+  Scene2D.prototype.resetEnv = function () {
+    this._agc = []; this._agcI = 0;
+    this._env = undefined; this._E = undefined; this._Eprev = undefined;
+    this._lastOn = 0; this._beatT = 0; this._silentSince = 0; this._riseMax = 0.05;
+    this._amax = this._amin = undefined;
+    this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
   };
 
   Scene2D.prototype.autoOf = function () { return this._auto || {bpm: 0, flux: 0, beat: 0}; };
@@ -1070,46 +1073,56 @@
    *   twinkle 拍点 + 变化率     0.75 ~ 2.70
    * 静音时落在下限附近（不归零），所以暂停/直出无频谱时仍有慢呼吸，不会死板。 */
   Scene2D.prototype._autoDrive = function () {
-    var AU = this._auto;
-    var T = (this.tune || TUNE);
-    var beat = AU ? Math.max(0, Math.min(1, AU.beat || 0)) : 0;
-    var flux = AU ? Math.max(0, Math.min(1, AU.flux || 0)) : 0;
-    var bpmN = AU ? Math.max(0, Math.min(1, (AU.bpm || 0) / Math.max(1, T.in.bpmRef))) : 0;
-    var dyn = (this._dyn === undefined) ? 0 : Math.max(0, Math.min(1, this._dyn));
-    var out = {};
-    Object.keys(T.out).forEach(function (k) {
-      var o = T.out[k];
-      var ws = o.dyn + o.beat + o.flux + o.bpm;
-      var n = ws > 0 ? (o.dyn * dyn + o.beat * beat + o.flux * flux + o.bpm * bpmN) / ws : 0;
-      n = Math.max(0, Math.min(1, n));
-      out[k] = o.min + (o.max - o.min) * n;
-    });
+    var T = this.tune || TUNE;
+    var AU = this._auto || {};
+    // 以 _auto 为准（它就是对外发布的节奏状态），便于外部注入/回放
+    var E = Math.max(0, Math.min(1, AU.E !== undefined ? AU.E : (this._E || 0)));
+    var beat = Math.max(0, Math.min(1.2, AU.beat !== undefined ? AU.beat : (this._beat || 0)));
+    var dep = Math.max(0, Math.min(2, T.depth));
+    // 中心线在 0.55 左右：安静段也有基础微光，副歌整体抬起来
+    var core = 0.55 + (0.85 * E * dep) + 0.55 * beat;
+    var out = {
+      amt: core * T.amt,
+      speed: (0.60 + 0.80 * E) * T.speed,
+      size: 0.92 + 0.18 * E + 0.10 * beat,
+      density: core * T.amt,
+      twinkle: (0.55 + 0.75 * E + 1.10 * beat) * T.sparkle
+    };
+    // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
+    if (this._fade) {
+      var age = (this.t || 0) - this._fade.t0;
+      var k = Math.max(0, Math.min(1, age / 0.35));
+      if (k >= 1) this._fade = null;
+      else {
+        var from = this._fade.from;
+        out.amt = from + (out.amt - from) * k;
+        out.density = out.amt;
+      }
+    }
+    this._lastAmt = out.amt;
     return out;
   };
-  Scene2D.prototype.setTune = function (t) {
-    if (!t) return this.tune || TUNE;
-    var base = cloneTune(TUNE);
-    var src = cloneTune(t);
-    ['in', 'vis', 'out'].forEach(function (grp) {
-      Object.keys(base[grp]).forEach(function (k) {
-        if (grp === 'out') base.out[k] = Object.assign({}, base.out[k], (src.out && src.out[k]) || {});
-        else if (src[grp] && src[grp][k] !== undefined) base[grp][k] = Number(src[grp][k]);
-      });
-    });
-    this.tune = base;
-    return this.tune;
-  };
-  Scene2D.prototype.tuneOf = function () { return cloneTune(this.tune || TUNE); };
-  /* 兼容旧调用：自动关着时返回"不干预"的 1，开着时返回 1（调用方改用 _autoDrive） */
+  /* 兼容旧调用：v2 不再有"乘子"，恒 1 */
   Scene2D.prototype._autoMul = function () {
     return {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1};
   };
+
+  Scene2D.prototype.setTune = function (t) {
+    if (!t) return this.tune || TUNE;
+    this.tune = cloneTune(t);
+    return this.tune;
+  };
+
+  Scene2D.prototype.tuneOf = function () { return cloneTune(this.tune || TUNE); };
+
+  // 呈现常量（不再暴露成参数：调它们只会得到"更糊"或"更脏"，不是用户能判断的量）
+  var VFIX = {gain: 1.00, base: 0.72, high: 0.34, onset: 0.30, zoom: 1.04};
 
   Scene2D.prototype._shimmerDraw = function (g, W, H) {
     var SH = this.shim, A = this.audio, t0 = this.t;
     if (!SH || this.shimOn === false || !SH.layers || !SH.layers.length) return 0;
     var P = this.shimP || {};
-    var V = (this.tune || TUNE).vis;
+    var V = VFIX;
     var autoOn = !(this.fx && this.fx.shimAuto === false);
     var D = this._autoDrive();
     // 跟随节奏：参数完全由音频决定；关掉才用场景 binding × 手调滑杆

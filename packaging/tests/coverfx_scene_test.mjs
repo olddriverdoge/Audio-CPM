@@ -544,7 +544,8 @@ const auto = await p.evaluate(async () => {
   r.drawAt(4.0);
   const quiet = mean();
   // 直接给定节奏分析结果（等价于 128BPM、有明显起伏、刚踩到拍点），避免测试依赖真实时钟
-  r._auto = {bpm: 128, flux: 0.9, beat: 1};
+  // v2 的驱动量是归一化能量 E + 拍点；这里直接注入，等价于 128BPM、副歌段、刚踩到拍点
+  r._auto = {bpm: 128, flux: 0.9, beat: 1, E: 0.88};
   r.drawAt(4.0);
   const loud = mean();
   r.setFx({shimAuto: false});
@@ -811,16 +812,44 @@ check('打光保留色系（点亮的同时不把画面洗成灰白）',
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 
-/* 0.7.13：调参表结构（输入侧 18 项 + 外观 5 项 + 输出 5 组） */
+/* 调参表 v2：五个旋钮 */
 const tuneChk = await p.evaluate(() => {
   const T = window.Scene2D && Scene2D.tuneDefaults;
   if (!T) return {has: false};
-  return {has: true, inN: Object.keys(T.in).length, visN: Object.keys(T.vis).length,
-          outN: Object.keys(T.out).length,
-          amt: T.out.amt.min + '-' + T.out.amt.max, gain: T.vis.gain};
+  return {has: true, keys: Object.keys(T).sort(), amt: T.amt};
 });
-check('调参表含完整输入/外观/输出三组系数', tuneChk.has && tuneChk.inN >= 18 && tuneChk.visN === 5 && tuneChk.outN === 5,
+check('调参表 v2 只有五个旋钮', tuneChk.has &&
+  JSON.stringify(tuneChk.keys) === JSON.stringify(['amt','depth','smooth','sparkle','speed','v']),
   JSON.stringify(tuneChk));
+
+/* 关键回归：电平被压平的音乐也要跑满量程（这是"正常播放没变化"的根因） */
+const dyn = await p.evaluate(async () => {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 720;
+  const sc = {v: '1.5', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+              params: {shimmer: 0.5}, bindings: {shimmer: '0.5'}}]};
+  const R = new Scene2D(cv);
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 7});
+  let t = 0; const amts = [], beats = [];
+  for (let i = 0; i < 200; i++) {
+    t += 0.048;
+    const wob = 0.80 + 0.03 * Math.sin(t * 0.7);        // 压平：只在 0.77~0.83 抖
+    const on = Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 2.0)), 6);
+    R.setAudio({bass: wob, mid: wob * 0.95, high: wob * 0.9, onset: on * 0.6});
+    R.drawAt(t);
+    amts.push(R._auto.drive.amt); beats.push(R._auto.beat);
+  }
+  const before = R._auto.drive.amt;
+  R.resetEnv();
+  R.setAudio({bass: 0.8, mid: 0.75, high: 0.7, onset: 0.2});
+  R.drawAt(t + 0.016);
+  return {range: Math.max(...amts) - Math.min(...amts), beatRange: Math.max(...beats) - Math.min(...beats),
+          jump: Math.abs(R._auto.drive.amt - before)};
+});
+check('压平的音乐上强度仍跑满量程（AGC）', dyn.range > 0.5, JSON.stringify(dyn));
+check('拍点有起伏而不是钉死在 1', dyn.beatRange > 0.3, JSON.stringify(dyn));
+check('拖进度/resetEnv 后幅度不跳变', dyn.jump < 0.06, JSON.stringify(dyn));
 
 await b.close();
 srv.close();

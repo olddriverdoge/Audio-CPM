@@ -368,59 +368,57 @@ check('播放管理里的 VFX 开关与当前状态一致（默认开）',
   vfxPlay.has && vfxPlay.on === vfxPlay.lib, JSON.stringify(vfxPlay));
 
 
-/* ---------- 0.7.12 调参台 ---------- */
+/* ---------- 调参台 v2：五个旋钮 ---------- */
 const vtBuild = w.eval(`(() => {
   VfxPanel.open(); VfxPanel.showTab('tune');
-  const inp = document.querySelectorAll('#vfx-tab-tune #vt-in input[data-in]');
-  const outs = document.querySelectorAll('#vfx-tab-tune #vt-out .vt-out');
-  return {inN: inp.length, outN: outs.length,
-          hasObs: !!document.getElementById('vt-obs-btn'),
-          hasJson: !!document.getElementById('vt-json'),
-          defaults: !!(window.Scene2D && Scene2D.tuneDefaults)};
+  const knobs = document.querySelectorAll('#vfx-tab-tune #vt-knobs input[data-knob]');
+  return {knobs: knobs.length, hasChan: !!document.getElementById('vt-chan'),
+          hasLive: !!document.getElementById('vt-live'),
+          defaults: !!(window.Scene2D && Scene2D.tuneDefaults),
+          defKeys: window.Scene2D ? Object.keys(Scene2D.tuneDefaults).sort() : []};
 })()`);
-check('调参台渲染出全部输入系数与 5 个输出参数', vtBuild.inN >= 18 && vtBuild.outN === 5, JSON.stringify(vtBuild));
-check('调参台提供一键标定与导出口', vtBuild.hasObs && vtBuild.hasJson, JSON.stringify(vtBuild));
+check('调参台只留五个旋钮 + 通道状态',
+  vtBuild.knobs === 5 && vtBuild.hasChan && vtBuild.hasLive, JSON.stringify(vtBuild));
+check('调参表 v2 只有强度/速度/闪烁/起伏/平滑',
+  JSON.stringify(vtBuild.defKeys) === JSON.stringify(['amt','depth','smooth','sparkle','speed','v']),
+  JSON.stringify(vtBuild.defKeys));
 
 const vtExport = w.eval(`(() => {
-  const txt = VfxTune.exportJson();
-  const p = JSON.parse(txt);
-  return {kind: p.kind, inKeys: Object.keys(p.tune.in).length, outKeys: Object.keys(p.tune.out).length,
-          peak: p.tune.in.peakDecay};
+  const p = JSON.parse(VfxTune.exportJson());
+  return {kind: p.kind, ver: p.ver, keys: Object.keys(p.tune).sort(), hasSample: !!p.sample};
 })()`);
-check('导出的预设包含完整 in/out 表', vtExport.kind === 'vfx-tune' && vtExport.inKeys >= 18 && vtExport.outKeys === 5,
-  JSON.stringify(vtExport));
+check('导出的预设是 v2 结构（五旋钮 + 现场快照）',
+  vtExport.kind === 'vfx-tune' && vtExport.ver === 2 && vtExport.hasSample &&
+  vtExport.keys.indexOf('amt') >= 0 && vtExport.keys.indexOf('depth') >= 0, JSON.stringify(vtExport));
 
 const vtImport = w.eval(`(() => {
   const pack = JSON.parse(VfxTune.exportJson());
-  pack.tune.out.amt.min = 0.5; pack.tune.out.amt.max = 1.9;
-  pack.tune.in.trigRatio = 0.62;
+  pack.tune.amt = 1.75; pack.tune.depth = 0.5;
   const r = VfxTune.importJson(JSON.stringify(pack));
-  const opt = CoverFx.options();
-  return {ok: r.ok, stored: !!(opt.tune && opt.tune.out), amtMax: opt.tune && opt.tune.out.amt.max,
-          trig: opt.tune && opt.tune.in.trigRatio};
+  const t = CoverFx.options().tune;
+  return {ok: r.ok, amt: t && t.amt, depth: t && t.depth};
 })()`);
 await sleep(120);
-check('导入预设后写入配置并生效（可回传做预设）',
-  vtImport.ok && vtImport.stored && Math.abs(vtImport.amtMax - 1.9) < 1e-6 && Math.abs(vtImport.trig - 0.62) < 1e-6,
+check('导入预设后写入配置并生效',
+  vtImport.ok && Math.abs(vtImport.amt - 1.75) < 1e-6 && Math.abs(vtImport.depth - 0.5) < 1e-6,
   JSON.stringify(vtImport));
 
 const vtInput = w.eval(`(() => {
-  const el = document.querySelector('#vfx-tab-tune input[data-in="fluxGain"]');
-  el.value = '1.40';
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  return CoverFx.options().tune.in.fluxGain;
+  const el = document.querySelector('#vfx-tab-tune input[data-knob="sparkle"]');
+  el.value = '1.35';
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  return CoverFx.options().tune.sparkle;
 })()`);
-check('输入侧数值可直接改并落盘', Math.abs(vtInput - 1.4) < 1e-6, String(vtInput));
+check('旋钮拖动直接落盘', Math.abs(vtInput - 1.35) < 1e-6, String(vtInput));
 
 const vtReset = w.eval(`(() => {
-  VfxTune.applyPreset(1.0);
+  VfxTune.applyPreset('std');
   const t = VfxTune.tune;
-  return {amtMin: t.out.amt.min, amtMax: t.out.amt.max};
+  return {amt: t.amt, depth: t.depth, smooth: t.smooth};
 })()`);
 await sleep(80);
-check('预设档位能覆盖回出厂范围', Math.abs(vtReset.amtMin - 0.34) < 0.02 && Math.abs(vtReset.amtMax - 1.46) < 0.02,
-  JSON.stringify(vtReset));
-
+check('预设档位覆盖回标准值',
+  Math.abs(vtReset.amt - 1.0) < 1e-6 && Math.abs(vtReset.depth - 1.0) < 1e-6, JSON.stringify(vtReset));
 
 /* ---------- 0.7.13 通道诊断 ---------- */
 const tapShape = w.eval(`(() => {
@@ -430,26 +428,12 @@ const tapShape = w.eval(`(() => {
 check('暴露原始通道诊断（不依赖渲染器）',
   tapShape.has && tapShape.hasRaw && 'alive' in tapShape && 'src' in tapShape, JSON.stringify(tapShape));
 
-const sense = w.eval(`(() => {
+const senseGone = w.eval(`(() => {
   VfxPanel.showTab('tune');
-  document.getElementById('vt-sense').click();
-  const t = CoverFx.options().tune;
-  return {floor: t.in.peakFloor, trig: t.in.trigRatio, flux: t.in.fluxGain, gain: t.vis.gain};
+  return {hasSense: !!document.getElementById('vt-sense'), knobs: document.querySelectorAll('#vt-knobs input[data-knob]').length};
 })()`);
-await sleep(100);
-check('灵敏度拉满把输入侧推到最灵敏且抬高总增益',
-  Math.abs(sense.floor - 0.04) < 1e-6 && Math.abs(sense.trig - 0.10) < 1e-6 &&
-  Math.abs(sense.flux - 2.0) < 1e-6 && Math.abs(sense.gain - 2.0) < 1e-6, JSON.stringify(sense));
-
-const senseOff = w.eval(`(() => {
-  document.getElementById('vt-sense-off').click();
-  const t = CoverFx.options().tune;
-  return {floor: t.in.peakFloor, gain: t.vis.gain};
-})()`);
-await sleep(100);
-check('可一键恢复出厂灵敏度', Math.abs(senseOff.floor - 0.22) < 1e-6 && Math.abs(senseOff.gain - 1.0) < 1e-6,
-  JSON.stringify(senseOff));
-
+check('v2 去掉"灵敏度拉满"这类隐参数按钮（只留五个旋钮）',
+  senseGone.hasSense === false && senseGone.knobs === 5, JSON.stringify(senseGone));
 
 /* ---------- 0.7.14 AAudio 输出端计量 ---------- */
 const aaTap = w.eval(`(() => {

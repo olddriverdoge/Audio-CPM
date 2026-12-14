@@ -658,6 +658,7 @@ function createPlayPanel() {
     if (!seeking) return;
     if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     seeking = false;
+    if (typeof CoverFx !== 'undefined' && CoverFx.onSeek) CoverFx.onSeek();
     const d = Player.duration();
     if (d > 0) Player.seekSec(Number(seek.value));
   };
