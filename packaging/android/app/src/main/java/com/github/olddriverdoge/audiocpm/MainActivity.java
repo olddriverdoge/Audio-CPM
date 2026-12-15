@@ -1,6 +1,7 @@
 package com.github.olddriverdoge.audiocpm;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.app.AlertDialog;
@@ -146,6 +147,12 @@ public class MainActivity extends Activity {
             @android.webkit.JavascriptInterface
             public String spectrum() {
                 try { return AudioCpmBridge.spectrum(); } catch (Throwable t) { return "{}"; }
+            }
+
+            // 封面动效用：只读电平，永远新鲜，不受声谱面板是否展开影响
+            @android.webkit.JavascriptInterface
+            public String meter() {
+                try { return AudioCpmBridge.meter(); } catch (Throwable t) { return "{}"; }
             }
 
             @android.webkit.JavascriptInterface
@@ -339,6 +346,57 @@ public class MainActivity extends Activity {
                 }
             }
         }, "AudioCpmNative");
+
+        /*
+         * 返回三档的两个宿主能力：
+         *   finishApp()  —— 档 3「退出 App」，由页面主动调用，不靠返回键穿透
+         *   haptic(ms)   —— 手势跨档反馈。WebView 的 navigator.vibrate 依赖 VIBRATE 权限且部分 ROM 静默丢弃，
+         *                   直接走 Vibrator 更可靠
+         */
+        webView.addJavascriptInterface(new Object() {
+            @android.webkit.JavascriptInterface
+            public void finishApp() {
+                runOnUiThread(() -> {
+                    try { finishAndRemoveTask(); } catch (Throwable t) { finish(); }
+                });
+            }
+
+            /** 设备档位：封面动效据此判断是否默认关闭（低端机不加载）。 */
+            @android.webkit.JavascriptInterface
+            public String deviceProfile() {
+                try {
+                    ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    if (am != null) am.getMemoryInfo(mi);
+                    long total = mi.totalMem;
+                    boolean low = (am != null && am.isLowRamDevice()) || total < 3584L * 1024 * 1024;
+                    JSONObject j = new JSONObject();
+                    j.put("lowRam", low);
+                    j.put("totalRamMb", total / (1024 * 1024));
+                    j.put("sdk", Build.VERSION.SDK_INT);
+                    j.put("abi", Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "");
+                    return j.toString();
+                } catch (Throwable t) {
+                    return "{\"lowRam\":false}";
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            public void haptic(int ms) {
+                try {
+                    android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+                    if (v == null || !v.hasVibrator()) return;
+                    int d = Math.max(5, Math.min(60, ms));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        v.vibrate(android.os.VibrationEffect.createOneShot(
+                                d, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                    } else {
+                        v.vibrate(d);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "AudioCpmHost");
         WebView.setWebContentsDebuggingEnabled(true);
         root.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -498,6 +556,41 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (webView != null) webView.evaluateJavascript(js, null);
         });
+    }
+
+    /*
+     * 系统返回键/手势 → 完全由页面接管，按"返回深度"逐档消费：
+     *   档 1 组件内返回（子目录→上级、曲库组内→分组层）
+     *   档 2 退出组件（关闭当前浮窗）
+     *   档 3 退出 App
+     * NavHub.step() 同步返回 '1'（还在 App）/ '0'（该退出了）。
+     * 这样三档在手势与返回键上是同一套判断，不会出现"返回键直接杀进程"。
+     */
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (webView == null) {
+            exitFromBack();
+            return;
+        }
+        final String js = "try{(typeof NavHub!=='undefined')?String(NavHub.step()):'0'}catch(e){'0'}";
+        try {
+            webView.evaluateJavascript(js, value -> {
+                boolean stay = value != null && value.indexOf('1') >= 0;
+                if (!stay) runOnUiThread(this::exitFromBack);
+            });
+        } catch (Throwable t) {
+            exitFromBack();
+        }
+    }
+
+    /* 不能在 lambda 里写 super.onBackPressed()，单独抽一层。 */
+    private void exitFromBack() {
+        try {
+            super.onBackPressed();
+        } catch (Throwable ignored) {
+            finish();
+        }
     }
 
     @Override

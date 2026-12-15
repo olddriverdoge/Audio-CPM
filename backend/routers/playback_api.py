@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """本地 HiFi 播放控制（Android 原生桥；Termux 返回 not_supported）。"""
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 import os
 import time
 
-from .. import native_bridge
+from .. import coverfx, native_bridge
 from ..config import DATA_DIR
+from ..simple import qs
 from ..storage import parse_ref
 
 
@@ -85,6 +86,38 @@ async def playback_state(request):
     return JSONResponse(await run_in_threadpool(native_bridge.playback_state))
 
 
+def _diag_text(p: dict) -> str:
+    st = p.get('state') or {}
+    fx = p.get('coverfx') or {}
+
+    def v(x, dash='-'):
+        return dash if x is None or x == '' else str(x)
+    lines = [
+        'Audio-CPM 播放诊断',
+        '=' * 40,
+        '播放状态: playing=%s  位置=%sms / %sms' % (v(st.get('playing')), v(st.get('positionMs')), v(st.get('durationMs'))),
+        '当前曲目: ' + str(st.get('path') or '(未播放)'),
+        '输出模式: ' + str(st.get('outputMode') or ''),
+        '采样率  : %s Hz / %s bit / %s ch' % (v(st.get('sampleRate')), v(st.get('bitDepth')), v(st.get('channels'))),
+        '',
+        '封面动效',
+        '-' * 40,
+        '路径解析: %s  exists=%s' % (v(fx.get('kind')), v(fx.get('exists'))),
+        '内嵌封面: %s  (%s bytes)' % (v(fx.get('has_cover')), v(fx.get('cover_bytes'))),
+        'ffmpeg  : ' + str(fx.get('ffmpeg')),
+        '结果    : ' + str(fx.get('mode') or fx.get('error') or '') +
+        ('  (已跳过：专辑标记不动效)' if fx.get('skipped') else ''),
+        '判定分数: ' + v(fx.get('score')),
+        '缓存命中: ' + str(fx.get('cached')),
+        '判定依据: ' + str(fx.get('why') or ''),
+        '资产    : %s | %s' % (v(fx.get('subject')), v(fx.get('bg'))),
+        '提示    : %s' % ('加 ?recalc=1 可强制重算并覆盖旧缓存' if fx.get('cached') else ''),
+    ]
+    if p.get('errorLog'):
+        lines += ['', '播放错误日志', '-' * 40, p['errorLog'][-800:]]
+    return '\n'.join(lines) + '\n'
+
+
 async def playback_diag(request):
     """真机排查入口：浏览器打开 http://127.0.0.1:8765/api/playback/diag 即可。"""
     st = await run_in_threadpool(native_bridge.playback_state)
@@ -106,15 +139,31 @@ async def playback_diag(request):
             wlog = '\n'.join(lines[-25:])
     except Exception:
         pass
-    return JSONResponse({
+    # 封面动效诊断：直接用当前播放路径跑一次（不用手工拼 /api/coverfx/get 的 path 参数）
+    fx = None
+    try:
+        cur = (st or {}).get('path') or ''
+        compute = qs(request, 'fx', '1') not in ('0', 'false', 'no')
+        recalc = qs(request, 'recalc', '') in ('1', 'true', 'yes')
+        fx = await run_in_threadpool(coverfx.diag, cur, '', coverfx.DEFAULT_PX, compute, recalc)
+        fx['stats'] = await run_in_threadpool(coverfx.stats)
+    except Exception as e:
+        fx = {'ok': False, 'error': str(e)[:300]}
+
+    payload = {
         'ok': True,
         'android': bool(os.environ.get('AC2_ANDROID')),
         'bridge': native_bridge.playback_available(),
         'state': st,
         'spectrum': sp,
+        'coverfx': fx,
         'errorLog': err,
         'waveformLog': wlog,
-    })
+    }
+    # ?fmt=text：浏览器里直接看一段人读摘要
+    if qs(request, 'fmt', '') == 'text':
+        return PlainTextResponse(_diag_text(payload))
+    return JSONResponse(payload)
 
 
 async def playback_queue(request):

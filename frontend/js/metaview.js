@@ -213,6 +213,9 @@ function createMetaView(container, opts) {
 /* ---------------- MetaFloat：元数据独立浮窗（与频谱浮窗同交互：拖动/缩放/记忆） ---------------- */
 function createMetaFloat() {
   const box = document.getElementById('meta-float');
+  /* 元数据内容每次重建（改动频繁），滚动位置按固定 key 记忆。 */
+  const bodyEl = document.getElementById('meta3');
+  if (bodyEl && typeof Memo !== 'undefined') Memo.bindScroll(bodyEl, 'meta:body');
   const fab = document.getElementById('meta-fab');
   const head = document.getElementById('mf-head');
   const trackEl = document.getElementById('mf-track');

@@ -44,8 +44,75 @@ const Settings = (() => {
       lang.value = I18n.mode;
       lang.onchange = () => I18n.setLocale(lang.value);
     }
-    const langLink = document.getElementById('lang-hint-open');
-    if (langLink) {
+    /* 列表字号档位：只存一个档位名，字号/行高/列宽由 Typography 推导 */
+    const den = document.getElementById('row-density');
+    if (den && typeof Typography !== 'undefined') {
+      den.value = Typography.densityName();
+      den.onchange = () => {
+        Typography.setDensity(den.value);
+        hint('列表字号已切换：' + (Typography.LABELS[den.value] || den.value));
+      };
+    }
+    /* ---------------- 封面动效 ---------------- */
+    if (typeof CoverFx !== 'undefined') {
+      const status = document.getElementById('fx-status');
+      const badge = document.getElementById('fx-badge');
+      // 0.7.18：所有封面动效开关/参数只留在「播放管理 → VFX」，
+      // 设置页只显示状态与维护动作（计算/跳过专辑/清缓存），避免两处配置打架。
+      const paintFx = () => {
+        const o = CoverFx.options();
+        if (badge) badge.textContent = o.on ? '已开启' : '已关闭';
+      };
+      const refreshStats = async (suffix) => {
+        const st = await CoverFx.stats();
+        if (!status) return;
+        if (!st) { status.textContent = '统计读取失败'; return; }
+        status.textContent = (CoverFx.options().on ? '已开启' : '默认关闭') +
+          ' · 已缓存 ' + (st.active || 0) + ' 张 / ' + (st.mb || 0) + 'MB' +
+          ' · 上限 ' + (st.limit_mb || 300) + 'MB' +
+          (st.skipped_albums ? ' · ' + st.skipped_albums + ' 张专辑已标记不动效' : '') +
+          (suffix || '');
+      };
+      paintFx();
+      refreshStats();
+      /* 状态必须显示在本区块里：Settings.hint() 写的是音频输出面板的 #cfg-hint，
+         在设置页看不见，点了就像"没反应"。 */
+      const say = msg => { if (status) status.textContent = msg; };
+      const cp = document.getElementById('fx-compute');
+      if (cp) cp.onclick = async () => {
+        const cur = CoverFx.current();
+        say('正在计算…（' + (cur.path ? Utils.basename(cur.path) : '未播放') + '）');
+        cp.disabled = true;
+        const d = await CoverFx.force();
+        cp.disabled = false;
+        if (!d) { say('请求失败：后端没有响应'); return; }
+        if (d.error === 'no_track') { say('没有正在播放的曲目；先播一首再点计算'); return; }
+        if (d.error === 'unsupported_source') { say('WebDAV 曲目暂不支持动效'); return; }
+        if (d.error === 'no_cover') { say('这首没有内嵌封面（AIFF/WAV 常见），无法生成动效'); return; }
+        if (d.error === 'request_failed') { say('请求超时或被中断，稍后再试'); return; }
+        if (!d.ok) { say('生成失败：' + (d.error || 'unknown')); return; }
+        if (!d.mode || d.mode === 'none') { say('已跳过：这张专辑被标记为无需动效'); return; }
+        await refreshStats(' · 已生成 ' + d.mode + (d.cached ? '（缓存命中）' : '') +
+            (d.params && d.params.period ? ' · ' + d.params.period + 's' : ''));
+      };
+      /* VFX 管理与参数面板全部在「播放管理 → VFX」（vfxpanel.js），这里只剩维护动作 */
+      const sk = document.getElementById('fx-skip');
+      if (sk) sk.onclick = async () => {
+        const album = (Player && Player.meta && Player.meta.album) || '';
+        if (!album) { say('当前曲目没有专辑标签，无法按专辑标记'); return; }
+        await CoverFx.skipAlbum(album, true);
+        say('已标记《' + album + '》不动效；恢复需清除缓存');
+        refreshStats();
+      };
+      const cl = document.getElementById('fx-clear');
+      if (cl) cl.onclick = async () => {
+        const r = await CoverFx.clearCache('all');
+        say('动效缓存已清除' + (r && r.removed ? '（' + r.removed + ' 张）' : ''));
+        refreshStats();
+      };
+    }
+
+    const langLink = document.getElementById('lang-hint-open');    if (langLink) {
       langLink.addEventListener('click', e => {
         const b = window.AudioCpmNative;
         if (!b || typeof b.openExternalUrl !== 'function') return;

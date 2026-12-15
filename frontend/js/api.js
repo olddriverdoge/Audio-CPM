@@ -85,6 +85,10 @@ const Api = (() => {
     librarySearch: (q, fields) => jfetch('/api/library/search?q=' + enc(q || '') +
       '&fields=' + enc((fields || []).join(',')) + '&limit=200'),
     libraryAlbum: path => jfetch('/api/library/album?path=' + enc(path)),
+    libraryGroups: (field, q) => jfetch('/api/library/groups?field=' + enc(field || 'folder') +
+      '&q=' + enc(q || '') + '&limit=800'),
+    libraryGroup: (field, key) => jfetch('/api/library/group?field=' + enc(field || 'folder') +
+      '&key=' + enc(key || '') + '&limit=2000'),
     audioDevices: () => jfetch('/api/audio/devices'),
     setAudioDevice: id => jpost('/api/audio/device', {id: Number(id) || 0}),
     setAudioFocus: enabled => jpost('/api/audio/focus', {enabled: !!enabled}),

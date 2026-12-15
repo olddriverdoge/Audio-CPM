@@ -643,6 +643,33 @@ public class AudioCpmBridge {
     private static volatile String cachedSpectrum = null;
     private static volatile int cachedSpectrumSeq = -1;
 
+    /* 轻量实时电平：只读输出端的 atomics，**不经过 spectrum() 的 seq 缓存**。
+     *
+     * 为什么必须单独一个入口：spectrum() 的 JSON 按 SpectrumProcessor.getSeq() 缓存，
+     * 而"未展开声谱时 setEnabled(false) → 整个分析不跑 → seq 不涨 → 缓存永不失效"。
+     * 于是封面动效读到的 meter / meterFrames 全是冻结值：没展开声谱就"迟钝"，
+     * 一展开声谱（seq 恢复推进、缓存每帧重建）就突然"活过来"甚至过冲。
+     * 电平跟频谱分析本来是两件事，不该互相绑架。这里直接读 5 个 float + 1 个 long。 */
+    public static String meter() {
+        try {
+            float[] m = AaudioAudioSink.meter();
+            long f = AaudioAudioSink.meterFrames();
+            StringBuilder sb = new StringBuilder(96);
+            sb.append("{\"ok\":true,\"sink\":\"").append(AaudioAudioSink.isNativeActive() ? "aaudio" : "exo")
+              .append("\",\"meterFrames\":").append(f).append(",\"meter\":[");
+            if (m != null) {
+                for (int i = 0; i < m.length; i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(Math.round(m[i] * 1000) / 1000.0);
+                }
+            }
+            sb.append("]}");
+            return sb.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false}";
+        }
+    }
+
     public static String spectrum() {
         int sq = SpectrumProcessor.getSeq();
         String c = cachedSpectrum;
@@ -667,6 +694,15 @@ public class AudioCpmBridge {
             appendFloats(sb, lb);
             sb.append("],\"spec\":[");
             appendFloats(sb, sp);
+            // 输出端计量（AAudio 直出时唯一可信的音量来源：ExoPlayer 处理器可能整段不跑）
+            float[] meter = AaudioAudioSink.meter();
+            sb.append("],\"sink\":\"").append(AaudioAudioSink.isNativeActive() ? "aaudio" : "exo")
+              .append("\",\"meterFrames\":").append(AaudioAudioSink.meterFrames())
+              .append(",\"meter\":[");
+            if (meter != null) for (int i = 0; i < meter.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(Math.round(meter[i] * 1000) / 1000.0);
+            }
             sb.append("]}");
             cachedSpectrum = sb.toString();
             cachedSpectrumSeq = sq;

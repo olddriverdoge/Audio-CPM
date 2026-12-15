@@ -1,0 +1,12 @@
+import {JSDOM} from './node_modules/jsdom/lib/api.js';
+import fs from 'fs';
+const dom=new JSDOM('<!doctype html><body></body>',{url:'http://x/',pretendToBeVisual:true});
+const w=dom.window; global.window=w; global.document=w.document; global.localStorage=w.localStorage;
+global.CustomEvent=w.CustomEvent; global.Image=w.Image;
+w.eval(fs.readFileSync('../../frontend/js/fxlib.js','utf8'));
+w.eval(fs.readFileSync('../../frontend/js/scene-renderer.js','utf8'));
+const FX=w.FxLib, R=w.SceneRenderer;
+console.log('setParam', JSON.stringify(FX.setParam('leaf','size',0.05)), JSON.stringify(FX.setParam('leaf','count',9)));
+const sc={tag:'forest',layers:[{id:'g',type:'base'}],pool:[{element:'leaf'},{element:'leaf'}]};
+const ls=R.buildLayers(sc,5).filter(l=>l.element==='leaf');
+console.log(JSON.stringify(ls.map(l=>({s:l.params.size,c:l.count}))));

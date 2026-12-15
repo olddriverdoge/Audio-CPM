@@ -1,0 +1,13 @@
+import {JSDOM} from './node_modules/jsdom/lib/api.js';
+import fs from 'fs';
+const dom=new JSDOM('<!doctype html><body></body>',{url:'http://x/',pretendToBeVisual:true});
+const w=dom.window; global.window=w; global.localStorage=w.localStorage; global.CustomEvent=w.CustomEvent;
+let src=fs.readFileSync('../../frontend/js/fxlib.js','utf8');
+src=src.replace("if (ov) {","if (ov) { window.__hit=(window.__hit||0)+1;");
+src=src.replace("function apply(layers, tag, seed) {","function apply(layers, tag, seed) { window.__call=(window.__call||0)+1; window.__ov=JSON.stringify(state.over);");
+w.eval(src);
+w.eval(fs.readFileSync('../../frontend/js/scene-renderer.js','utf8'));
+w.FxLib.setParam('leaf','size',0.05);
+const sc={tag:'forest',layers:[{id:'g',type:'base'}],pool:[{element:'leaf'}]};
+const ls=w.SceneRenderer.buildLayers(sc,5).filter(l=>l.element==='leaf');
+console.log('call',w.__call,'hit',w.__hit,'ov',w.__ov,'res',JSON.stringify(ls.map(l=>l.params.size)));

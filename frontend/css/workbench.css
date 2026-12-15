@@ -234,6 +234,9 @@
   .pf-sf-mode{border:1px solid transparent;background:transparent;color:var(--muted);font:inherit;
     font-size:10.5px;padding:2px 7px;border-radius:5px;cursor:pointer}
   .pf-sf-mode.active{color:var(--accent);border-color:rgba(56,189,248,.42);background:rgba(56,189,248,.16)}
+  .pf-vfx-btn{flex:0 0 auto;margin-left:2px;border-left:1px solid rgba(255,255,255,.10);
+    border-radius:0 5px 5px 0;padding-left:8px}
+  .pf-vfx-btn.active{color:var(--accent);border-color:rgba(56,189,248,.42);background:rgba(56,189,248,.16)}
   .pf-sf-body{position:relative;flex:1 1 auto;min-height:120px;overflow:hidden;touch-action:pan-y}
   .pf-sf-host{position:absolute;inset:0}
 
@@ -409,7 +412,8 @@
      字号、行高、按钮和顶部栏收紧一点；具体窗口位置仍由 WinMgr/Adaptive 决定。 */
   @media (max-width: 430px){
     body{font-size:13.5px}
-    .item.file,.item.dir{min-height:48px}
+    /* 行高不再在这里写死：Typography 会按视口把 --row-h 缩到 0.93，
+       字号/列宽随之等比收窄，避免"行高变了、字号没变"的错位。 */
     .hdr{padding-left:8px;padding-right:8px;gap:5px}
     .modbar{padding-left:8px;padding-right:8px}
     .mod-btn{font-size:11px;padding:3px 8px}
@@ -418,7 +422,6 @@
   }
   @media (max-width: 360px){
     body{font-size:13px}
-    .item.file,.item.dir{min-height:44px}
     .hdr .hdr-btn{height:26px;padding:0 7px}
   }
   @media (orientation: landscape) and (max-height: 520px){
@@ -427,7 +430,6 @@
     body.app-mode .hdr{padding-top:calc(2px + var(--sat,0px))}
     .modbar{padding-top:3px;padding-bottom:3px}
     .mod-btn{font-size:10.8px;padding:2px 7px}
-    .item.file,.item.dir{min-height:40px}
     .play-float,.audio-float,.meta-float,.spectrum-float,.log-float{
       max-height:calc(100vh - 54px)}
   }
@@ -526,3 +528,137 @@ body.float-mode #play-float .mf-head{cursor:move}
 body.float-mode .play-float:not(.queue-collapsed) .pf-sf-sec{display:flex;flex:1 1 auto}
 body.float-mode .play-float:not(.queue-collapsed) .pf-queue{flex:0 1 auto;max-height:36%;min-height:48px}
 body.float-mode #pf-resize{display:block}
+
+/* ---------- 封面动效：元素库 ---------- */
+.fx-elems{display:flex;flex-wrap:wrap;gap:5px;margin:2px 0 6px}
+.fx-elem{border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);
+  color:var(--muted);font:inherit;font-size:10.5px;padding:3px 7px;border-radius:6px;cursor:pointer}
+.fx-elem.on{color:var(--accent);border-color:rgba(56,189,248,.45);background:rgba(56,189,248,.14)}
+.fx-elem.off{opacity:.45;text-decoration:line-through}
+.fx-custom{border-top:1px dashed rgba(255,255,255,.10);margin-top:6px;padding-top:6px}
+.fx-custom summary{font-size:11px;color:var(--muted);cursor:pointer;padding:2px 0}
+.fx-custom-body{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+.fx-custom-body input[type=text]{flex:1 1 120px;min-width:100px}
+.fx-custom-body input[type=number]{width:74px}
+.fx-custom-body input[type=color]{width:34px;height:26px;padding:0;border:1px solid var(--border);background:transparent}
+.fx-custom-list{display:flex;flex-direction:column;gap:4px;margin:2px 0 4px}
+.fx-custom-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+.fx-custom-item b{color:var(--text);font-weight:500}
+
+/* VFX 管理表格（0.7.7） */
+.vfx-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line, #2a2f39); border-radius: 8px; margin: 8px 0 6px; }
+.vfx-table { border-collapse: collapse; font-size: 12px; min-width: 560px; width: 100%; }
+.vfx-table th, .vfx-table td { padding: 4px 6px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line, #222731); }
+.vfx-table th { font-weight: 600; opacity: .8; position: sticky; top: 0; background: var(--panel, #171b22); }
+.vfx-table tr.off { opacity: .45; }
+.vfx-table tr.custom .vfx-name { color: #ffd9a0; }
+.vfx-table .vfx-num { width: 62px; padding: 2px 4px; font-size: 12px; background: transparent; border: 1px solid var(--line, #2a2f39); border-radius: 4px; color: inherit; }
+.vfx-table .vfx-hit { text-align: center; color: #7ddc8a; }
+
+/* 播放管理里的 VFX 面板（0.7.8） */
+.pf-vfx-sec { margin-top: 6px; }
+.vfx-body { max-height: 46vh; overflow-y: auto; overflow-x: hidden; padding: 6px 4px 10px; }
+.vfx-row { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px solid rgba(255,255,255,0.06); flex-wrap: wrap; }
+.vfx-row-txt { flex: 1 1 150px; min-width: 120px; display: flex; flex-direction: column; }
+.vfx-row-txt b { font-size: 12.5px; font-weight: 600; }
+.vfx-row-txt span { font-size: 11px; opacity: .62; line-height: 1.35; }
+.vfx-thumb { width: 34px; height: 34px; border-radius: 6px; flex: 0 0 auto; background: #10141a; }
+.vfx-switch { position: relative; width: 40px; height: 22px; flex: 0 0 auto; cursor: pointer; }
+.vfx-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; }
+.vfx-switch i { position: absolute; inset: 0; border-radius: 999px; background: #333a45; transition: background .16s; }
+.vfx-switch i::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #cfd6e2; transition: transform .16s; }
+.vfx-switch input:checked + i { background: #3d7cf0; }
+.vfx-switch input:checked + i::after { transform: translateX(18px); background: #fff; }
+.vfx-params, .vfx-subparams { flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 10px; padding: 2px 0 2px 42px; }
+.vfx-param { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: .9; }
+.vfx-param > span { flex: 0 0 34px; opacity: .7; }
+.vfx-param input[type=range] { flex: 1 1 auto; min-width: 60px; height: 18px; }
+.vfx-param em { flex: 0 0 34px; font-style: normal; text-align: right; opacity: .75; font-variant-numeric: tabular-nums; }
+.vfx-hint { font-size: 11px; opacity: .6; line-height: 1.45; padding: 4px 2px; }
+.vfx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 6px; padding: 4px 2px 8px; }
+.vfx-chip { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 5px 3px; border-radius: 8px;
+  background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.07); color: inherit; font: inherit; cursor: pointer; }
+.vfx-chip span { font-size: 11px; }
+.vfx-chip i { font-size: 9.5px; font-style: normal; opacity: .55; }
+.vfx-chip.live { border-color: rgba(122,220,140,0.55); box-shadow: 0 0 0 1px rgba(122,220,140,0.25) inset; }
+.vfx-chip.off { opacity: .38; }
+.vfx-chip canvas { width: 40px; height: 40px; border-radius: 6px; }
+.vfx-elcard { grid-column: 1 / -1; padding: 8px; border-radius: 8px; background: rgba(255,255,255,0.05);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 4px 10px; align-items: center; }
+.vfx-elcard b { grid-column: 1 / -1; font-size: 12px; }
+.vfx-elcard .vfx-hint { grid-column: 1 / -1; }
+.vfx-elcard .small { grid-column: 1 / -1; justify-self: start; }
+.vfx-diag { font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; margin: 4px 2px 8px; opacity: .85; }
+
+/* ---------- VFX 调参台（0.7.12） ---------- */
+.vt-sec { margin: 0 0 12px; }
+.vt-sec > b { display: block; font-size: 12px; color: #cfd6e2; margin-bottom: 6px; font-weight: 600; }
+.vt-hint { font-size: 11px; line-height: 1.5; color: #8b93a3; margin-top: 4px; }
+.vt-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; }
+.vt-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #aab3c2; }
+.vt-row > span { flex: 0 0 82px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-row > input[type=range] { flex: 1 1 auto; min-width: 0; height: 16px; }
+.vt-row > input[type=number] { flex: 0 0 52px; width: 52px; }
+.vt-row input[type=number], .vt-out input[type=number] {
+  background: #1b1f27; border: 1px solid #2c323d; border-radius: 5px; color: #dfe4ec;
+  font-size: 11px; padding: 2px 4px; text-align: right;
+}
+.vt-outs { display: flex; flex-direction: column; gap: 8px; }
+.vt-out { background: #171b22; border: 1px solid #232a34; border-radius: 8px; padding: 6px 8px; }
+.vt-out-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; color: #cfd6e2; }
+.vt-out-head em { font-style: normal; color: #7fd4ff; font-variant-numeric: tabular-nums; }
+.vt-out-range, .vt-out-weights { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; }
+.vt-out-range label, .vt-out-weights label { display: flex; align-items: center; gap: 4px; font-size: 10px; color: #8b93a3; }
+.vt-out-range input { width: 54px; }
+.vt-out-weights input { width: 44px; }
+.vt-meters { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 10px; }
+.vt-bar { display: flex; align-items: center; gap: 6px; font-size: 10px; color: #8b93a3; }
+.vt-bar > span { flex: 0 0 40px; }
+.vt-bar > i { flex: 1 1 auto; height: 5px; background: #202632; border-radius: 3px; overflow: hidden; }
+.vt-bar > i > b { display: block; height: 100%; width: 0; transition: width .12s linear; }
+.vt-bar > em { flex: 0 0 30px; font-style: normal; text-align: right; font-variant-numeric: tabular-nums; color: #b8c0cd; }
+.vt-tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.vt-tools button { font-size: 11px; }
+.vt-json {
+  width: 100%; min-height: 78px; resize: vertical; background: #12161c; color: #9fb6c9;
+  border: 1px solid #232a34; border-radius: 6px; font-family: ui-monospace, Menlo, monospace;
+  font-size: 10px; line-height: 1.4; padding: 6px;
+}
+.vt-sub { display: block; font-size: 11px; color: #9aa3b2; margin: 8px 0 4px; font-weight: 600; }
+.vt-chan { font-size: 11px; line-height: 1.5; color: #9ee7b8; background: #141a17; border: 1px solid #1f3328; border-radius: 6px; padding: 5px 7px; }
+.vt-chan.bad { color: #ffb1b1; background: #1c1517; border-color: #3a2024; }
+.vt-chan.warn { color: #ffe0a0; background: #1c1813; border-color: #3a2f1c; }
+/* 调参台 v2：旋钮 */
+.vt-knobs { display: flex; flex-direction: column; gap: 8px; }
+.vt-knob { background: #171b22; border: 1px solid #232a34; border-radius: 8px; padding: 6px 8px; }
+.vt-knob-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; color: #cfd6e2; }
+.vt-knob-head em { font-style: normal; color: #7fd4ff; font-variant-numeric: tabular-nums; }
+.vt-knob input[type=range] { width: 100%; height: 20px; }
+
+/* ---- 0.7.18 VFX 父子分组（不再把开关平铺） ---- */
+.vfx-group { border-radius: 8px; }
+.vfx-group-head { display: flex; align-items: center; gap: 4px; }
+.vfx-group-head .vfx-row { flex: 1 1 auto; }
+.vfx-caret {
+  flex: 0 0 auto; width: 22px; height: 22px; line-height: 20px; padding: 0;
+  border: 1px solid var(--border); border-radius: 6px; background: transparent;
+  color: var(--fg-dim); font-size: 11px; cursor: pointer;
+}
+.vfx-caret:hover { color: var(--fg); border-color: var(--fg-dim); }
+.vfx-group-body {
+  margin: 2px 0 6px 14px; padding-left: 8px;
+  border-left: 1px dashed var(--border);
+}
+.vfx-group-body.hidden { display: none; }
+.vfx-subrow { padding-left: 2px; }
+.vfx-subrow .vfx-thumb { opacity: .85; }
+.vfx-live-mini {
+  font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums;
+  padding: 4px 2px 6px; line-height: 1.5;
+}
+
+/* ---- 调参页：高级折叠 + 诊断折叠 ---- */
+.vt-adv { border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; margin: 2px 0 8px; }
+.vt-adv > summary { font-size: 12px; cursor: pointer; color: var(--fg-dim); padding: 4px 0; }
+.vt-adv[open] > summary { color: var(--fg); }
+.vt-adv .vfx-diag { max-height: 180px; overflow: auto; margin: 6px 0; }

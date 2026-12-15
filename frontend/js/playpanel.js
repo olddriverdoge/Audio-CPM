@@ -39,15 +39,29 @@ function createPlayPanel() {
   let timer = 0, seeking = false;
   let coverPath = '', coverSrc = '', coverFailed = '', coverFolderTried = false;
   let queueCollapsed = Store.get('ac3_play_queue_collapsed', false) === true;
-  let sfCollapsed = Store.get('ac3_play_sf_collapsed', false) === true;
+  // 默认收起：只有用户自己点 频谱/声谱 才展开（VFX 才是自动生效的那个）
+  // 声谱/频谱每次打开播放管理都从收起开始：只有用户主动点，或打开 VFX 面板时才展开
+  let sfCollapsed = true;
   let favHold = null, favHoldEl = null, favHoldStart = null, suppressFavClickUntil = 0;
   let idleTimer = 0, idleDimmed = false, lastPlaying = false, wakeSuppressUntil = 0;
+  /* 沉浸式记忆：上次待在哪个曲库目录、看的是目录还是专辑页。
+     曲库目录走持久化（跨重启），专辑页只在有当前曲目时恢复。 */
+  const savedPlayView = (typeof Memo !== 'undefined')
+    ? Memo.view('play', {view: 'browse', path: ''}) : {view: 'browse', path: ''};
   let queueView = 'browse';
+  let restoreAlbumOnOpen = savedPlayView.view === 'album';
   let albumSeq = 0, albumCachePath = '', albumCacheData = null;
   /* 播放管理的“目录”只来自曲库索引：libPath 是当前曲库目录，和文件浏览的
      App.path 解耦，避免从播放管理绕进任意文件系统目录。 */
-  let libPath = '', libData = null, libSeq = 0, libLoading = false;
+  let libPath = String(savedPlayView.path || ''), libData = null, libSeq = 0, libLoading = false;
   let lastActive = false;
+
+  const queueMemoKey = () => 'play:' + queueView + ':' +
+    (queueView === 'album' ? stripUri(Player.current || '') : libPath);
+  function persistPlayView() {
+    if (typeof Memo === 'undefined') return;
+    Memo.setView('play', {view: queueView, path: libPath});
+  }
 
   function cssUrl(url) {
     return 'url("' + String(url || '').replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
@@ -180,6 +194,16 @@ function createPlayPanel() {
         coverBox.classList.remove('on');
         coverImg.src = coverSrc;
         setCoverBackground(coverSrc);
+        /* 动态封面：切歌先 peek 缓存（命中即出，未命中保持静态，不在这里算） */
+        if (typeof CoverFx !== 'undefined') {
+          CoverFx.setTrack(p, m.album || '');
+          /* 队列里的下一首：60s 空闲后预计算它，切过去直接有动效 */
+          try {
+            const list = (typeof App !== 'undefined' && App.playbackQueueList) ? App.playbackQueueList() : [];
+            const i = list.findIndex(x => x && (x.path === p || String(x.path).replace(/^local:/, '') === stripUri(p)));
+            CoverFx.setNext(i >= 0 && i + 1 < list.length ? String(list[i + 1].path).replace(/^local:/, '') : '');
+          } catch (_) { CoverFx.setNext(''); }
+        }
       }
     } else {
       coverPath = '';
@@ -188,6 +212,7 @@ function createPlayPanel() {
       coverImg.removeAttribute('src');
       coverBox.classList.remove('on');
       setCoverBackground('');
+      if (typeof CoverFx !== 'undefined') CoverFx.setTrack('', '');
     }
   }
 
@@ -232,6 +257,7 @@ function createPlayPanel() {
       }
       libPath = stripUri(d.path || start);
       libData = d;
+      persistPlayView();
       paintLibraryDir();
     }).catch(e => {
       if (seq !== libSeq) return;
@@ -247,6 +273,15 @@ function createPlayPanel() {
     const dirs = d.dirs || [];
     const tracks = d.tracks || [];
     const cur = stripUri(Player.current || '');
+    /* 内容没变就别重建列表：ac2:browse-changed 每次切目录都会打进来，
+       重建会把用户滚动位置顶掉。 */
+    const sig = libPath + '|' + dirs.length + '|' + tracks.length + '|' + cur + '|' +
+      tracks.map(t => t.path).join(',');
+    if (qEl.dataset.sig === sig && qEl.dataset.view === 'browse') {
+      if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
+      return;
+    }
+    qEl.dataset.sig = sig;
     const where = libPath ? Utils.basename(libPath) : tr('曲库');
     qCount.textContent = where + ' · ' + dirs.length + ' ' + tr('个文件夹') + ' · ' +
       tracks.length + ' ' + tr('首音频');
@@ -281,6 +316,7 @@ function createPlayPanel() {
     qEl.dataset.view = 'browse';
     qEl.dataset.cur = cur;
     try { if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(qEl, 40); } catch (_) {}
+    if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
     renderFavorites();
   }
 
@@ -358,6 +394,7 @@ function createPlayPanel() {
   function paintAlbumData(d, path) {
     const tracks = d.tracks || [];
     const cur = String((typeof Player !== 'undefined' && Player.current) || '').replace(/^local:/, '');
+    const sig = 'album|' + path + '|' + tracks.length + '|' + cur;
     const album = d.album || tr('未命名专辑');
     const by = d.artist || '';
     const side = [by, d.year || '', tracks.length + ' ' + tr('首')].filter(Boolean).join(' · ');
@@ -376,9 +413,15 @@ function createPlayPanel() {
         '</div>';
     }).join('');
     if (!tracks.length) html = '<div class="detail-empty">' + Utils.escapeHtml(tr('这张专辑没有音频')) + '</div>';
+    if (qEl.dataset.sig === sig && qEl.dataset.view === 'album') {
+      if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
+      return;
+    }
+    qEl.dataset.sig = sig;
     qEl.innerHTML = html;
     qEl.dataset.view = 'album';
     try { if (typeof ThumbMgr !== 'undefined') ThumbMgr.detach(qEl); } catch (_) {}
+    if (typeof Memo !== 'undefined') Memo.restoreScroll(qEl, queueMemoKey());
   }
 
   function paintQueueView() {
@@ -391,8 +434,11 @@ function createPlayPanel() {
   }
 
   function setQueueView(view) {
+    if (typeof Memo !== 'undefined') Memo.saveScroll(queueMemoKey(), qEl.scrollTop);
+    restoreAlbumOnOpen = false;
     queueView = view === 'album' ? 'album' : 'browse';
     if (queueView === 'album') { albumCachePath = ''; albumCacheData = null; libSeq++; }
+    persistPlayView();
     paintQueueView();
     renderQueue();
   }
@@ -417,6 +463,16 @@ function createPlayPanel() {
         '<b>' + Utils.escapeHtml(Utils.basename(stripUri(p)) || p) + '</b></button>').join('') +
       '</div>';
   }
+
+  /* 返回上一级：目录页回父目录、专辑页回目录。手势/返回键统一走这里。 */
+  function canBack() {
+    if (queueView === 'album') return true;
+    if (!libPath) return false;
+    const parent = stripUri((libData && libData.parent) || '');
+    if (parent) return true;
+    return !!(libData && (libData.roots || []).length > 1);
+  }
+  function back() { return goParent(); }
 
   async function goParent() {
     if (queueView === 'album') {
@@ -511,6 +567,8 @@ function createPlayPanel() {
     if (playing && !lastPlaying) armIdleTimer();
     if (!playing) { clearIdleTimer(); if (idleDimmed) wakeFromIdle(); }
     lastPlaying = playing;
+    /* 动效跟随播放状态：暂停/停止立即停帧，恢复从当前相位继续 */
+    if (typeof CoverFx !== 'undefined') CoverFx.setPlaying(playing);
   }
 
   coverImg.addEventListener('load', () => {
@@ -558,6 +616,7 @@ function createPlayPanel() {
   }
 
   playBtn.addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     // 播放管理第一次打开时不一定已经选中过文件。以前这里直接 Player.toggle()，
     // cur 为空会立即 return，看起来就是“点播放没反应”。
     if (!Player.current) {
@@ -568,8 +627,14 @@ function createPlayPanel() {
     }
     Player.toggle();
   });
-  document.getElementById('pf-prev').addEventListener('click', () => { if (App.playPrev) App.playPrev({quiet: true}); });
-  document.getElementById('pf-next').addEventListener('click', () => { if (App.playNext) App.playNext(false, {quiet: true}); });
+  document.getElementById('pf-prev').addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
+    if (App.playPrev) App.playPrev({quiet: true});
+  });
+  document.getElementById('pf-next').addEventListener('click', () => {
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
+    if (App.playNext) App.playNext(false, {quiet: true});
+  });
   document.getElementById('pf-stop').addEventListener('click', () => {
     try { Player.close(); } catch (_) {}
     queueView = 'browse';
@@ -584,13 +649,16 @@ function createPlayPanel() {
 
   seek.addEventListener('input', () => {
     seeking = true;
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     const d = Player.duration();
     curEl.textContent = fmt(Number(seek.value));
     seek.max = String(d || 0);
   });
   const commitSeek = () => {
     if (!seeking) return;
+    if (typeof CoverFx !== 'undefined') CoverFx.userTouched();
     seeking = false;
+    if (typeof CoverFx !== 'undefined' && CoverFx.onSeek) CoverFx.onSeek();
     const d = Player.duration();
     if (d > 0) Player.seekSec(Number(seek.value));
   };
@@ -636,13 +704,53 @@ function createPlayPanel() {
       setModeButtonState();
     });
   }
-  document.querySelectorAll('#pf-sf-sec .pf-sf-mode').forEach(b => {
+  document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]').forEach(b => {
     b.addEventListener('click', e => {
       e.stopPropagation();
       try { if (typeof Spectrum !== 'undefined' && Spectrum.setMode) Spectrum.setMode(b.dataset.sfMode); } catch (_) {}
       setModeButtonState();
     });
   });
+
+  /* VFX：与 频谱/声谱 平级的常驻开关，默认开；状态与 CoverFx 配置双向同步 */
+  document.addEventListener('ac2:sfcollapse', () => {
+    if (!sfCollapsed) { sfCollapsed = true; Store.set('ac3_play_sf_collapsed', true); paintSfState(); }
+  });
+
+  const vfxBtn = document.getElementById('pf-vfx-btn');
+  function syncVfxBtn() {
+    if (!vfxBtn || typeof CoverFx === 'undefined') return;
+    const on = CoverFx.options().on !== false;
+    vfxBtn.classList.toggle('active', on);
+    vfxBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  if (vfxBtn) {
+    // 点 VFX = 打开/收起播放管理里的动效面板（总开关在面板里），不再一按就整个关掉
+    vfxBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (typeof VfxPanel !== 'undefined') VfxPanel.open();
+      syncVfxBtn();
+      wake();
+    });
+    // 长按 = 快速开关动效（保留肌肉记忆）
+    let holdTimer = null, held = false;
+    vfxBtn.addEventListener('pointerdown', () => {
+      held = false;
+      holdTimer = setTimeout(() => {
+        held = true;
+        if (typeof CoverFx === 'undefined') return;
+        CoverFx.setOptions({on: CoverFx.options().on === false});
+        syncVfxBtn();
+        if (typeof VfxPanel !== 'undefined') VfxPanel.sync();
+      }, 550);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev =>
+      vfxBtn.addEventListener(ev, () => { clearTimeout(holdTimer); if (held) e_stopNext = true; }));
+    vfxBtn.addEventListener('click', e => { if (e_stopNext) { e_stopNext = false; e.stopPropagation(); } }, true);
+    document.addEventListener('ac2:coverfx', () => { syncVfxBtn(); if (typeof VfxPanel !== 'undefined') VfxPanel.sync(); });
+    syncVfxBtn();
+  }
+  let e_stopNext = false;
 
   /* 频谱/声谱展开时，在画布上左右滑切换两种模式；长按配置仍归 Spectrum 自己处理。 */
   let sfSwipe = null;
@@ -706,7 +814,8 @@ function createPlayPanel() {
     if (!done || Math.abs(dx) <= 56 || Math.abs(dx) <= Math.abs(dy) * 1.35) return;
     pressRow = null;
     suppressQueueClickUntil = Date.now() + 450;
-    goParent();
+    /* 走统一返回入口：手势、专辑按钮、目录返回共享同一套记忆逻辑 */
+    back();
   });
   qEl.addEventListener('pointercancel', () => { swipe = null; pressRow = null; });
   qEl.addEventListener('click', e => {
@@ -806,6 +915,11 @@ function createPlayPanel() {
     /* 播放管理打开时，元数据浮窗不再重复展示封面（样式 body.play-open 负责） */
     try { document.body.classList.toggle('play-open', !!open); } catch (_) {}
     if (open) {
+      /* 上次停在专辑页且还在放同一首：直接回专辑页，不再默认弹回目录。 */
+      if (restoreAlbumOnOpen) {
+        restoreAlbumOnOpen = false;
+        if (Player.current) { queueView = 'album'; albumCachePath = ''; albumCacheData = null; }
+      }
       renderMeta(); paintQueueView(); renderQueue(); renderFavorites(); renderState(); paintSfState();
       clearInterval(timer);
       timer = setInterval(tick, 500);
@@ -823,8 +937,15 @@ function createPlayPanel() {
      不再走 showSpectrum()（那会把列表收起、只剩声谱）。 */
   function showFloatLayout() {
     queueCollapsed = false;
-    sfCollapsed = false;
-    queueView = 'browse';
+    sfCollapsed = true;   // 声谱默认收起，只有用户点开、或打开 VFX 面板时才出现
+    // 上次停在专辑页就继续停在专辑页；其余情况回目录（默认入口）。
+    if (restoreAlbumOnOpen && Player.current) {
+      restoreAlbumOnOpen = false;
+      queueView = 'album';
+      albumCachePath = ''; albumCacheData = null;
+    } else {
+      queueView = 'browse';
+    }
     // 不写 Store：浮窗和主页面共用同一个 localStorage，写这里会把主页面
     // 的“列表收起/声谱展开”偏好改掉，回到 App 就会自动弹出声谱。
     paintQueueState();
@@ -843,6 +964,7 @@ function createPlayPanel() {
   document.addEventListener('ac2:fav-changed', renderFavorites);
   document.addEventListener('ac2:browse-changed', () => { renderQueue(); renderFavorites(); });
 
+  if (qEl && typeof Memo !== 'undefined') Memo.bindScroll(qEl, queueMemoKey);
   paintQueueState();
   paintQueueView();
   paintSfState();
@@ -852,6 +974,7 @@ function createPlayPanel() {
   renderFavorites();
   renderState();
   return Object.assign(fw, {
+    back, canBack,
     showSpectrum,
     showFloatLayout,
     startLive: () => {

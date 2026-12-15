@@ -12,6 +12,9 @@ function createBrowseView(cfg) {
     sorts: Array.isArray(cfg.sorts) ? cfg.sorts : []
   };
 
+  /* 同一目录一条滚动记忆；列表/网格共用，切视图也不丢位置。 */
+  const memoKey = () => 'browse:' + (st.path || '');
+
   const esc = Utils.escapeHtml;
   const isDavPath = p => String(p || '').indexOf('dav:') === 0;
   const NS = cfg.ns || 'process';       // 日志归属页（列表 1=处理 / 列表 2=整理）
@@ -480,11 +483,15 @@ function createBrowseView(cfg) {
     notifySel();
   });
 
+  /* 滚动位置全程记录：用户滚到哪，下次回来就在哪（含 App 重启）。 */
+  if (typeof Memo !== 'undefined') Memo.bindScroll(el, memoKey);
+
   const api = {
     get path() { return st.path; },
     get parent() { return st.parent; },
     get files() { return st.files.slice(); },
     setData(data) {
+      const samePath = (data.path || '') === st.path;
       st.path = data.path || '';
       st.parent = data.parent || '';
       st.dirs = data.dirs || [];
@@ -493,7 +500,7 @@ function createBrowseView(cfg) {
       if (cfg.selectDirs) for (const d of st.dirs) present.add(d.path);
       for (const p of Array.from(st.sel)) if (!present.has(p)) st.sel.delete(p);
       st.selMode = false;   // 换目录时退出选择模式
-      el.scrollTop = 0;     // 进入新目录 / 返回上级后回到列表顶部
+      if (!samePath) Memo.restoreScroll(el, memoKey());   // 回到该目录上次的位置（无记录即顶部）
       render();
     },
     render,

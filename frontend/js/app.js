@@ -107,21 +107,19 @@ const App = (() => {
   async function loadDir(path, opts) {
     if (!path) path = currentPath;
     const my = ++seqNow;
+    /* 沉浸式：先用上次的目录快照立刻画出来（含滚动位置），再静默拉取最新。
+       没有快照才走"请求→渲染"，这样重开 App / 切回目录都没有空白期。 */
+    const cached = (typeof Memo !== 'undefined') ? Memo.get('dir:' + path) : null;
+    if (cached && my === seqNow) applyDirData(cached, path);
     try {
       const d = await Api.browse(path);
       if (my !== seqNow) return false;   // 后发起的跳转优先
-      currentPath = d.path;
-      currentParent = d.parent || '';
-      Store.set(K.lastPath, d.path);
-      renderCrumbs('pb1-crumbs', d.path, p => loadDir(p));
-      const track = document.getElementById('browse-track');
-      if (track) track.textContent = d.path;
-      bv.setData(d);
-      renderFavs();
-      updateSelInfo();
-      pushRecent(d.path);
-      if (typeof Sources !== 'undefined') Sources.rememberPath(d.path);
-      try { document.dispatchEvent(new CustomEvent('ac2:browse-changed', {detail:{path:d.path,parent:d.parent||''}})); } catch (_) {}
+      if (cached && sameDirPayload(cached, d)) {   // 内容没变：只刷新路径元信息，不重绘
+        currentPath = d.path;
+        Store.set(K.lastPath, d.path);
+        return true;
+      }
+      applyDirData(d, path);
       return true;
     } catch (e) {
       if (my !== seqNow) return false;
@@ -130,7 +128,52 @@ const App = (() => {
       return false;
     }
   }
+  /* 目录数据落屏 + 入快照。滚动位置由 BrowseView 自己按目录恢复。 */
+  function applyDirData(d, requestedPath) {
+    currentPath = d.path;
+    currentParent = d.parent || '';
+    Store.set(K.lastPath, d.path);
+    renderCrumbs('pb1-crumbs', d.path, p => loadDir(p));
+    const track = document.getElementById('browse-track');
+    if (track) track.textContent = d.path;
+    bv.setData(d);
+    if (typeof Memo !== 'undefined') {
+      Memo.set('dir:' + d.path, d);
+      // 相对路径/等价路径也登记一份，下次同样的入参能直接命中
+      if (requestedPath && requestedPath !== d.path) Memo.set('dir:' + requestedPath, d);
+    }
+    renderFavs();
+    updateSelInfo();
+    pushRecent(d.path);
+    if (typeof Sources !== 'undefined') Sources.rememberPath(d.path);
+    try { document.dispatchEvent(new CustomEvent('ac2:browse-changed', {detail:{path:d.path,parent:d.parent||''}})); } catch (_) {}
+  }
+
+  /* 目录快照与最新结果是否等价：只比"会改变画面"的字段，避免每次进目录都重绘。 */
+  function sameDirPayload(a, b) {
+    if (!a || !b) return false;
+    if ((a.path || '') !== (b.path || '')) return false;
+    const af = a.files || [], bf = b.files || [];
+    if (af.length !== bf.length) return false;
+    for (let i = 0; i < af.length; i++) {
+      if (af[i].path !== bf[i].path || af[i].size !== bf[i].size || af[i].mtime !== bf[i].mtime) return false;
+    }
+    const ad = a.dirs || [], bd = b.dirs || [];
+    if (ad.length !== bd.length) return false;
+    for (let i = 0; i < ad.length; i++) if (ad[i].path !== bd[i].path) return false;
+    return true;
+  }
+
   function browse(path) { return loadDir(path); }
+
+  /* 返回上一级目录：手势/硬件返回/快捷键都走这里，滚动位置由 BrowseView 按目录恢复。 */
+  function canBack() {
+    return !!(currentPath && currentParent && currentParent !== currentPath);
+  }
+  function back() {
+    if (!canBack()) return Promise.resolve(false);
+    return loadDir(currentParent).then(ok => !!ok);
+  }
 
   function viewLabel(m) { return m === 'grid' ? '网格' : '列表'; }
   function sizeLabel(sz) { return sz >= 192 ? 'L' : (sz >= 128 ? 'M' : 'S'); }
@@ -488,12 +531,8 @@ const App = (() => {
        从播放管理内部选曲走 quiet，不再二次弹窗。 */
     const quiet = !!(opts && opts.quiet);
     if (!quiet && Player.current && Player.current === path) {
-      /* 独立频谱/声谱浮窗已移除：起播时展开播放管理的内嵌声谱即可 */
+      /* 起播只拉起播放管理；频谱/声谱默认收起，用户自己点才展开（VFX 自动生效） */
       openModule('play');
-      const panel = MODULE_REGISTRY.play && MODULE_REGISTRY.play.fw;
-      if (panel && panel.showSpectrum) {
-        try { panel.showSpectrum('waterfall'); } catch (_) {}
-      }
     }
   }
 
@@ -943,6 +982,26 @@ const App = (() => {
     MODULE_REGISTRY.meta = {win: 'meta-float', fab: 'meta-fab', min: 'mf-min'};
     MODULE_REGISTRY.log = {win: 'log-float', fab: 'log-fab', min: 'lf-min'};
 
+    /* 手势 / 系统返回键的统一契约：三档返回（组件内 → 退出组件 → 退出 App）。
+       档位由 NavHub 按"当前还能退多少"动态生成，手势跨档震动、松手执行所在档；
+       系统返回键每次消费一档。记忆（滚动/层级）由模块的 back 负责。 */
+    if (typeof NavHub !== 'undefined') {
+      NavHub.register({name: 'browse', el: document.body, priority: 0,
+        label: '返回上级',
+        canBack: () => canBack(), back: () => back()});
+      NavHub.register({name: 'library', el: document.getElementById('fw-library'), priority: 30,
+        title: '曲库', exitLabel: '关闭曲库',
+        label: () => (fwLibrary && fwLibrary.backLabel) ? fwLibrary.backLabel() : '返回',
+        canBack: () => !!(fwLibrary && fwLibrary.canBack && fwLibrary.canBack()),
+        back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); },
+        exit: () => { if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
+      NavHub.register({name: 'play', el: document.getElementById('play-float'), priority: 40,
+        title: '播放管理', exitLabel: '关闭播放管理', label: '返回上级',
+        canBack: () => !!(playPanel && playPanel.canBack && playPanel.canBack()),
+        back: () => { if (playPanel && playPanel.back) playPanel.back(); },
+        exit: () => { if (playPanel && playPanel.close) playPanel.close(); }});
+    }
+
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
@@ -1031,6 +1090,7 @@ const App = (() => {
       applyCaps(Sources.currentRoot());
     }
     if (typeof Logs !== 'undefined') Logs.init();
+    if (typeof Typography !== 'undefined') Typography.init();
     Layout.init();
     Settings.init();
     if (typeof UpdateChecker !== 'undefined') UpdateChecker.init();
@@ -1174,6 +1234,7 @@ const App = (() => {
     setUiScale(Store.get(K.uiScale, 1), false);
     initMods();
     initHandLock();
+    if (typeof CoverFx !== 'undefined') CoverFx.init();
     if (typeof SceneStore !== 'undefined') SceneStore.init();
     applyPlayMode();
 
@@ -1274,6 +1335,7 @@ const App = (() => {
       } catch (_) {}
       return playbackList().slice();
     }, hifiQueue, toggleModule,
+    back, canBack,
     get path() { return currentPath; },
     selection: () => (bv ? bv.selected() : []),
     currentParent: () => currentParent,

@@ -31,5 +31,6 @@ const K = {
   fabSpectrum:'ac2_fab_spectrum', fabMeta:'ac2_fab_meta', fabMove:'ac2_fab_move',
   winSpectrum:'ac2_win_spectrum',
   fabLog:'ac2_fab_log', winLog:'ac2_win_log',
-  updateLast:'ac2_update_last_check', updateDismissed:'ac2_update_dismissed'
+  updateLast:'ac2_update_last_check', updateDismissed:'ac2_update_dismissed',
+  rowDensity:'ac2_row_density'
 };

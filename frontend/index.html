@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="/css/overlays.css">
 <link rel="stylesheet" href="/css/workbench.css">
 <link rel="stylesheet" href="/css/library.css">
+<link rel="stylesheet" href="/css/coverfx.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -395,6 +396,11 @@
       <button type="button" class="small primary" id="lib-scan">扫描</button>
     </div>
     <div class="lib-fields" id="lib-fields" aria-label="搜索字段"></div>
+    <div class="lib-browsebar">
+      <span class="lib-browse-label">浏览</span>
+      <div class="lib-browse" id="lib-browse" aria-label="聚合浏览维度"></div>
+    </div>
+    <div class="lib-crumb hidden" id="lib-crumb"></div>
     <div class="lib-progress hidden" id="lib-progress">
       <span id="lib-progress-text">准备扫描…</span>
       <button type="button" class="small" id="lib-cancel">取消</button>
@@ -553,8 +559,29 @@
           <button type="button" class="pf-sf-mode active" data-sf-mode="spectrum">频谱</button>
           <button type="button" class="pf-sf-mode" data-sf-mode="waterfall">声谱</button>
         </span>
+        <button type="button" class="pf-sf-mode pf-vfx-btn" id="pf-vfx-btn" aria-pressed="true"
+                title="封面动效（VFX）">VFX</button>
       </div>
       <div class="pf-sf-body" id="pf-sf-body"><div class="pf-sf-host" id="pf-sf-host"></div></div>
+    </div>
+  </div>
+  <div class="pf-sf-sec pf-vfx-sec hidden" id="pf-vfx-sec">
+    <div class="pf-sf-head">
+      <button type="button" class="pf-sf-toggle" id="pf-vfx-toggle" aria-expanded="true" title="收起 VFX 面板">
+        <span>封面动效 VFX</span>
+        <span class="pf-sf-meta" id="pf-vfx-meta">未播放</span>
+        <span class="pf-sf-caret" aria-hidden="true">⌃</span>
+      </button>
+      <span class="pf-sf-tabs">
+        <button type="button" class="pf-sf-mode active" data-vfx-tab="fx">效果</button>
+        <button type="button" class="pf-sf-mode" data-vfx-tab="elems">元素</button>
+        <button type="button" class="pf-sf-mode" data-vfx-tab="tune">调参 / 状态</button>
+      </span>
+    </div>
+    <div class="pf-sf-body vfx-body" id="pf-vfx-body">
+      <div id="vfx-tab-fx"></div>
+      <div id="vfx-tab-elems" class="hidden"></div>
+      <div id="vfx-tab-tune" class="hidden"></div>
     </div>
   </div>
   <div class="pf-idle-guard" id="pf-idle-guard" aria-hidden="true"></div>
@@ -609,6 +636,31 @@
         <option value="hi-IN">हिन्दी</option>
       </select>
     </div>
+    <div class="row" style="gap:8px;align-items:center;margin:10px 0 4px">
+      <label for="row-density" style="flex:0 0 auto">列表字号</label>
+      <select id="row-density" style="flex:1 1 auto">
+        <option value="compact">紧凑</option>
+        <option value="standard">标准</option>
+        <option value="large">宽松</option>
+        <option value="xlarge">超大</option>
+      </select>
+    </div>
+
+    <div style="border-top:1px solid var(--border);margin:12px 0 0"></div>
+    <div class="upd-section" id="fx-section">
+      <div class="upd-head">
+        <h3>封面动效</h3>
+        <span id="fx-badge" class="upd-badge" data-i18n-skip></span>
+      </div>
+      <div class="hint" data-i18n-skip>开关与全部参数已统一收到「播放管理 → VFX」：效果、元素库、调参三页。这里只保留维护动作。</div>
+      <div class="hint upd-status" id="fx-status" data-i18n-skip>未启用。开启后只在播放中且界面可见时动，暂停立即停。</div>
+      <div class="row upd-actions" style="justify-content:flex-start">
+        <button type="button" class="small primary" id="fx-compute">计算当前</button>
+        <button type="button" class="small" id="fx-skip">此专辑不动效</button>
+        <button type="button" class="small" id="fx-clear">清除缓存</button>
+      </div>
+    </div>
+
     <div class="hint lang-hint" data-i18n-skip lang="en">
       Can't find your language? No problem — open <a id="lang-hint-open" href="http://127.0.0.1:8765/" target="_blank" rel="noopener">http://127.0.0.1:8765/</a> in a browser and turn on auto-translate.
     </div>
@@ -726,6 +778,13 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 </div>
 <script src="/js/keys.js"></script>
 <script src="/js/store.js"></script>
+<script src="/js/memo.js"></script>
+<script src="/js/nav.js"></script>
+<script src="/js/swipeback.js"></script>
+<!-- 封面动效渲染核心：压缩产物（源码在私有仓库 coverfx-core） -->
+<script src="/js/coverfx.min.js"></script>
+<script src="/js/coverfx.js"></script>
+<script src="/js/typography.js"></script>
 <script src="/js/i18n.js"></script>
 <script src="/js/utils.js"></script>
 <script src="/js/logs.js"></script>
@@ -742,6 +801,8 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/filepicker.js"></script>
 <script src="/js/player.js"></script>
 <script src="/js/playpanel.js"></script>
+<script src="/js/vfxtune.js"></script>
+<script src="/js/vfxpanel.js"></script>
 <script src="/js/library.js"></script>
 <script src="/js/audiopanel.js"></script>
 <script src="/js/playmgr.js"></script>

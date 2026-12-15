@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000">
+<canvas id="c"></canvas>
+<script src="/frontend/js/coverfx.min.js"></script><script>
+window.__scene = (els) => ({v:"1.1",canvas:[720,720],tag:"forest",layers:[
+ {id:"ground",type:"base",src:"/packaging/tests/.gray.jpg",text_boxes:[],params:{},bindings:{}}].concat(els),pool:[]});
+window.__boot = async (seed, els) => {
+  document.getElementById('c').remove();
+  const cv = document.createElement('canvas'); cv.id='c'; document.body.appendChild(cv);
+  const r = new SceneRenderer(cv);
+  await r.load(window.__scene(els), '/packaging/tests/.gray.jpg', {seed});
+  window.__r = r; return r.layers.map(l => l.element + ':' + l.count);
+};
+window.__cent = (t) => {
+  const r = window.__r; r.setAudio({bass:0.5,mid:0.55,high:0.5,onset:0.3}); r.drawAt(t);
+  const gl = r.gl, w = r.canvas.width, h = r.canvas.height;
+  const b = new Uint8Array(w*h*4); gl.readPixels(0,0,w,h,gl.RGBA,gl.UNSIGNED_BYTE,b);
+  let s=0, sy=0, n=0;
+  for (let y=0;y<h;y+=2) for (let x=0;x<w;x+=2) {
+    const i=((h-1-y)*w+x)*4; const l=b[i]*0.3+b[i+1]*0.6+b[i+2]*0.1;
+    if (l>70 && b[i]>b[i+2]*1.2) { s+=l; sy+=y; n++; }
+  }
+  return {n, cy: n ? sy/n : 0};
+};
+</script>
