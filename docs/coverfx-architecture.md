@@ -920,3 +920,18 @@ dusk    ← falling && wasLoud && 距上次 > 12s
 
 回归：新用例「元素亮度不吃拍点」把 onset 从 0.95 砸到 0.02，只比较"元素层贡献"
 （整帧 − 去掉元素层的整帧，抵消底层微光的正常反应），元素层改动的像素通道必须 < 200。
+
+## 0.7.27 渲染核心改为压缩产物分发
+
+`frontend/js/{scene2d,scene-renderer,fxlib}.js` 三个明文模块移除，换成单文件
+`frontend/js/coverfx.min.js`（terser 压缩 + 标识符混淆，78.7 KB / gzip 26 KB，
+对外仍暴露 `Scene2D` / `SceneRenderer` / `FxLib` 三个全局）。
+
+- 源码在私有仓库 `coverfx-core` 维护，`tools/build.mjs` 出产物、`tools/sync.sh` 一条命令
+  构建并同步到本仓库的 `frontend/js/`。
+- `index.html` 与 `packaging/tests/coverfx_scene_test.mjs` 的脚本引用同步改成单文件。
+- `packaging/tests/coverfx_test.py` 里针对渲染源码的静态断言改为 `jc()`：
+  找得到源码（本地私有仓库/`COVERFX_CORE`）就跑，找不到就标记"跳过"；
+  行为断言（78 + 81 条）直接跑产物，不受影响。
+- 意义：仓库里不再有可直接复制的实现，复制成本从"clone 即用"变成"逆向压缩产物"；
+  但它挡不住逆向，只提高门槛并明确许可边界。

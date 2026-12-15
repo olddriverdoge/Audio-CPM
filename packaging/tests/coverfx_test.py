@@ -205,7 +205,27 @@ try:
     mainact = (root / 'packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/MainActivity.java').read_text(encoding='utf-8')
     floatsvc = (root / 'packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/FloatingPlayService.java').read_text(encoding='utf-8')
     covfx = (root / 'frontend/js/coverfx.js').read_text(encoding='utf-8')
-    scn = (root / 'frontend/js/scene2d.js').read_text(encoding='utf-8')
+    # 0.7.27 起渲染核心以压缩产物分发（frontend/js/coverfx.min.js），源码在私有仓库。
+    # 这里优先用源码做静态断言；没有源码时这些断言标记为"跳过"，行为断言由
+    # coverfx_ui_test.mjs / coverfx_scene_test.mjs 在真实产物上跑。
+    _scn_paths = [root / 'frontend/js/scene2d.js']
+    _env_core = os.environ.get('COVERFX_CORE')
+    if _env_core:
+        _scn_paths.append(pathlib.Path(_env_core) / 'core/scene2d.js')
+    _scn_paths.append(root.parent / 'coverfx-standalone/core/scene2d.js')
+    scn_src = None
+    for _p in _scn_paths:
+        if _p.exists():
+            scn_src = _p.read_text(encoding='utf-8')
+            break
+    SCN_OK = scn_src is not None
+    scn = scn_src or ''
+
+    def jc(name, cond, extra=''):
+        if not SCN_OK:
+            check(name + '（渲染源码在私有仓库，跳过）', True)
+        else:
+            check(name, cond, extra)
     sink = (root / 'packaging/android/app/src/main/cpp/aaudio_sink.cpp').read_text(encoding='utf-8')
 
     check('原生桥提供独立 meter()（不经过 spectrum 的 seq 缓存）',
@@ -257,47 +277,47 @@ try:
 
     check('OCR 文字保护带基准 0.042、字多时下限 0.32（不把封面保护到没效果）',
           'var pad = 0.042 * pm' in scn and 'Math.max(0.32, Math.min(1, 1 - cov / 0.55))' in scn)
-    check('光点光晕半径减半（1.6 → 0.8）',
+    jc('光点光晕半径减半（1.6 → 0.8）',
           'D.r * base * 0.8 * sMul' in scn)
-    check('光点漂移保留、闪幅放大（单点灵动但面积小）',
+    jc('光点漂移保留、闪幅放大（单点灵动但面积小）',
           '(D.dr || 0.01) * 1.9' in scn and '(0.06 + 0.94 * tw2)' in scn)
 
     # 0.7.23：整体光晕与光点分成两条通道
-    check('整体光晕不吃拍点（低频呼吸 0.07）',
+    jc('整体光晕不吃拍点（低频呼吸 0.07）',
           '0.86 + 0.14 * Math.sin' in scn and '(1 + 0.02 * beat)' in scn)
-    check('光点随拍点跳动（beat 0.30 增益）',
+    jc('光点随拍点跳动（beat 0.30 增益）',
           '(1 + 0.30 * beat) * (1 + 0.30 * shock)' in scn)
-    check('微光层走 glow 通道',
+    jc('微光层走 glow 通道',
           "D.glow === undefined ? D.amt : D.glow" in scn)
     # 0.7.24：高潮→低谷的"剧场落幕" + 元素跨层遮挡
-    check('落幕由"峰值掉 8dB"触发（不是拍点）',
+    jc('落幕由"峰值掉 8dB"触发（不是拍点）',
           'this._dpk - dt * 0.4' in scn and '(dpk - lvlDb) >= 8.0' in scn)
-    check('落幕持续 5s，0.8s 起幕、最后 2s 收幕',
+    jc('落幕持续 5s，0.8s 起幕、最后 2s 收幕',
           'if (dsince < 5)' in scn and 'dsince / 0.8' in scn and '1 - (dsince - 3) / 2' in scn)
-    check('落幕用近景质心做聚光灯（不是整幅压暗）',
+    jc('落幕用近景质心做聚光灯（不是整幅压暗）',
           'B.spot' in scn and 'createRadialGradient(sx * W, sy * H' in scn)
-    check('落幕时近景提亮、远景压暗',
+    jc('落幕时近景提亮、远景压暗',
           'nearG *= (1 + 0.70 * dusk)' in scn and 'farG *= (1 - 0.60 * dusk)' in scn)
-    check('元素按深度分两趟画（远景可被遮挡）',
+    jc('元素按深度分两趟画（远景可被遮挡）',
           "pass === 'far'" in scn and "pass === 'near'" in scn and "'destination-out'" in scn)
     # 0.7.25：深度不再用 rand+sin 那套（均值压在前景分界线上，看着全都浮在表面），
     # 改成加载时按槽位均分好的计划表，层内再小幅穿行。
-    check('元素深度走均分计划表（远/中/近各 1/3）',
+    jc('元素深度走均分计划表（远/中/近各 1/3）',
           '_assignDepthPlan' in scn and '0.06 + 0.84 * ((i + 0.5) / n)' in scn)
-    check('元素深度层内仍随寿命小幅穿行',
+    jc('元素深度层内仍随寿命小幅穿行',
           'dep0 + 0.09 * Math.sin(age * 6.2832 + dph)' in scn and 'DEP_SPLIT' in scn)
-    check('文字有独立图层，压在所有特效之上',
+    jc('文字有独立图层，压在所有特效之上',
           '_bakeTextLayer' in scn and 'drawImage(this.textLayer' in scn)
-    check('元素不再被文字框硬剔除（改由文字层遮挡）',
+    jc('元素不再被文字框硬剔除（改由文字层遮挡）',
           'inText' not in scn)
     # 0.7.26：元素"时隐时现"是因为数量跟着 _dyn 每帧变、亮度乘了瞬时频段/拍点。
-    check('元素数量写死（不再随能量每帧增减）',
+    jc('元素数量写死（不再随能量每帧增减）',
           'Math.round(n0 * (0.55 + 0.85 * dyn))' not in scn and 'L.count || 18' in scn)
-    check('元素亮度只吃 τ≈1.2s 的慢包络（不吃 band/onset）',
+    jc('元素亮度只吃 τ≈1.2s 的慢包络（不吃 band/onset）',
           '_elemEnv' in scn and 'dtE / 1.2' in scn and '0.74 + 0.26 * env' in scn)
-    check('主体掩膜 = 近景 + 0.5×中景', 'subject: sub' in scn and 'sg.globalAlpha = 0.5' in scn)
+    jc('主体掩膜 = 近景 + 0.5×中景', 'subject: sub' in scn and 'sg.globalAlpha = 0.5' in scn)
 
-    check('触发阈值默认 20dB',
+    jc('触发阈值默认 20dB',
           'thr: 20.0' in scn and 'thr: [12, 28]' in scn and '=== undefined ? 20 : T.thr' in scn)
 
 finally:
