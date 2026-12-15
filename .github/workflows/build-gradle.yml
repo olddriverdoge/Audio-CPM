@@ -155,7 +155,10 @@ jobs:
           AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
           APK="packaging/android/app/build/outputs/apk/debug/Audio-CPM-debug.apk"
           ACTUAL=$("$AAPT" dump badging "$APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -1)
-          if [ "${{ github.event.inputs.main_package }}" = "true" ]; then
+          # 与 build.gradle.kts 的 stablePackage 规则保持一致：
+          # tag / main 分支 / 手动勾选 main_package 都用主干包名，其余分支加 .dev
+          if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.ref_name }}" = "main" ] \
+             || [ "${{ github.event.inputs.main_package }}" = "true" ]; then
             EXPECTED="com.github.olddriverdoge.audiocpm"
           else
             EXPECTED="com.github.olddriverdoge.audiocpm.dev"
