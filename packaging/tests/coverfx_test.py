@@ -160,8 +160,8 @@ try:
         check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
         # 光场：版本号用于让设备端旧缓存失效；绑定必须真的带时间/音频项
         base = sc['layers'][0]
-        check('scene 版本为 1.7（镂空字识别上线，旧缓存失效）',
-              str(sc.get('v')) == '1.7', str(sc.get('v')))
+        check('scene 版本为 1.8（双分辨率文字识别 + 去重上线，旧缓存失效）',
+              str(sc.get('v')) == '1.8', str(sc.get('v')))
         bd = base.get('bindings') or {}
         check('光照绑定齐备', all(k in bd for k in
               ('light_x', 'light_y', 'relight', 'spec_amt', 'shadow_bass',
@@ -280,8 +280,16 @@ try:
           'nearG *= (1 + 0.70 * dusk)' in scn and 'farG *= (1 - 0.60 * dusk)' in scn)
     check('元素按深度分两趟画（远景可被遮挡）',
           "pass === 'far'" in scn and "pass === 'near'" in scn and "'destination-out'" in scn)
-    check('元素深度随寿命穿行（不是写死的常量）',
-          '0.32 * Math.sin(age * 6.2832 + dph)' in scn)
+    # 0.7.25：深度不再用 rand+sin 那套（均值压在前景分界线上，看着全都浮在表面），
+    # 改成加载时按槽位均分好的计划表，层内再小幅穿行。
+    check('元素深度走均分计划表（远/中/近各 1/3）',
+          '_assignDepthPlan' in scn and '0.06 + 0.84 * ((i + 0.5) / n)' in scn)
+    check('元素深度层内仍随寿命小幅穿行',
+          'dep0 + 0.09 * Math.sin(age * 6.2832 + dph)' in scn and 'DEP_SPLIT' in scn)
+    check('文字有独立图层，压在所有特效之上',
+          '_bakeTextLayer' in scn and 'drawImage(this.textLayer' in scn)
+    check('元素不再被文字框硬剔除（改由文字层遮挡）',
+          'inText' not in scn)
     check('主体掩膜 = 近景 + 0.5×中景', 'subject: sub' in scn and 'sg.globalAlpha = 0.5' in scn)
 
     check('触发阈值默认 20dB',

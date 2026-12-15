@@ -292,11 +292,11 @@
       audio: 'mid',
       params: {
         size: Math.max(0.012, Math.min(0.052, c.size * (0.85 + 0.3 * h))),
-        size_depth: Math.max(0.006, c.size * 0.5),
+        size_depth: Math.max(0.006, c.size * 0.45),
         life: 8 + 5 * h,
         sway: 0.05 + 0.04 * h,
         alpha: 0.80 + 0.15 * h,
-        alpha_far: 0.30,
+        alpha_far: 0.46,
         spin: c.motion === 'fall' ? (h > 0.5 ? 1.2 : -1.2) : 0
       },
       bindings: {}
@@ -323,7 +323,7 @@
         L.params = L.params || {};
         if (ov.size !== undefined) L.params.size = ov.size;
         if (ov.count !== undefined) L.count = ov.count;
-        if (ov.alpha !== undefined) { L.params.alpha = ov.alpha; L.params.alpha_far = Math.min(ov.alpha, 0.35); }
+        if (ov.alpha !== undefined) { L.params.alpha = ov.alpha; L.params.alpha_far = Math.min(ov.alpha, 0.46); }
         if (ov.life !== undefined) L.params.life = ov.life;
       }
       out.push(L);
@@ -373,9 +373,10 @@
           motion: b.motion, region: [0.02, 0.02, 0.98, 0.98], audio: 'mid',
           color: [1, 1, 1], params: {
             size: ov2.size !== undefined ? ov2.size : 0.030 + 0.006 * h,
-            size_depth: 0.020, life: ov2.life !== undefined ? ov2.life : 9 + 4 * h,
+            size_depth: Math.max(0.006, (ov2.size !== undefined ? ov2.size : 0.030) * 0.45),
+            life: ov2.life !== undefined ? ov2.life : 9 + 4 * h,
             sway: 0.06, spin: b.motion === 'fall' ? 1.2 : 0, alpha: ov2.alpha !== undefined ? ov2.alpha : 0.86,
-            alpha_far: 0.28
+            alpha_far: 0.46
           },
           count: ov2.count !== undefined ? ov2.count : 16 + Math.round(6 * h),
           bindings: {}

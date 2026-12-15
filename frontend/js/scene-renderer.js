@@ -318,7 +318,8 @@
     var p = L.params = L.params || {};
     var st = (p.size === undefined) ? 0.04 : p.size;
     p.size = Math.max(0.009, Math.min(0.052, st * (0.80 + 0.40 * rng())));
-    p.size_depth = Math.max(0.006, p.size * (0.55 + 0.35 * rng()));
+    // 与 Canvas2D 侧同一口径：远近只差约 1.6 倍面积（0.55+0.35 会小近一半，远景等于看不见）
+    p.size_depth = Math.max(0.006, p.size * 0.45);
     p.life = (p.life === undefined ? 10 : p.life) * (0.80 + 0.45 * rng());
     p.sway = (p.sway === undefined ? 0.06 : p.sway) * (0.55 + 1.15 * rng());
     p.alpha = (p.alpha === undefined ? 0.85 : p.alpha) * (0.82 + 0.30 * rng());
@@ -525,7 +526,7 @@
       gl.uniform1f(gl.getUniformLocation(P, 'uSpin'), pp.spin === undefined ? 0 : pp.spin);
       gl.uniform1f(gl.getUniformLocation(P, 'uAspect'), L.aspect === undefined ? 0.62 : L.aspect);
       gl.uniform1f(gl.getUniformLocation(P, 'uAlpha'), pp.alpha === undefined ? 0.85 : pp.alpha);
-      gl.uniform1f(gl.getUniformLocation(P, 'uAlphaFar'), pp.alpha_far === undefined ? 0.25 : pp.alpha_far);
+      gl.uniform1f(gl.getUniformLocation(P, 'uAlphaFar'), pp.alpha_far === undefined ? 0.42 : pp.alpha_far);
       gl.uniform1f(gl.getUniformLocation(P, 'uAudio'), band[L.audio || 'mid'] || 0);
       gl.uniform1f(gl.getUniformLocation(P, 'uLayerSeed'), ((i + 1) * 0.6180339 + (this.seed % 997) * 0.001) % 1);
       var r = L.region || [0, 0, 1, 1];

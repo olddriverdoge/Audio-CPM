@@ -265,7 +265,7 @@
     var shimKids = [];
     shimKids.push(subRow({
       kind: 'shimAuto', label: '跟随节奏',
-      desc: '强度·速度·尺寸·密度·闪烁全部由电平/拍点决定；灵敏度与触发阈值在「调参 / 状态 → 高级」',
+      desc: '亮多少、闪多快全跟着音乐走；想微调去「调参」页',
       on: autoOn,
       change: function (v) {
         root.CoverFx && CoverFx.setFx({shimAuto: v});
@@ -313,7 +313,7 @@
     }
     var shimGroup = group(host, {
       id: 'shim', kind: 'shimmer', label: '主体自发光',
-      desc: '封面自身高光长出的点/线羽化层，独立于打光；拍点会把它推出去',
+      desc: '封面自己的亮部长出的点点星光，越响越活跃，高潮时整片亮一下',
       on: o.shimmer !== false,
       open: true,
       change: function (v) { root.CoverFx && CoverFx.setOptions({shimmer: v}); },
@@ -323,26 +323,26 @@
 
     /* ---- 动态打光（父）：总闸 + 4 个子效果 ---- */
     var lightKids = [
-      subRow({kind: 'relight', label: '立体明暗（伪法线）', desc: '按封面自身凹凸压表面明暗',
+      subRow({kind: 'relight', label: '立体明暗', desc: '让画面有凹凸和光感，不是平的一片',
         on: F.relight !== false, change: function (v) { root.CoverFx && CoverFx.setFx({relight: v}); }}),
-      subRow({kind: 'bands', label: '分层打光（近/中/远）', desc: '每层一盏自己的灯，取该层色系做 overlay',
+      subRow({kind: 'bands', label: '分层打光（近/中/远）', desc: '近景、远景分开打灯，颜色取自画面本身',
         on: F.bands !== false, change: function (v) { root.CoverFx && CoverFx.setFx({bands: v}); }}),
-      subRow({kind: 'gust', label: '阵风（明暗+虚化交替）', desc: '平时清晰，起风时才短暂失焦',
+      subRow({kind: 'gust', label: '阵风', desc: '平时清晰，起风时画面短暂发虚',
         on: F.gust !== false, change: function (v) { root.CoverFx && CoverFx.setFx({gust: v}); }}),
-      subRow({kind: 'contrast', label: '对侧暗面', desc: '只在远景层压暗，拉前后层次',
+      subRow({kind: 'contrast', label: '背景压暗', desc: '背景压暗一些，前后更分明',
         on: F.contrast !== false, change: function (v) { root.CoverFx && CoverFx.setFx({contrast: v}); }})
     ];
     group(host, {
       id: 'light', kind: 'light', label: '动态打光',
-      desc: '总闸。关掉后子项全部停，画面回到原图',
+      desc: '关掉后下面这些全部停止，画面回到原图',
       on: F.light !== false,
       change: function (v) { root.CoverFx && CoverFx.setFx({light: v}); },
       children: lightKids
     });
 
     host.appendChild(row({
-      kind: 'elements', label: '程序化元素',
-      desc: '落叶/种子/光条等；元素库与场景排名在「元素」页管理',
+      kind: 'elements', label: '动态元素',
+      desc: '落叶、光斑、飞鸟这些会飘的东西；挑哪种、多大，在「元素」页',
       on: F.elements !== false,
       change: function (v) { root.CoverFx && CoverFx.setFx({elements: v}); }
     }));

@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.7"
+SCENE_VER = "1.8"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -376,29 +376,29 @@ def _row_bands(mask, w: int, h: int) -> List[List[float]]:
             if run:
                 runs.append(run)
         span = (x1 - x0 + 1) if x1 >= x0 else 0
-        if bh >= 2 and bh <= 0.075 * h and span >= 0.20 * w and strokes >= 8:
+        # 小字号行（副标题）在缩略图上只有几像素高：笔画段数、跨度、每行段数
+        # 都要按行高同比放宽，否则整类小字都被挡在门外。
+        small = bh <= max(6.0, 0.030 * h)
+        min_span = (0.12 if small else 0.20) * w
+        min_strokes = 14 if small else 40
+        min_rpr = 5.0 if small else 8.0
+        if bh >= 2 and bh <= 0.075 * h and span >= min_span and strokes >= 8:
             dens = strokes / float(max(1, span * bh))
             runs.sort()
             med_run = runs[len(runs) // 2] if runs else 0
             rpr = len(runs) / float(max(1, bh))
-            if 0.03 <= dens <= 0.62 and med_run <= max(2.5, 0.45 * bh) \
-                    and rpr >= 8.0 and strokes >= 40:
+            # dens 下限是"文字 vs 光带"最关键的一道：标题行实测 0.13~0.30，
+            # 散景横带/曝光过渡带只有 0.03~0.08。放宽到 0.03 会整条光带被当文字保护起来。
+            min_dens = 0.075 if small else 0.095
+            if min_dens <= dens <= 0.62 and med_run <= max(2.5, 0.45 * bh) \
+                    and rpr >= min_rpr and strokes >= min_strokes:
                 out.append([x0, y, x1 + 1, y2 + 1])
         y = y2 + 1
     return out
 
 
-def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]]:
-    """启发式文字框：高亮 + 局部高对比 → 连通块 → 同基线合并成行。
-
-    合并这一步是为了抓住"大字距标题"：每个字母单独成块，不合并就只剩零碎笔画，
-    会被面积阈值全丢掉（LOTUS AWAKENINGS 这类封面就是这种情况）。
-    返回归一化 [x0,y0,x1,y1]，y 向下。找不到返回 []。
-    """
-    raw = _ffmpeg_pixels(path, w, h, gray=True)
-    if not raw or len(raw) < w * h:
-        return []
-    px = list(raw[: w * h])
+def _boxes_px(px: list, w: int, h: int) -> List[List[float]]:
+    """单分辨率下的文字框检测（归一化坐标，不含外扩 pad）。"""
 
     def at(x, y):
         return px[y * w + x]
@@ -462,9 +462,9 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
             if v > 170:                      # 笔画本身得是暗的
                 continue
             local = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) * 0.25
-            if local < 120:                  # 必须在亮底上（否则深色封面整体都算笔画）
+            if local < 105:                  # 必须在亮底上（否则深色封面整体都算笔画）
                 continue
-            if local - v < 13:               # 比周围更暗才算笔画
+            if local - v < 10:               # 比周围更暗才算笔画（低对比的镂空字也收）
                 continue
             dark[y][x] = True
     bands += _row_bands(dark, w, h)
@@ -531,7 +531,49 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
                     break
         if keep:
             dedup.append(b)
-    out = dedup[:4]
+    return out
+
+
+def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]]:
+    """启发式文字框：高亮/暗笔画双通道 + 行投影 + 同基线合并，多分辨率各跑一遍。
+
+    两遍的原因：小字号（副标题那种）在 192px 缩略图上笔画只有 1px，抗锯齿后
+    基本消失在阈值里；384px 上还有 2~3px，判据才成立。192 负责大字与版式，
+    384 负责小字，最后按 IoU 合并。返回归一化 [x0,y0,x1,y1]，y 向下。
+    """
+    boxes: List[List[float]] = []
+    for rw in (w, w * 2):
+        raw = _ffmpeg_pixels(path, rw, rw, gray=True)
+        if not raw or len(raw) < rw * rw:
+            continue
+        try:
+            boxes += _boxes_px(list(raw[: rw * rw]), rw, rw)
+        except Exception:
+            pass
+    # 贴边的横带基本是曝光过渡/暗角，不是文字行
+    boxes = [b for b in boxes if b[1] > 0.008 and b[3] < 0.992]
+    if not boxes:
+        return []
+    # 按面积从大到小，IoU 去重（两遍分辨率会给出几乎同一个框）
+    boxes.sort(key=lambda b: -((b[2] - b[0]) * (b[3] - b[1])))
+    out: List[List[float]] = []
+    for b in boxes:
+        keep = True
+        for d in out:
+            ix = min(b[2], d[2]) - max(b[0], d[0])
+            iy = min(b[3], d[3]) - max(b[1], d[1])
+            if ix > 0 and iy > 0:
+                inter = ix * iy
+                ab = (b[2] - b[0]) * (b[3] - b[1])
+                ad = (d[2] - d[0]) * (d[3] - d[1])
+                uni = ab + ad - inter
+                # IoU 合并 + "被包含"合并（小框落在大框内部 = 同一行文字的两遍结果）
+                if (uni > 0 and inter / uni > 0.40) or inter / max(1e-9, min(ab, ad)) > 0.55:
+                    keep = False
+                    break
+        if keep:
+            out.append(b)
+    out = out[:4]
     pad = 0.010
     return [[max(0.0, b[0] - pad), max(0.0, b[1] - pad),
              min(1.0, b[2] + pad), min(1.0, b[3] + pad)] for b in out]
@@ -624,12 +666,17 @@ def _layer_from_slot(slot: Dict, idx: int) -> Dict:
         "aspect": 0.60 if slot["element"] == "leaf" else 1.0,
         "params": {
             "size": round(size, 4),
-            "size_depth": round(size * 0.7, 4),
+            # 0.7.25：尺寸的深浅差从 0.7 收到 0.45。原来远景元素比近景小 45% 面积，
+            # 加上 alpha 差，远景几乎不可见；近大远小留 1.6 倍面积差就够读出景深了。
+            "size_depth": round(size * 0.45, 4),
             "speed": 0.03,
             "sway": 0.06,
             "spin": 1.4 if slot["element"] == "leaf" else 0.0,
             "alpha": 0.82,
-            "alpha_far": 0.22,
+            # 0.7.25：远景 alpha 抬到 0.46。旧的 0.22 再乘前端的深度系数后，
+            # 远景只有近景约 1/5 的亮度，等于"看不见"，观感就是元素全浮在最上层。
+            # 远近的差别改由尺寸（size_depth）、半分辨率柔化和主体遮挡来表现。
+            "alpha_far": 0.46,
             "life": 12.0 if slot["element"] == "leaf" else 10.0,
         },
         "audio": audio,

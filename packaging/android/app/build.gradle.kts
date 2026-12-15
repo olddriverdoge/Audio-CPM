@@ -38,7 +38,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 165
-        versionName = "0.7.24"
+        versionName = "0.7.25"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {

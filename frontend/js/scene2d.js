@@ -634,6 +634,13 @@
           if (self.shim) shimPut(ck, self.shim);
         } catch (e) { self.shim = null; }
         try { self._textMask = self._makeTextMask(); } catch (e) { self._textMask = null; }
+        // 文字层必须在所有图层（底图 + 分层 + 文字框）都识别完之后再建；
+        // 元素跨层的深度计划也用同一份已完成的图层信息算。
+        try {
+          self.textLayer = self._bakeTextLayer(im, self.canvas.width,
+            (self.scene.layers[0] && self.scene.layers[0].text_boxes) || []);
+        } catch (e) { self.textLayer = null; }
+        try { self._depthPlan = self._assignDepthPlan(40); } catch (e) { self._depthPlan = null; }
         try {
           var pk = bandGet(ck);
           if (!pk) {
@@ -1377,6 +1384,16 @@
     return drawn;
   };
 
+  /* 元素跨层的深度计划：等所有图层识别完之后一次性算好。
+   * 旧做法 dep = 0.30 + 0.55·rand + 0.32·sin(...)，均值 0.575 正好压在前景分界线上，
+   * 一多半粒子被算成前景，于是看起来全都浮在画面上、层与层没区别。
+   * 现在按槽位均分（远/中/近各 1/3），层内再小幅穿行，比例是均匀的。 */
+  Scene2D.prototype._assignDepthPlan = function (n) {
+    var out = [];
+    for (var i = 0; i < n; i++) out.push(0.06 + 0.84 * ((i + 0.5) / n));
+    return out;
+  };
+
   /* 自动调参：**绝对值**，手调滑杆不再参与（"跟随节奏"打开时它就是唯一来源）。
    *   amt     响度 + 拍点       0.34 ~ 1.46
    *   speed   BPM + 拍点        0.84 ~ 2.00
@@ -1443,6 +1460,8 @@
 
   // 呈现常量（不再暴露成参数：调它们只会得到"更糊"或"更脏"，不是用户能判断的量）
   var VFIX = {gain: 1.00, base: 0.72, high: 0.34, onset: 0.30, zoom: 1.04};
+  // 元素跨层的分界线：>= 0.62 才算前景，会盖在主体前面
+  var DEP_SPLIT = 0.62;
 
   Scene2D.prototype._shimmerDraw = function (g, W, H) {
     var SH = this.shim, A = this.audio, t0 = this.t;
@@ -1508,6 +1527,35 @@
      锐的地方是主体/近景，糊的地方是背景/远景。得到三层柔和权重图，
      每层单独打光（近景紧、暖、对比强；远景宽、冷、扩散），层次就出来了，
      也不需要再加一张全屏泛光去"糊"整幅图。 */
+  /* 文字层：把识别到的文字区域单独切出来的一个图层。
+   * 所有特效（打光、微光、光点、元素、落幕）都发生在它下面，最后一帧才把它盖上去，
+   * 于是标题永远是原样、最清晰的那一版——比绕开闪烁更彻底，
+   * 也不用把元素硬钉在字外面（元素可以从字后面飘过去）。 */
+  Scene2D.prototype._bakeTextLayer = function (im, W, boxes) {
+    if (!boxes || !boxes.length) return null;
+    var c = document.createElement('canvas');
+    c.width = W; c.height = W;
+    var g = c.getContext('2d');
+    var m = document.createElement('canvas');
+    m.width = W; m.height = W;
+    var mg = m.getContext('2d');
+    var blur = Math.max(1, W * 0.0035);
+    for (var i = 0; i < boxes.length; i++) {
+      var b = boxes[i];
+      var x = b[0] * W, y = b[1] * W, w = (b[2] - b[0]) * W, h = (b[3] - b[1]) * W;
+      mg.save();
+      try { mg.filter = 'blur(' + blur.toFixed(2) + 'px)'; } catch (e) {}
+      mg.fillStyle = '#fff';
+      mg.fillRect(x, y, w, h);
+      mg.restore();
+    }
+    g.drawImage(im, 0, 0, W, W);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(m, 0, 0);
+    g.globalCompositeOperation = 'source-over';
+    return c;
+  };
+
   Scene2D.prototype._bakeBlur = function (im, W) {
     var c = document.createElement('canvas');
     c.width = W; c.height = W;
@@ -1944,7 +1992,10 @@
       var sway = P.sway === undefined ? 0.06 : P.sway;
       var spin = P.spin || 0;
       var aBase = P.alpha === undefined ? 0.85 : P.alpha;
-      var aFar = P.alpha_far === undefined ? 0.25 : P.alpha_far;
+      // 远景的"远"主要靠尺寸更小 + 半分辨率柔化 + 被主体遮挡来表现；
+      // 早先 alpha_far=0.25、再乘 (0.62+0.38·dep)，远景实际只有近景 1/5 亮度，
+      // 结果远景几乎看不见，观感就是"元素全浮在最上层"。
+      var aFar = P.alpha_far === undefined ? 0.42 : P.alpha_far;
       var band = A[L.audio || 'mid'] || 0;
       var r = L.region || [0, 0, 1, 1];
       var ls = ((li + 1) * 0.6180339 + (this.seed % 997) * 0.001) % 1;
@@ -1962,14 +2013,16 @@
         var seed = fi + gen * 97 + ls * 137;
         var hx = hash2(seed, 1), hy = hash2(seed, 4.3);
         var hd = hash2(seed, 9.1), hs = hash2(seed, 6.2);
-        // 深度不再是每个粒子写死的常量：随寿命在 0.05~1 之间穿行，
-        // 于是同一片叶子会"从背景飘到前景"（尺寸/透明度/遮挡跟着变），封面才有纵深。
+        // 深度来自加载时算好的计划（远/中/近各 1/3），层内再按寿命小幅穿行。
         var dph = hash2(seed, 12.7) * 6.2832;
-        var dep = 0.30 + 0.55 * hd + 0.32 * Math.sin(age * 6.2832 + dph);
-        dep = Math.max(0.05, Math.min(1, dep));
-        // 分两趟画：远景趟（会被近景主体遮住）和近景趟（盖在主体上）
-        if (pass === 'far' && dep >= 0.55) continue;
-        if (pass === 'near' && dep < 0.55) continue;
+        var plan = this._depthPlan || null;
+        var dep0 = plan ? plan[(i * 7 + li * 13) % plan.length]
+                        : (0.06 + 0.84 * ((i + 0.5) / Math.max(1, n)));
+        var dep = dep0 + 0.09 * Math.sin(age * 6.2832 + dph);
+        dep = Math.max(0.03, Math.min(1, dep));
+        // 分两趟画：远景趟（会被主体遮住）和近景趟（盖在主体前面）
+        if (pass === 'far' && dep >= DEP_SPLIT) continue;
+        if (pass === 'near' && dep < DEP_SPLIT) continue;
         var sx = r[0] + (r[2] - r[0]) * hx, sy = r[1] + (r[3] - r[1]) * hy;
         var m = move(age, fi * 1.7 + ls * 6.283, dep, r, sway);
         var px = sx + m.x + lat;
@@ -1985,7 +2038,7 @@
         var spd = 0.82 + 0.34 * band + 0.22 * dyn;
         var envIn = smooth(0, fade[0], age), envOut = 1 - smooth(1 - fade[1], 1, age);
         var alpha = (aFar + (aBase - aFar) * dep) * envIn * envOut *
-                    (0.45 + 0.75 * gate) * (0.72 + 0.50 * band) * (0.62 + 0.38 * dep);
+                    (0.45 + 0.75 * gate) * (0.72 + 0.50 * band) * (0.80 + 0.20 * dep);
         if (alpha <= 0.005) continue;
 
         // 气泡/烟/雾随年龄长大
@@ -1994,12 +2047,6 @@
         else if (el === 'smoke' || el === 'mist') grow = 0.7 + 1.3 * age;
         else if (el === 'ember' || el === 'spark') grow = 1.15 - 0.45 * age;
 
-        var inText = false;
-        for (var b = 0; b < boxes.length; b++) {
-          var bx = boxes[b];
-          if (px > bx[0] - 0.02 && px < bx[2] + 0.02 && py > bx[1] - 0.02 && py < bx[3] + 0.02) { inText = true; break; }
-        }
-        if (inText) continue;
 
         var sz = (size + sizeD * dep) * (0.85 + 0.30 * eve) * spd;
         var hpx = sz * base * box * grow;
@@ -2039,21 +2086,26 @@
     /* 元素分两趟：远景趟先画到离屏，用景深 near 掩膜挖掉"被近景主体挡住"的部分，
      * 再叠回主画布；近景趟直接画在最上面。这样程序化元素不再只贴在表面，
      * 而是能在层与层之间穿行、被主体遮挡，"立体感"才成立。 */
+    // 远景趟画在半分辨率上再放大：既省一半像素，又天然带一点柔化——
+    // 远景元素要"虚"，靠模糊比靠降透明更像景深。
+    var HW = Math.max(64, Math.round(W / 2)), HH = Math.max(64, Math.round(H / 2));
     var pcv = this._pcv;
     if (!pcv) { pcv = this._pcv = document.createElement('canvas'); }
-    if (pcv.width !== W || pcv.height !== H) { pcv.width = W; pcv.height = H; }
+    if (pcv.width !== HW || pcv.height !== HH) { pcv.width = HW; pcv.height = HH; }
     var pc = pcv.getContext('2d');
-    pc.clearRect(0, 0, W, H);
-    this._particles(pc, W, H, 'far');
+    pc.clearRect(0, 0, HW, HH);
+    this._particles(pc, HW, HH, 'far');
     if (this.bands && (this.bands.subject || this.bands.near)) {
       pc.globalCompositeOperation = 'destination-out';
       pc.globalAlpha = 0.90;
-      pc.drawImage(this.bands.subject || this.bands.near, 0, 0, W, H);
+      pc.drawImage(this.bands.subject || this.bands.near, 0, 0, HW, HH);
       pc.globalAlpha = 1;
       pc.globalCompositeOperation = 'source-over';
     }
-    g.drawImage(pcv, 0, 0);
+    g.drawImage(pcv, 0, 0, W, H);
     this._particles(g, W, H, 'near');
+    // 文字层压在最上面：元素可以从字后面飘过去，字本身一点都不会被扰动。
+    if (this.textLayer) { g.globalAlpha = 1; g.drawImage(this.textLayer, 0, 0, W, H); }
   };
 
   Scene2D.prototype.drawAt = function (t) { this.t = t; this._draw(); };
