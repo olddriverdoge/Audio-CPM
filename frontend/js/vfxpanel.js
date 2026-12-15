@@ -512,11 +512,12 @@
       lines.push('段落：即时 ' + (c.auto.E || 0).toFixed(2) +
         '   段落(6s) ' + (c.auto.slow || 0).toFixed(2) +
         '   全曲水位 ' + (c.auto.song || 0).toFixed(2) +
-        '   抬升 ' + (c.auto.rise || 0).toFixed(2));
+        '   响度差 ' + (c.auto.db || 0).toFixed(1) + 'dB（阈值 ' +
+        Number((window.VfxTune && VfxTune.tune && VfxTune.tune.thr) || 10).toFixed(1) + 'dB）');
       lines.push('拍点 ' + (c.auto.beat || 0).toFixed(2) +
         '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
         '   高潮脉冲 ' + (c.auto.surge || 0).toFixed(2) +
-        '（本曲已触发 ' + (c.auto.surgeN || 0) + '/3）');
+        '（本曲已触发 ' + (c.auto.surgeN || 0) + '/2）');
       if (c.auto.bn) {
         lines.push('频段（相对底噪）：低 ' + (c.auto.bn.bass || 0).toFixed(2) +
           '  中 ' + (c.auto.bn.mid || 0).toFixed(2) + '  高 ' + (c.auto.bn.high || 0).toFixed(2));

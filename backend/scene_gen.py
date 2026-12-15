@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.6"
+SCENE_VER = "1.7"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -331,6 +331,63 @@ def _ffmpeg_pixels(path: str, w: int, h: int, gray: bool = False) -> Optional[by
         return None
 
 
+def _row_bands(mask, w: int, h: int) -> List[List[float]]:
+    """行投影取"文字行"框：又宽又扁、笔画细、每行有十来段独立笔画。
+
+    判据来自真封面上的实测：文字行的中位横向游程只有 1~2px（竖笔画），
+    每行的笔画段数 ≥8（一排字母）；散景环/光带是整片宽弧（游程大、段数少），
+    主体边缘是长连通块，都被这几条挡掉。
+    """
+    rowcnt = []
+    for y in range(h):
+        row = mask[y]
+        rowcnt.append(sum(1 for x in range(w) if row[x]))
+    mx = max(rowcnt) if rowcnt else 0
+    out = []
+    if mx < 8:
+        return out
+    lim = max(3, mx * 0.16)
+    y = 0
+    while y < h:
+        if rowcnt[y] < lim:
+            y += 1
+            continue
+        y2 = y
+        while y2 + 1 < h and rowcnt[y2 + 1] >= lim:
+            y2 += 1
+        bh = y2 - y + 1
+        strokes = 0
+        x0, x1 = w, -1
+        runs = []
+        for yy in range(y, y2 + 1):
+            row = mask[yy]
+            run = 0
+            for x in range(w):
+                if row[x]:
+                    strokes += 1
+                    run += 1
+                    if x < x0:
+                        x0 = x
+                    if x > x1:
+                        x1 = x
+                elif run:
+                    runs.append(run)
+                    run = 0
+            if run:
+                runs.append(run)
+        span = (x1 - x0 + 1) if x1 >= x0 else 0
+        if bh >= 2 and bh <= 0.075 * h and span >= 0.20 * w and strokes >= 8:
+            dens = strokes / float(max(1, span * bh))
+            runs.sort()
+            med_run = runs[len(runs) // 2] if runs else 0
+            rpr = len(runs) / float(max(1, bh))
+            if 0.03 <= dens <= 0.62 and med_run <= max(2.5, 0.45 * bh) \
+                    and rpr >= 8.0 and strokes >= 40:
+                out.append([x0, y, x1 + 1, y2 + 1])
+        y = y2 + 1
+    return out
+
+
 def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]]:
     """启发式文字框：高亮 + 局部高对比 → 连通块 → 同基线合并成行。
 
@@ -391,63 +448,26 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
     # 逐字母的连通块之间空得比字高还宽，靠"合并相邻块"永远连不成一行。
     # 这里改用行投影：按行统计笔画像素，密度成峰的连续行就是一行字，
     # 再取这些行的横向跨度当框。对字距不敏感，比凑块稳得多。
-    rowcnt = [0] * h
-    for y in range(h):
-        c = 0
-        row = bright[y]
-        for x in range(w):
-            if row[x]:
-                c += 1
-        rowcnt[y] = c
-    mx = max(rowcnt) if rowcnt else 0
-    bands = []
-    if mx >= 8:
-        lim = max(3, mx * 0.16)
-        y = 0
-        while y < h:
-            if rowcnt[y] < lim:
-                y += 1
+    bands = _row_bands(bright, w, h)
+
+    # ---- 镂空/反白字：白底方块里挖出来的暗笔画 ----
+    # 这类封面（标题做成"白底块 + 镂空字"，或整块亮牌匾上的深色字）里，
+    # 笔画比周围更暗，上面那套"比周围更亮"的判据一个像素都抓不到。
+    # 所以再建一张"暗笔画"掩膜：像素比四邻更暗、且四邻本身是亮的（亮底），
+    # 然后用同一套行投影判据（高度/跨度/笔画段数/中位游程）取框。
+    dark = [[False] * w for _ in range(h)]
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            v = at(x, y)
+            if v > 170:                      # 笔画本身得是暗的
                 continue
-            y2 = y
-            while y2 + 1 < h and rowcnt[y2 + 1] >= lim:
-                y2 += 1
-            bh = y2 - y + 1
-            strokes = 0
-            x0, x1 = w, -1
-            for yy in range(y, y2 + 1):
-                for x in range(w):
-                    if bright[yy][x]:
-                        strokes += 1
-                        if x < x0: x0 = x
-                        if x > x1: x1 = x
-            span = (x1 - x0 + 1) if x1 >= x0 else 0
-            # 文字行是"又宽又扁"的：高度 <= 7.5% 图高（192 网格里约 14px），
-            # 跨度至少 20%。散景环/光带往往是几十像素高的整片亮区，这里直接排除。
-            if bh >= 2 and bh <= 0.075 * h and span >= 0.20 * w and strokes >= 8:
-                dens = strokes / float(max(1, span * bh))
-                # 笔画宽度判别：文字的竖笔画横向只有 1~3 px；
-                # 散景环/光带是同亮度的宽弧（横向游程十几像素），在这里被挡掉。
-                runs = []
-                for yy in range(y, y2 + 1):
-                    run = 0
-                    row = bright[yy]
-                    for x in range(w):
-                        if row[x]:
-                            run += 1
-                        elif run:
-                            runs.append(run)
-                            run = 0
-                    if run:
-                        runs.append(run)
-                runs.sort()
-                med_run = runs[len(runs) // 2] if runs else 0
-                # 每行有多少段独立笔画：一行字是"一排竖笔画"（十来段），
-                # 散景/光带是小片碎点（四五段）。这条是区分二者的关键特征。
-                rpr = len(runs) / float(max(1, bh))
-                if 0.03 <= dens <= 0.62 and med_run <= max(2.5, 0.45 * bh) \
-                        and rpr >= 8.0 and strokes >= 40:
-                    bands.append([x0, y, x1 + 1, y2 + 1])
-            y = y2 + 1
+            local = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) * 0.25
+            if local < 120:                  # 必须在亮底上（否则深色封面整体都算笔画）
+                continue
+            if local - v < 13:               # 比周围更暗才算笔画
+                continue
+            dark[y][x] = True
+    bands += _row_bands(dark, w, h)
 
     # 同基线合并：高度相近、纵向重叠过半、横向间隙很小 → 视为同一行文字
     boxes.sort(key=lambda b: (b[1], b[0]))

@@ -828,9 +828,9 @@
 
     // 远/中/近三层：权重配比与羽化半径不同 → 叠在一起有视差，不像一张贴图在平移
     var plans = [
-      {wd: 0.62, wl: 0.20, blurPx: 1.1, gain: 0.60, amp: 0.0110, sp: 0.055, phase: 0.0},
-      {wd: 0.82, wl: 0.52, blurPx: 2.5, gain: 0.54, amp: 0.0200, sp: 0.083, phase: 2.1},
-      {wd: 0.38, wl: 0.86, blurPx: 4.6, gain: 0.46, amp: 0.0300, sp: 0.115, phase: 4.4}
+      {wd: 0.62, wl: 0.20, blurPx: 1.1, gain: 0.51, amp: 0.0110, sp: 0.055, phase: 0.0},
+      {wd: 0.82, wl: 0.52, blurPx: 2.5, gain: 0.46, amp: 0.0200, sp: 0.083, phase: 2.1},
+      {wd: 0.38, wl: 0.86, blurPx: 4.6, gain: 0.39, amp: 0.0300, sp: 0.115, phase: 4.4}
     ];
     var out = [];
     for (var k = 0; k < plans.length; k++) {
@@ -981,12 +981,12 @@
   /* v3：强度不再跟拍点走，改由"段落能量"驱动；thr 的语义变成「高潮触发阈值」。
    *   amt/speed/sparkle/depth/smooth 是呈现系数（1.0 = 标定值，不要靠调它们找效果）；
    *   sens 只放大"被音频驱动的那一部分"，thr 决定段落抬升多少才算一次高潮触发。 */
-  var TUNE = {v: 3, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.50,
-              sens: 1.00, thr: 0.18};
+  var TUNE = {v: 4, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.50,
+              sens: 1.00, thr: 10.0};
   function cloneTune(t) {
-    var o = {v: 2};
+    var o = {v: 4};
     var src = t || TUNE;
-    var RANGE = {sens: [0.2, 3], thr: [0.08, 0.45]};
+    var RANGE = {sens: [0.2, 3], thr: [6, 16]};
     Object.keys(TUNE).forEach(function (k) {
       if (k === 'v') return;
       var val = Number(src[k]);
@@ -1129,6 +1129,9 @@
     var kE = 1 - Math.pow(0.5, dt / 0.080);          // 平滑系数按秒，不按帧
     var E = this._E === undefined ? Eraw : this._E + (Eraw - this._E) * kE;
     this._E = E;
+    // 段落切换时那一下爆点（镲/鼓）比 4s 段落包络早到，触发要能看到它：
+    // 留一个 ~3s 的"近期最响"包络，避免"dB 差够了但瞬态已经过去"而漏触发。
+    this._Ehi = Math.max(E, (this._Ehi || 0) - dt * 0.35);
 
     /* ---- 段落响度 & 「平缓 → 高潮」触发 ----
      * 注意：E 是"瞬态抬升"（相对底噪），稳态响亮的副歌反而接近 0，不能拿它当段落音量。
@@ -1150,16 +1153,41 @@
     for (var ti = 0; ti < TR.length; ti++) if (TR[ti][1] < minRecent) minRecent = TR[ti][1];
     var aged = TR.length ? TR[0][1] : this._Eslow;
     var rise = this._Eslow - aged;
+    /* 触发口径改用 dB：归一化后的 E/loud 在不同母带之间没法通用，
+     * 而"前后差 10dB"是听感上"从平缓跨到高潮"的硬指标（功率差 10 倍）。
+     * 20s 滑窗里取最安静的那一刻当基准，当前段落比它响多少 dB 就是 dbSpan。 */
+    var lvlDb = 20 * Math.log(Math.max(1e-3, lvl)) / Math.LN10;
+    var DB = this._dbTr || (this._dbTr = []);
+    DB.push([nowMs, lvlDb]);
+    while (DB.length && (nowMs - DB[0][0]) > 20000) DB.shift();
+    var dbMin = 999;
+    for (var di = 0; di < DB.length; di++) if (DB[di][1] < dbMin) dbMin = DB[di][1];
+    this._dbMin = dbMin;
+    this._dbSpan = lvlDb - dbMin;
+    // 全曲最安静点（只降不升）：安全阀用它，避免"安静段早过去了、20s 窗里没有基准"
+    this._dbMinSong = (this._dbMinSong === undefined) ? lvlDb : Math.min(this._dbMinSong, lvlDb);
     // 整首歌的"最高水位"：只慢落不陡降，避免副歌之间来回跳档（频率才是主线）
     this._eSong = Math.max(this._Eslow, (this._eSong || 0) - dt * 0.02);
-    var surgeThr = (T.thr === undefined ? 0.18 : T.thr);
-    if ((this._surgeN || 0) < 3 && rise > surgeThr && this._Eslow > 0.52 &&
-        minRecent < 0.35 && E > 0.25 && (now - (this._surgeT === undefined ? -99 : this._surgeT)) > 22) {
+    var surgeDb = (T.thr === undefined ? 10 : T.thr);
+    var prevT = (this._surgeT === undefined) ? -99 : this._surgeT;
+    // 主规则：前后差 ≥10dB（可调 6~16dB）、段落确认、真的安静过，且整曲最多 2 次、间隔 40s
+    // 段落包络（4s EMA）在台阶式切换时会晚 3~5s 才到 0.55，那一下爆点早就过去了。
+    // 所以再给一条"立刻确认"的通道：dB 差已经够 + 当前段落已经确认很响 + 近期有瞬态。
+    var readyNow = (loud > 0.85 && this._Ehi > 0.5);
+    var main = (this._surgeN || 0) < 2 && this._dbSpan >= surgeDb &&
+               (this._Eslow > 0.55 || readyNow) && this._Ehi > 0.28 && (now - prevT) > 40;
+    // 安全阀：整曲一次都没触发过、且已经放过 150s、这时确有 7dB 的抬升 → 给一次"半强度"脉冲，
+    // 保证"整首歌不会一次都不亮"，但强度只有 0.55，不会变成第二次高潮。
+    var relax = !main && (this._surgeN || 0) === 0 && now > 150 &&
+                (lvlDb - (this._dbMinSong === undefined ? lvlDb : this._dbMinSong)) >= 7.0 &&
+                lvl > 0.5 && (now - prevT) > 40;
+    if (main || relax) {
       this._surgeT = now;
       this._surgeN = (this._surgeN || 0) + 1;
+      this._surgeAmp = relax ? 0.55 : 1;
     }
     var sinceS = this._surgeT ? (now - this._surgeT) : 99;
-    this._surgeP = Math.max(0, Math.exp(-sinceS * 1.5));   // 1.6s 平滑收尾，不是硬闪
+    this._surgeP = Math.max(0, Math.exp(-sinceS * 1.5)) * (this._surgeAmp || 1);   // 1.6s 平滑收尾
 
     // 窗口推进 + 按时间淘汰（不是按条数）
     HB.bass.push(raw.bass); HB.mid.push(raw.mid); HB.high.push(raw.high);
@@ -1201,6 +1229,7 @@
     this._dyn = E;
     this._auto = {flux: this._flux || 0, beat: this._beat || 0, dyn: E,
                   E: E, loud: loud, slow: this._Eslow, song: this._eSong, rise: rise, minRecent: minRecent,
+                  db: Math.round((this._dbSpan || 0) * 10) / 10, dbMin: Math.round((this._dbMin || 0) * 10) / 10,
                   surge: this._surgeP, surgeN: (this._surgeN || 0),
                   lo: avg, hi: this._peak, bn: bn, dt: dt,
                   raw: {bass: raw.bass, mid: raw.mid, high: raw.high,
@@ -1219,7 +1248,8 @@
     this._bhT = []; this._rbE = []; this._lastOnW = 0;
     this._held = {bass: 0, mid: 0, high: 0, onset: 0};
     this._Eslow = undefined; this._eSong = undefined; this._eTr = [];
-    this._surgeT = undefined; this._surgeP = 0;
+    this._surgeT = undefined; this._surgeP = 0; this._surgeN = 0; this._surgeAmp = 1;
+    this._dbTr = []; this._dbSpan = 0; this._dbMin = 0; this._dbMinSong = undefined; this._Ehi = 0;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
   };
 
@@ -1351,15 +1381,15 @@
     /* 强度 —— 硬顶 1.15。拍点只做 0.05 的微呼吸；一次高潮才允许 +0.45。
      * 之前 0.45*beat 直接进强度，等于"每个鼓点都亮一下"，看两分钟就疲劳，
      * 而且大面积柔光一抬亮整张封面就糊成一片。 */
-    var amt = 0.52 + 0.34 * Es * dep * sn + 0.10 * E * sn + 0.05 * beat + 0.45 * sg;
-    amt = Math.min(1.15, amt) * T.amt;
+    var amt = 0.46 + 0.30 * Es * dep * sn + 0.09 * E * sn + 0.04 * beat + 0.42 * sg;
+    amt = Math.min(1.02, amt) * T.amt;
 
     var out = {
       amt: amt,
-      density: Math.min(1.15, amt),
+      density: Math.min(0.95, amt),
       speed: flick * T.speed,
       size: 0.92 + (0.07 * Es + 0.05 * beat + 0.12 * sg) * sn,
-      twinkle: (0.36 + 0.42 * Es * sn + 0.12 * song + 0.04 * beat + 0.14 * sg) * T.sparkle
+      twinkle: (0.30 + 0.36 * Es * sn + 0.10 * song + 0.03 * beat + 0.12 * sg) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {

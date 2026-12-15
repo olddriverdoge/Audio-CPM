@@ -13,8 +13,8 @@
   var KNOBS = [
     {k: 'sens', label: '响度灵敏度', min: 0.2, max: 3.0, step: 0.05,
      desc: '段落能量被放大的倍数，只作用于"被驱动的那部分"，不抬高底光。1=标定值，调高会更早看到起伏。'},
-    {k: 'thr', label: '高潮触发阈值', min: 0.08, max: 0.45, step: 0.01,
-     desc: '段落能量要在 20 秒里抬升多少才算"从平缓到高潮"。越大越难得亮（0.30 以上整曲可能只亮 1 次），越小越容易触发。'}
+    {k: 'thr', label: '高潮触发阈值 (dB)', min: 6, max: 16, step: 0.5,
+     desc: '当前段落要比 20 秒内最安静的时刻响多少 dB 才算"从平缓跨到高潮"。10 = 功率差 10 倍（听感上很明显的一级台阶）；调高到 14~16 基本只有真正的爆点才会亮。'}
   ];
 
   var host = null, built = false, timer = 0, tune = null;
@@ -125,11 +125,13 @@
         ' / 抬升 ' + (a.rise || 0).toFixed(2) +
         '，闪烁频率 ' + (dr.speed || 0).toFixed(2) +
         '，强度 ' + (dr.amt || 0).toFixed(2) +
-        '，高潮 ' + (a.surgeN || 0) + '/3';
+        '，响度差 ' + (a.db || 0).toFixed(1) + 'dB' +
+        '，高潮 ' + (a.surgeN || 0) + '/2';
     }
     KNOBS.forEach(function (kb) {
       var el = $('vt-k-' + kb.k);
-      if (el) el.textContent = Number(current()[kb.k]).toFixed(2);
+      if (el) el.textContent = kb.k === 'thr' ? Number(current()[kb.k]).toFixed(1)
+                                          : Number(current()[kb.k]).toFixed(2);
     });
   }
 

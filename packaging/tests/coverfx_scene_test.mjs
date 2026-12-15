@@ -563,8 +563,8 @@ const auto = await p.evaluate(async () => {
 check('节奏分析可用：autoOf 返回段落/拍点/高潮（bpm 等死字段已剔除）',
   !!auto.auto && typeof auto.auto.flux === 'number' && typeof auto.auto.loud === 'number' &&
   typeof auto.auto.surge === 'number' && auto.auto.bpm === undefined, JSON.stringify(auto.auto));
-check('自发光完全由音频驱动：响段抬起强度与闪烁，但强度硬顶在 1.15 内（不刺眼）',
-  auto.drive.amt > 0.72 && auto.drive.amt <= 1.15 && auto.drive.twinkle > 0.95 &&
+check('自发光完全由音频驱动：响段抬起强度与闪烁，但强度硬顶在 1.02 内（不刺眼）',
+  auto.drive.amt > 0.66 && auto.drive.amt <= 1.02 && auto.drive.twinkle > 0.80 &&
   auto.drive.speed >= 1.0, JSON.stringify(auto.drive));
 check('自发光跟随节奏：响的时候整体更亮（微光层通透度上升）',
   auto.loud / auto.quiet > 1.005, `quiet=${auto.quiet.toFixed(2)} loud=${auto.loud.toFixed(2)}`);

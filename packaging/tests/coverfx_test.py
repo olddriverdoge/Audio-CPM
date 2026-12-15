@@ -160,8 +160,8 @@ try:
         check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
         # 光场：版本号用于让设备端旧缓存失效；绑定必须真的带时间/音频项
         base = sc['layers'][0]
-        check('scene 版本为 1.6（文字保护区上线，旧缓存失效）',
-              str(sc.get('v')) == '1.6', str(sc.get('v')))
+        check('scene 版本为 1.7（镂空字识别上线，旧缓存失效）',
+              str(sc.get('v')) == '1.7', str(sc.get('v')))
         bd = base.get('bindings') or {}
         check('光照绑定齐备', all(k in bd for k in
               ('light_x', 'light_y', 'relight', 'spec_amt', 'shadow_bass',
@@ -224,6 +224,37 @@ try:
     check('归一化窗口按时间淘汰（不是按帧数）',
           "HT.shift(); BE.shift()" in scn and 'WIN * 1000' in scn)
     # ---- 0.7.21 文字保护带加大 + 光点收敛 ----
+    # ---- 0.7.22 镂空/反白字识别 + dB 触发 ----
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        try:
+            _f = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 64)
+        except Exception:
+            _f = ImageFont.load_default()
+
+        # 白底方块里挖出来的深色字：笔画比周围更暗，只有"暗笔画"通道能抓到
+        im = Image.new('RGB', (720, 720), (18, 20, 28))
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle([70, 470, 650, 585], radius=18, fill=(248, 248, 250))
+        d.text((110, 492), 'KNOCKOUT', font=_f, fill=(20, 22, 30))
+        pk = os.path.join(TMP, 'knock.png')
+        im.save(pk)
+        bk = scene_gen.detect_text_boxes(pk)
+        hit = any(b[1] < 0.72 and b[3] > 0.74 and b[0] < 0.30 for b in bk)
+        check('镂空/反白字（白底深笔画）能被识别成文字框', bool(bk) and hit, str(bk))
+
+        # 亮牌匾上的深色字（没有方块底）也要抓到
+        im2 = Image.new('RGB', (720, 720), (12, 14, 22))
+        d2 = ImageDraw.Draw(im2)
+        d2.ellipse([60, 420, 660, 660], fill=(235, 232, 226))
+        d2.text((130, 505), 'WHITE CARD', font=_f, fill=(25, 25, 30))
+        pc = os.path.join(TMP, 'card.png')
+        im2.save(pc)
+        bc = scene_gen.detect_text_boxes(pc)
+        check('亮底深字（牌匾/标签）也能识别', bool(bc) and any(b[3] > 0.7 for b in bc), str(bc))
+    except ImportError:
+        check('跳过镂空字用例（无 PIL）', True)
+
     check('OCR 文字保护带基准 0.042、字多时下限 0.32（不把封面保护到没效果）',
           'var pad = 0.042 * pm' in scn and 'Math.max(0.32, Math.min(1, 1 - cov / 0.55))' in scn)
     check('光点光晕半径减半（1.6 → 0.8）',

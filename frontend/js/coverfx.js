@@ -16,7 +16,7 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 10,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 11,
     tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
@@ -73,6 +73,13 @@ const CoverFx = (() => {
       o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {}, {shimAuto: true});
       o.shim = Object.assign({}, DEFAULTS.shim, o.shim || {});
       o.v = 10;
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
+    }
+    // v<11：0.7.22 起触发口径改用 dB（前后响度差 ≥10dB），thr 从 0.08~0.45 换成 6~16。
+    // 旧值照搬会被 clamp 到 6dB —— 那就变成"太容易触发"，所以整份丢弃回标定值 10dB。
+    if ((o.v || 0) < 11) {
+      o.tune = null;
+      o.v = 11;
       try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
     }
     o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});
