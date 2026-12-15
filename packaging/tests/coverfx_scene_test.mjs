@@ -494,7 +494,8 @@ const shim = await p.evaluate(async () => {
   const moving = diff(d0, d1);
   // 把节奏分析结果抬满（等价于一段有鼓点的响段）：同一套渲染，动静应该更大
   r._dyn = 0.85;
-  r._auto = {bpm: 128, flux: 0.95, beat: 0.95, dyn: 0.85};
+  r._auto = {flux: 0.95, beat: 0.95, E: 0.8, slow: 0.9, loud: 0.95, song: 0.82,
+             rise: 0.5, minRecent: 0.2, surge: 1, surgeN: 1};
   r._auto.drive = r._autoDrive();
   const l0 = grab(0);
   const l1 = grab(5.5);
@@ -510,7 +511,7 @@ check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.la
   JSON.stringify(shim.info));
 check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.8, 'diff=' + shim.moving.toFixed(2));
 check('微光层：节奏被抬起时动静明显更大（由音频支配，不由滑杆）',
-  shim.loud > shim.moving * 1.4, `quiet=${shim.moving.toFixed(2)} loud=${shim.loud.toFixed(2)}`);
+  shim.loud > shim.moving * 1.25, `quiet=${shim.moving.toFixed(2)} loud=${shim.loud.toFixed(2)}`);
 check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,
   `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
 check('微光层：再打开能恢复运动', shim.back > 0.8, 'diff=' + shim.back.toFixed(2));
@@ -545,7 +546,8 @@ const auto = await p.evaluate(async () => {
   const quiet = mean();
   // 直接给定节奏分析结果（等价于 128BPM、有明显起伏、刚踩到拍点），避免测试依赖真实时钟
   // v2 的驱动量是归一化能量 E + 拍点；这里直接注入，等价于 128BPM、副歌段、刚踩到拍点
-  r._auto = {bpm: 128, flux: 0.9, beat: 1, E: 0.88};
+  r._auto = {flux: 0.9, beat: 1, E: 0.85, slow: 0.92, loud: 0.96, song: 0.85,
+             rise: 0.55, minRecent: 0.15, surge: 1, surgeN: 1};
   r.drawAt(4.0);
   const loud = mean();
   r.setFx({shimAuto: false});
@@ -558,11 +560,12 @@ const auto = await p.evaluate(async () => {
   const driveOff = r._autoDrive();
   return {quiet, loud, manual, auto: AU, drive, driveOff};
 });
-check('节奏分析可用：autoOf 返回 bpm/flux/beat',
-  !!auto.auto && typeof auto.auto.bpm === 'number' && typeof auto.auto.flux === 'number', JSON.stringify(auto.auto));
-check('自发光参数完全由音频驱动：有拍点时强度/闪烁/速度都明显高于下限',
-  auto.drive.amt > 0.75 && auto.drive.twinkle > 1.5 && auto.drive.speed > 1.1,
-  JSON.stringify(auto.drive));
+check('节奏分析可用：autoOf 返回段落/拍点/高潮（bpm 等死字段已剔除）',
+  !!auto.auto && typeof auto.auto.flux === 'number' && typeof auto.auto.loud === 'number' &&
+  typeof auto.auto.surge === 'number' && auto.auto.bpm === undefined, JSON.stringify(auto.auto));
+check('自发光完全由音频驱动：响段抬起强度与闪烁，但强度硬顶在 1.15 内（不刺眼）',
+  auto.drive.amt > 0.72 && auto.drive.amt <= 1.15 && auto.drive.twinkle > 1.05 &&
+  auto.drive.speed >= 1.0, JSON.stringify(auto.drive));
 check('自发光跟随节奏：响的时候整体更亮（微光层通透度上升）',
   auto.loud / auto.quiet > 1.005, `quiet=${auto.quiet.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
 check('关掉"跟随节奏"：回到手调值（画面比音频驱动时暗）',
@@ -809,6 +812,52 @@ const tintCheck = await p.evaluate(async () => {
 check('打光保留色系（点亮的同时不把画面洗成灰白）',
   tintCheck.n > 500 && tintCheck.dSat > -2, JSON.stringify(tintCheck));
 
+/* OCR 文字保护（0.7.20）：标题/水印框内不许有任何闪烁。
+ * 做法是给 OCR 框加一圈羽化保护带并乘进微光权重；这里量"开/关微光"在同一框内的帧差，
+ * 有框必须显著低于无框（框外对照带不受影响）。 */
+const textProt = await p.evaluate(async () => {
+  const P = '/packaging/tests/.tex.jpg';
+  const boxes = [[0.20, 0.30, 0.80, 0.40]];
+  function sc(bx, v) {
+    return {v: v, canvas: [720, 720], tag: 'test', pool: [],
+      layers: [{id: 'g', type: 'base', src: P, text_boxes: bx, params: {shimmer: 0.62},
+        bindings: {light_x: '0', light_y: '0', relight: '0', spec_amt: '0', shadow_bass: '0',
+                   glint_high: '0', glint_onset: '0', subject_breath: '0', shimmer: '0.62',
+                   near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}]};
+  }
+  const cnt = (a, c, box) => {
+    let s = 0, n = 0;
+    for (let y = Math.round(box[1] * 720); y < Math.round(box[3] * 720); y++)
+      for (let x = Math.round(box[0] * 720); x < Math.round(box[2] * 720); x++) {
+        const i = (y * 720 + x) * 4;
+        s += Math.abs(a[i] - c[i]) + Math.abs(a[i + 1] - c[i + 1]) + Math.abs(a[i + 2] - c[i + 2]); n += 3;
+      }
+    return s / Math.max(1, n);
+  };
+  const boxB = [0.21, 0.31, 0.79, 0.39], ctrl = [0.21, 0.55, 0.79, 0.63];
+  async function run(bx, v) {
+    document.querySelectorAll('canvas').forEach(c => c.remove());
+    const cv = document.createElement('canvas'); document.body.appendChild(cv);
+    const R = new Scene2D(cv);
+    await R.load(sc(bx, v), P, {seed: 3});
+    const g = cv.getContext('2d');
+    R.setShimmer(true);
+    R.setAudio({bass: 0.4, mid: 0.45, high: 0.5, onset: 0.2}); R.drawAt(3.0);
+    const a = g.getImageData(0, 0, 720, 720).data;
+    R.setShimmer(false); R.drawAt(3.0);
+    const c = g.getImageData(0, 0, 720, 720).data;
+    R.setShimmer(true);
+    return {box: cnt(a, c, boxB), ctrl: cnt(a, c, ctrl)};
+  }
+  return {none: await run([], 'v1'), prot: await run(boxes, 'v2')};
+});
+check('OCR 文字框内不做闪烁（保护带生效）',
+  textProt.prot.box < textProt.none.box * 0.35,
+  `无框=${textProt.none.box.toFixed(2)} 有框=${textProt.prot.box.toFixed(2)}`);
+check('文字保护不误伤框外（对照带几乎不变）',
+  textProt.prot.ctrl > textProt.none.ctrl * 0.6,
+  `无框=${textProt.none.ctrl.toFixed(2)} 有框=${textProt.prot.ctrl.toFixed(2)}`);
+
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 
@@ -853,7 +902,8 @@ const dyn = await p.evaluate(async () => {
   return {range: Math.max(...amts) - Math.min(...amts), beatRange: Math.max(...beats) - Math.min(...beats),
           jump: Math.abs(R._auto.drive.amt - before)};
 });
-check('压平的音乐上强度仍跑满量程（AGC）', dyn.range > 0.5, JSON.stringify(dyn));
+check('压平的音乐上强度保持平稳（不再靠强度撑变化，只抬闪烁频率）',
+  dyn.range < 0.45, JSON.stringify(dyn));
 check('拍点有起伏而不是钉死在 1', dyn.beatRange > 0.3, JSON.stringify(dyn));
 check('拖进度/resetEnv 后幅度不跳变', dyn.jump < 0.06, JSON.stringify(dyn));
 
@@ -890,7 +940,8 @@ const beatMed = await p.evaluate(async () => {
   return {beatMax: Math.max(...beats), frameDiff: diff / Math.max(1, n)};
 });
 check('微小起伏的重复鼓点也能顶起拍点（中位数归一）', beatMed.beatMax > 0.3, JSON.stringify(beatMed));
-check('拍点带动画面运动（不是只改透明度）', beatMed.frameDiff > 2.0, JSON.stringify(beatMed));
+check('拍点只做轻微呼吸、不逐拍闪烁（画面帧差被压住）',
+  beatMed.frameDiff < 2.5, JSON.stringify(beatMed));
 
 /* 0.7.17：绘制侧必须能"脱离音频"被试打一拍验证（injectBeat），并且实际绘制值要对外可见，
  * 用来区分"音频没进来"和"画不出来"。 */
@@ -956,7 +1007,7 @@ const frozenVsLive = await p.evaluate(async () => {
     Scene2D.setClock(() => window.__st * 1000);
     const R = new Scene2D(cv);
     await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 5});
-    const amts = [];
+    const amts = [], tws = [];
     for (let i = 0; i < 160; i++) {
       window.__st += 0.048;
       const t = window.__st;
@@ -966,15 +1017,17 @@ const frozenVsLive = await p.evaluate(async () => {
         : {bass: 0.55 * (1 + 0.35 * beat), mid: 0.55 * (1 + 0.12 * beat),
            high: 0.55 * (1 + 0.06 * beat), onset: beat * 0.8, dt: 0.048};
       R.setAudio(a); R.drawAt(t);
-      if (i > 40) amts.push(R._auto.drive.amt);
+      if (i > 40) { amts.push(R._auto.drive.amt); tws.push(R._auto.drive.twinkle); }
     }
     Scene2D.setClock(null);
-    return Math.max(...amts) - Math.min(...amts);
+    const rng = (a) => Math.max(...a) - Math.min(...a);
+    return {amt: rng(amts), tw: rng(tws)};
   }
   return {frozen: await run(true), live: await run(false)};
 });
-check('电平被冻结时幅度是死的（修复前的声谱缓存行为）', frozenVsLive.frozen < 0.12, JSON.stringify(frozenVsLive));
-check('电平实时时幅度随鼓点起伏', frozenVsLive.live > 0.8, JSON.stringify(frozenVsLive));
+check('电平被冻结时通道是死的（修复前的声谱缓存行为）',
+  frozenVsLive.frozen.amt < 0.06 && frozenVsLive.frozen.tw < 0.06, JSON.stringify(frozenVsLive));
+check('电平实时时闪烁通道跟着音乐起伏', frozenVsLive.live.tw > 0.10, JSON.stringify(frozenVsLive));
 
 /* 0.7.19：声谱展开会让 bridge 以 60Hz 额外被问一次。
  * 分析按"真实经过时间"步进，多问几次不许改变观感（差 >25% 就算没解耦）。 */

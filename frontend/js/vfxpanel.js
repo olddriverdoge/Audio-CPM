@@ -509,10 +509,14 @@
       ' · 自发光' + (c.shimmer ? '开' : '关') +
       (c.fx && c.fx.shimAuto === false ? '（手动）' : '（跟随节奏）'));
     if (c.auto) {
-      lines.push('节奏：BPM ' + (c.auto.bpm ? c.auto.bpm.toFixed(1) : '—') +
+      lines.push('段落：即时 ' + (c.auto.E || 0).toFixed(2) +
+        '   段落(6s) ' + (c.auto.slow || 0).toFixed(2) +
+        '   全曲水位 ' + (c.auto.song || 0).toFixed(2) +
+        '   抬升 ' + (c.auto.rise || 0).toFixed(2));
+      lines.push('拍点 ' + (c.auto.beat || 0).toFixed(2) +
         '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
-        '   拍点 ' + (c.auto.beat || 0).toFixed(2) +
-        '   响度 ' + (c.auto.dyn || 0).toFixed(2));
+        '   高潮脉冲 ' + (c.auto.surge || 0).toFixed(2) +
+        '（本曲已触发 ' + (c.auto.surgeN || 0) + '/3）');
       if (c.auto.bn) {
         lines.push('频段（相对底噪）：低 ' + (c.auto.bn.bass || 0).toFixed(2) +
           '  中 ' + (c.auto.bn.mid || 0).toFixed(2) + '  高 ' + (c.auto.bn.high || 0).toFixed(2));

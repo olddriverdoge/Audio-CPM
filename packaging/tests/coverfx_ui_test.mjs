@@ -398,8 +398,8 @@ const vtExport = w.eval(`(() => {
   const p = JSON.parse(VfxTune.exportJson());
   return {kind: p.kind, ver: p.ver, keys: Object.keys(p.tune).sort(), hasSample: !!p.sample};
 })()`);
-check('导出的预设是 v3 结构（含现场快照）',
-  vtExport.kind === 'vfx-tune' && vtExport.ver === 3 && vtExport.hasSample &&
+check('导出的预设是 v4 结构（含现场快照）',
+  vtExport.kind === 'vfx-tune' && vtExport.ver === 4 && vtExport.hasSample &&
   vtExport.keys.indexOf('amt') >= 0 && vtExport.keys.indexOf('depth') >= 0, JSON.stringify(vtExport));
 
 const vtImport = w.eval(`(() => {
@@ -429,7 +429,7 @@ const vtReset = w.eval(`(() => {
 })()`);
 await sleep(80);
 check('预设档位覆盖回标准值',
-  Math.abs(vtReset.amt - 1.15) < 1e-6 && Math.abs(vtReset.depth - 1.1) < 1e-6, JSON.stringify(vtReset));
+  Math.abs(vtReset.amt - 1.0) < 1e-6 && Math.abs(vtReset.depth - 1.0) < 1e-6, JSON.stringify(vtReset));
 
 /* ---------- 0.7.13 通道诊断 ---------- */
 const tapShape = w.eval(`(() => {

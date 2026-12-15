@@ -622,15 +622,22 @@
           });
           self.shades = self._bakeShades(im, 256);
         } catch (e) { self.shades = null; }
+        // 缓存键必须带上 scene 版本与文字框：同一张封面升级后重新算出 text_boxes 时，
+        // 旧的无保护烘焙不能再命中，否则文字保护在本次会话里静默失效。
+        var ck = imageUrl;
         try {
-          self.shim = shimGet(imageUrl) || self._bakeShimmer(im);
-          if (self.shim) shimPut(imageUrl, self.shim);
+          var L0c = (scene.layers && scene.layers[0]) || {};
+          ck = imageUrl + '|' + (scene.v || '') + '|' + JSON.stringify(L0c.text_boxes || []);
+        } catch (e) { ck = imageUrl; }
+        try {
+          self.shim = shimGet(ck) || self._bakeShimmer(im);
+          if (self.shim) shimPut(ck, self.shim);
         } catch (e) { self.shim = null; }
         try {
-          var pk = bandGet(imageUrl);
+          var pk = bandGet(ck);
           if (!pk) {
             pk = {bands: self._bakeBands(im, 256), blur: self._bakeBlur(im, self.canvas.width)};
-            bandPut(imageUrl, pk);
+            bandPut(ck, pk);
           }
           self.bands = pk.bands;
           self.blurImg = pk.blur;
@@ -720,7 +727,7 @@
            与线状（叶片边缘、金属环、逆光轮廓，梯度大且偏亮）两张权重图，
      再叠成远/中/近三层羽化图层。每层独立漂移、独立呼吸，叠加（lighter）回画面。
      这样即使把光场和元素全关掉，封面本身也会自己闪、自己流动。 */
-  Scene2D.prototype._bakeShimmer = function (im) {
+  Scene2D.prototype._bakeShimmer = function (im, padMul) {
     var RW = 320;
     var c = document.createElement('canvas');
     c.width = RW; c.height = RW;
@@ -734,6 +741,44 @@
       r0[p] = d[i] / 255; g0[p] = d[i + 1] / 255; b0[p] = d[i + 2] / 255;
       lum[p] = r0[p] * 0.299 + g0[p] * 0.587 + b0[p] * 0.114;
     }
+    /* ---- 文字保护区（OCR 框）----
+     * 标题/水印那一片不能有任何闪烁：那里本来对比度最高，掩膜一抓就是文字笔画，
+     * 光点在字上跳会把封面直接毁掉。做法是给每个 OCR 框加一圈羽化保护带，
+     * 框内权重 0，框外 pad 距离内平滑升到 1，把它乘进点状/线状/层权重里。
+     * 字多的封面（框面积大）自动收窄保护带，否则整张图会被保护到没有效果。 */
+    var boxes = ((this.scene && this.scene.layers && this.scene.layers[0]
+                  && this.scene.layers[0].text_boxes) || []);
+    var cov = 0;
+    for (var bi0 = 0; bi0 < boxes.length; bi0++) {
+      var bb0 = boxes[bi0];
+      cov += Math.max(0, bb0[2] - bb0[0]) * Math.max(0, bb0[3] - bb0[1]);
+    }
+    cov = Math.min(0.92, cov);
+    var pm = (padMul === undefined ? 1 : padMul);
+    var pad = 0.020 * pm * Math.max(0.18, Math.min(1, 1 - cov / 0.55));
+    var tx = new Float32Array(N);
+    for (var q0 = 0; q0 < N; q0++) tx[q0] = 1;
+    if (boxes.length) {
+      for (var y0 = 0; y0 < RW; y0++) {
+        var ny0 = (y0 + 0.5) / RW;
+        for (var x0 = 0; x0 < RW; x0++) {
+          var nx0 = (x0 + 0.5) / RW, ww = 1;
+          for (var bi1 = 0; bi1 < boxes.length; bi1++) {
+            var bx1 = boxes[bi1];
+            // 切比雪夫距离：框内为负，框外为正（归一化单位）
+            var dd = Math.max(bx1[0] - nx0, nx0 - bx1[2], bx1[1] - ny0, ny0 - bx1[3]);
+            var kk = (dd + 0.22 * pad) / Math.max(1e-4, 0.95 * pad);
+            if (kk < 1) {
+              if (kk < 0) kk = 0;
+              var sm = kk * kk * (3 - 2 * kk);            // smoothstep 羽化边
+              if (sm < ww) ww = sm;
+            }
+          }
+          tx[y0 * RW + x0] = ww;
+        }
+      }
+    }
+
     // 两遍 3x3 均值 → 低频底（用于算局部对比与梯度）。
     // 注意别让 low 和 lum 指向同一个数组，否则 lc 恒为 0，点状权重会整片失效。
     var low = new Float32Array(N), tmpB = new Float32Array(N), src = lum;
@@ -772,7 +817,8 @@
       var sat = mx > 0.001 ? (mx - mn) / mx : 0;
       var wd = smooth(0.30, 0.66, L) * smooth(0.010, 0.060, lc) * (0.55 + 0.45 * smooth(0.10, 0.45, sat));
       var wl = smooth(0.040, 0.135, mag[q]) * (0.30 + 0.70 * smooth(0.12, 0.52, L));
-      dot[q] = wd; line[q] = wl;
+      var tw0 = tx[q];
+      dot[q] = wd * tw0; line[q] = wl * tw0;
       var w = Math.max(wd, wl);
       if (w > 0.35) { sumR += r0[q] * w; sumG += g0[q] * w; sumB += b0[q] * w; wsum += w; }
     }
@@ -841,7 +887,7 @@
         // 光点候选：散景本身就是"亮而平滑"的一块，所以亮度峰值也算，不能只看局部对比
         var mxs = Math.max(r0[q3], g0[q3], b0[q3]), mns = Math.min(r0[q3], g0[q3], b0[q3]);
         var sats = mxs > 0.001 ? (mxs - mns) / mxs : 0;
-        var w3 = Math.max(dot[q3] * 1.25, smooth(0.30, 0.68, lum[q3]) * (0.62 + 0.38 * sats));
+        var w3 = Math.max(dot[q3] * 1.25, smooth(0.30, 0.68, lum[q3]) * (0.62 + 0.38 * sats)) * tx[q3];
         if (w3 < 0.30) continue;
         // 3x3 局部极大：只看亮度平台（散景中心），dot 只当加权
         var lq = lum[q3];
@@ -879,8 +925,14 @@
       });
     }
 
+    // 字特别多/字特别大的封面：保护带把光点快吃光了，就收窄保护带重烤一次。
+    // 宁可文字边上留一点点微光，也不能整张封面一个光点都没有。
+    if (boxes.length && glints.length < 10 && pm > 0.4) {
+      return this._bakeShimmer(im, 0.35);
+    }
     var info = {layers: out.length, glints: glints.length, cand: cand.length,
-                palette: palette, version: 'shimmer-2'};
+                palette: palette, textBoxes: boxes.length, textCover: +cov.toFixed(2),
+                textPad: +pad.toFixed(3), version: 'shimmer-3'};
     return {layers: out, glints: glints, palette: palette, info: info};
   };
 
@@ -894,12 +946,15 @@
    *   smooth  平滑（越小越跟手，越大越稳）
    * 分析侧全部改成自适应：AGC 归一 + 相对上升量触发拍点，
    * 压缩得很狠的流行乐也能跑满量程（这是"没变化"的根因）。 */
-  var TUNE = {v: 2, amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.10, smooth: 0.30,
-              sens: 1.00, thr: 0.012};
+  /* v3：强度不再跟拍点走，改由"段落能量"驱动；thr 的语义变成「高潮触发阈值」。
+   *   amt/speed/sparkle/depth/smooth 是呈现系数（1.0 = 标定值，不要靠调它们找效果）；
+   *   sens 只放大"被音频驱动的那一部分"，thr 决定段落抬升多少才算一次高潮触发。 */
+  var TUNE = {v: 3, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.50,
+              sens: 1.00, thr: 0.18};
   function cloneTune(t) {
     var o = {v: 2};
     var src = t || TUNE;
-    var RANGE = {sens: [0.2, 3], thr: [0.004, 0.08]};
+    var RANGE = {sens: [0.2, 3], thr: [0.08, 0.45]};
     Object.keys(TUNE).forEach(function (k) {
       if (k === 'v') return;
       var val = Number(src[k]);
@@ -1023,7 +1078,6 @@
       high: raw.high / Math.max(0.04, mb.high)
     };
     this._bn = bn;
-    this._mb = mb;
 
     // ---- 即时能量（MilkDrop: beat = max(bass, mid, treb)）----
     var beatE = Math.max(bn.bass, bn.mid, bn.high);
@@ -1044,6 +1098,37 @@
     var E = this._E === undefined ? Eraw : this._E + (Eraw - this._E) * kE;
     this._E = E;
 
+    /* ---- 段落响度 & 「平缓 → 高潮」触发 ----
+     * 注意：E 是"瞬态抬升"（相对底噪），稳态响亮的副歌反而接近 0，不能拿它当段落音量。
+     * 段落音量要的是"这首歌现在到底有多响"，所以单独用 A.level 配一对慢速上下水位做 AGC：
+     *   lvMin 慢慢抬高（最低水位）、lvMax 慢慢回落（最高水位），
+     *   于是安静段≈0、副歌≈1，换歌换母带都不用重新标定。 */
+    var lvl = Math.max(0, Math.min(1.5, A.level || 0));
+    this._lvMin = (this._lvMin === undefined) ? Math.min(lvl, 0.25)
+                : Math.min(lvl, this._lvMin + dt * 0.010);
+    this._lvMax = (this._lvMax === undefined) ? Math.max(lvl, 0.55)
+                : Math.max(lvl, this._lvMax - dt * 0.015);
+    var loud = Math.max(0, Math.min(1, (lvl - this._lvMin) / Math.max(0.08, this._lvMax - this._lvMin)));
+    var kSlow = 1 - Math.pow(0.5, dt / 4.0);          // 段落包络 ~4s，跟着乐句走
+    this._Eslow = (this._Eslow === undefined) ? loud : this._Eslow + (loud - this._Eslow) * kSlow;
+    var TR = this._eTr || (this._eTr = []);
+    TR.push([nowMs, this._Eslow]);
+    while (TR.length && (nowMs - TR[0][0]) > 20000) TR.shift();
+    var minRecent = 9;
+    for (var ti = 0; ti < TR.length; ti++) if (TR[ti][1] < minRecent) minRecent = TR[ti][1];
+    var aged = TR.length ? TR[0][1] : this._Eslow;
+    var rise = this._Eslow - aged;
+    // 整首歌的"最高水位"：只慢落不陡降，避免副歌之间来回跳档（频率才是主线）
+    this._eSong = Math.max(this._Eslow, (this._eSong || 0) - dt * 0.02);
+    var surgeThr = (T.thr === undefined ? 0.18 : T.thr);
+    if ((this._surgeN || 0) < 3 && rise > surgeThr && this._Eslow > 0.52 &&
+        minRecent < 0.35 && E > 0.25 && (now - (this._surgeT === undefined ? -99 : this._surgeT)) > 22) {
+      this._surgeT = now;
+      this._surgeN = (this._surgeN || 0) + 1;
+    }
+    var sinceS = this._surgeT ? (now - this._surgeT) : 99;
+    this._surgeP = Math.max(0, Math.exp(-sinceS * 1.5));   // 1.6s 平滑收尾，不是硬闪
+
     // 窗口推进 + 按时间淘汰（不是按条数）
     HB.bass.push(raw.bass); HB.mid.push(raw.mid); HB.high.push(raw.high);
     BE.push(beatE); HT.push(nowMs);
@@ -1054,15 +1139,13 @@
     // ---- 拍点：高出"中位数 + 动态余量"，带 120ms 不应期 ----
     var over = beatE - medBE;
     this._peak = Math.max(over, (this._peak === undefined ? 0.05 : this._peak) * Math.pow(0.72, dt * 20));
-    var margin = Math.max(T.thr === undefined ? 0.012 : T.thr, this._peak * 0.35, over * 0.05);
+    var margin = Math.max(0.012, this._peak * 0.35, over * 0.05);
     var isBeat = (over > margin) && (beatE > 1.02) && (!this._lastOn || now - this._lastOn > 0.12);
     if (isBeat && (!this._lastOnW || (nowMs - this._lastOnW) > 180)) {
       this._lastOnW = nowMs;
       this._lastOn = now;
       this._beatT = now;
       this._beatV = Math.min(1, 0.55 + 2.2 * over);   // 越重的拍点弹得越高
-      this._beatSeed = (this._beatSeed || 0) + 1;
-      this._beatAng = Math.floor(now * 977) % 628 / 100;
     }
 
     // 手动试打一拍（调参台"试打一拍"按钮）：0.45s 内强制满拍点，
@@ -1084,27 +1167,27 @@
     this._flux = (this._flux === undefined) ? fluxT : this._flux + (fluxT - this._flux) * kF;
 
     this._dyn = E;
-    this._auto = {bpm: this._bpm || 0, flux: this._flux || 0, beat: this._beat || 0, dyn: E,
-                  E: E, lo: avg, hi: this._peak, bn: bn, dt: dt,
+    this._auto = {flux: this._flux || 0, beat: this._beat || 0, dyn: E,
+                  E: E, loud: loud, slow: this._Eslow, song: this._eSong, rise: rise, minRecent: minRecent,
+                  surge: this._surgeP, surgeN: (this._surgeN || 0),
+                  lo: avg, hi: this._peak, bn: bn, dt: dt,
                   raw: {bass: raw.bass, mid: raw.mid, high: raw.high,
                         onset: A.onset || 0, level: A.level || 0}};
     this._auto.drive = this._autoDrive();
-    this._auto.amax = this._amax = Math.max(this._amax || 0, this._auto.drive.amt);
-    this._auto.amin = this._amin = Math.min(this._amin === undefined ? 9 : this._amin, this._auto.drive.amt);
   };
 
   /* 拖动进度/切歌时清掉 AGC 与拍点状态，并把当前幅度作为过渡起点，避免"闪一下" */
   Scene2D.prototype.resetEnv = function () {
-    this._bmx = {bass: 0.2, mid: 0.2, high: 0.2};
     this._rbuf = []; this._ri = 0;
     this._bh = {bass: [], mid: [], high: []};
     this._avgE = undefined; this._peak = undefined; this._beatV = 0.6;
     this._E = undefined; this._Eprev = undefined; this._bn = undefined;
-    this._lastOn = 0; this._beatT = 0; this._silentSince = 0; this._riseMax = 0.05;
+    this._lastOn = 0; this._beatT = 0;
     this._aAcc = 0; this._aWallMs = 0; this._sWallMs = 0;
     this._bhT = []; this._rbE = []; this._lastOnW = 0;
     this._held = {bass: 0, mid: 0, high: 0, onset: 0};
-    this._amax = this._amin = undefined;
+    this._Eslow = undefined; this._eSong = undefined; this._eTr = [];
+    this._surgeT = undefined; this._surgeP = 0;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
   };
 
@@ -1113,11 +1196,13 @@
     this._pulseUntil = (this.t || 0) + (hold || 0.45);
     this._beatT = this.t || 0;
     this._beatV = 1;
-    this._beatSeed = (this._beatSeed || 0) + 1;
+    // 试打一拍 = 手动放一次"高潮"，冲击走的是真正的高潮通道
+    this._surgeT = this.t || 0;
+    this._surgeP = 1;
     return this._pulseUntil;
   };
 
-  Scene2D.prototype.autoOf = function () { return this._auto || {bpm: 0, flux: 0, beat: 0}; };
+  Scene2D.prototype.autoOf = function () { return this._auto || {flux: 0, beat: 0, E: 0, slow: 0, surge: 0}; };
 
   var glintCache = {};
   function glintSprite(col) {
@@ -1154,8 +1239,7 @@
     var hiMod = 0.60 + 0.60 * BN.high;
     // 拍点冲击：从画面中心向外扩散的一次性推力（0.35s 衰减）。
     // 这是"一眼看得出在跟音乐"的关键——纯缩放/透明度变化在大面积柔光上几乎不可辨。
-    var sinceB = this._beatT ? (t - this._beatT) : 9;
-    var shock = Math.max(0, Math.exp(-sinceB * 3.0)) * (this._beatV || 0) * Math.min(1, beat * 1.6 + 0.25);
+    var shock = Math.max(0, Math.min(1, this._surgeP || 0));
     if (shock > 0.05) {
       var bx = 0, by = 0, bw = 0;
       for (var bi = 0; bi < G.length; bi++) { var gw = G[bi].w || 0.5; bx += G[bi].x * gw; by += G[bi].y * gw; bw += gw; }
@@ -1184,7 +1268,7 @@
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.55 * beat) * (1 + 0.55 * shock);
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.10 * beat) * (1 + 0.25 * shock);
       if (a < 0.02) continue;
       // 漂移半径放大到画面的 2~7%：小位移在散景上是看不出来的
       var drW = (D.dr || 0.01) * 2.6, drH = (D.dr || 0.01) * 2.6;
@@ -1197,8 +1281,8 @@
         py += (ry / rl) * 0.050 * base * shock;
       }
       var size = D.r * base * 1.6 * sMul * (0.62 + 0.80 * tw2) *
-                 (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.35 * beat) *
-                 (1 + 0.55 * shock);
+                 (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.06 * beat) *
+                 (1 + 0.25 * shock);
       g.globalAlpha = Math.min(0.92, a);
       g.drawImage(glintSprite(D.col), px - size, py - size, size * 2, size * 2);
       drawn++;
@@ -1218,22 +1302,32 @@
   Scene2D.prototype._autoDrive = function () {
     var T = this.tune || TUNE;
     var AU = this._auto || {};
-    // 以 _auto 为准（它就是对外发布的节奏状态），便于外部注入/回放
-    var E = Math.max(0, Math.min(1, AU.E !== undefined ? AU.E : (this._E || 0)));
-    var beat = Math.max(0, Math.min(1.2, AU.beat !== undefined ? AU.beat : (this._beat || 0)));
-    var dep = Math.max(0, Math.min(2, T.depth));
-    // 中心线在 0.55 左右：安静段也有基础微光，副歌整体抬起来
-    var BN = this._bn || {bass: 0.5, mid: 0.5, high: 0.5};
-    // 灵敏度：直接乘在"被音频驱动的那部分"上，而不是乘整条基线。
-    // 所以 1.0 时安静段仍是 0.55 的底光，拉高只放大起伏，不会把画面洗白。
-    var sn = Math.max(0.2, Math.min(3, T.sens === undefined ? 1 : T.sens));
-    var core = 0.55 + (0.85 * E * dep + 0.45 * beat) * sn;
+    var cl = function (v, a, b) { v = Number(v); if (!isFinite(v)) v = 0; return v < a ? a : (v > b ? b : v); };
+    var E = cl(AU.E !== undefined ? AU.E : this._E, 0, 1);          // 即时能量
+    var beat = cl(AU.beat !== undefined ? AU.beat : this._beat, 0, 1.2);
+    var Es = cl(AU.slow !== undefined ? AU.slow : E, 0, 1);          // 段落能量（~6s）
+    var song = cl(AU.song !== undefined ? AU.song : Es, 0, 1);       // 全曲水位（只慢落）
+    var sg = cl(AU.surge || 0, 0, 1);                               // 高潮触发脉冲
+    var dep = cl(T.depth, 0, 2);
+    var sn = cl(T.sens, 0.2, 3);
+
+    /* 闪烁频率 —— 这个功能的灵魂，也是唯一允许"整首歌一路抬升"的量。
+     * 安静段 ~0.5（几乎只是呼吸），副歌 ~1.05，全曲最高水位再补 0.12，
+     * 高潮那一下再给 0.15。频率只随段落走，不随拍点抖，所以不会一上来就闪。 */
+    var flick = 0.50 + 0.55 * Es * sn + 0.12 * song + 0.05 * beat + 0.15 * sg;
+
+    /* 强度 —— 硬顶 1.15。拍点只做 0.05 的微呼吸；一次高潮才允许 +0.45。
+     * 之前 0.45*beat 直接进强度，等于"每个鼓点都亮一下"，看两分钟就疲劳，
+     * 而且大面积柔光一抬亮整张封面就糊成一片。 */
+    var amt = 0.52 + 0.34 * Es * dep * sn + 0.10 * E * sn + 0.05 * beat + 0.45 * sg;
+    amt = Math.min(1.15, amt) * T.amt;
+
     var out = {
-      amt: core * T.amt,
-      speed: (0.55 + (0.85 * E + 0.30 * beat) * sn) * T.speed,
-      size: 0.94 + (0.16 * E + 0.18 * beat) * sn,
-      density: (core + 0.25 * BN.mid * sn) * T.amt,
-      twinkle: (0.50 + (0.80 * E + 1.30 * beat + 0.35 * BN.high) * sn) * T.sparkle
+      amt: amt,
+      density: Math.min(1.15, amt),
+      speed: flick * T.speed,
+      size: 0.92 + (0.07 * Es + 0.05 * beat + 0.12 * sg) * sn,
+      twinkle: (0.42 + 0.62 * Es * sn + 0.18 * song + 0.06 * beat + 0.22 * sg) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {
@@ -1250,10 +1344,6 @@
     return out;
   };
   /* 兼容旧调用：v2 不再有"乘子"，恒 1 */
-  Scene2D.prototype._autoMul = function () {
-    return {amt: 1, speed: 1, size: 1, density: 1, twinkle: 1};
-  };
-
   Scene2D.prototype.setTune = function (t) {
     if (!t) return this.tune || TUNE;
     this.tune = cloneTune(t);
@@ -1274,9 +1364,9 @@
     var beat = Math.max(0, Math.min(1.2, (this._auto && this._auto.beat) || 0));
     // 高频越亮，细闪越锐；拍点把整层"推"出去（位移也是可感知量，单纯改 alpha 看不出来）
     var bandMod = 0.55 + 0.55 * BN.high;
-    var sinceB0 = this._beatT ? (t0 - this._beatT) : 9;
-    var shock = Math.max(0, Math.exp(-sinceB0 * 3.0)) * (this._beatV || 0);
-    var surge = 1 + 0.55 * beat;
+    // 冲击只由「高潮」给，拍点不再参与：否则每个鼓点都推一次，变成廉价乱闪
+    var shock = Math.max(0, Math.min(1, this._surgeP || 0));
+    var surge = 1 + 0.10 * beat + 0.06 * shock;
     var autoOn = !(this.fx && this.fx.shimAuto === false);
     var D = this._autoDrive();
     // 跟随节奏：参数完全由音频决定；关掉才用场景 binding × 手调滑杆
@@ -1296,13 +1386,14 @@
       var dx = L.amp * W * surge * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
       var dy = L.amp * H * surge * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
       var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
-      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul * (1 + 0.14 * beat);
+      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul * (1 + 0.04 * beat);
       // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
       var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
       // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
       var tw = 0.78 + 0.22 * Math.sin(t * L.tw + ph * 1.7);
       var a = amt * L.base * 0.55 * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
-              (1 + 0.45 * beat) * (V.base + V.high * BN.high + V.onset * (A.onset || 0));
+              (1 + 0.10 * beat) * (1 + 0.25 * shock) *
+              (V.base + V.high * BN.high + V.onset * (A.onset || 0));
       if (a <= 0.004) continue;
       g.save();
       g.globalAlpha = Math.min(1, a);

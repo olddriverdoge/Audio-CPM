@@ -11,10 +11,10 @@
   'use strict';
 
   var KNOBS = [
-    {k: 'sens', label: '灵敏度', min: 0.2, max: 3.0, step: 0.05,
-     desc: '音频起伏被放大的倍数，只作用于"被驱动的那部分"，不抬高底光。1=原始，2=明显，3=夸张。'},
-    {k: 'thr', label: '触发阈值', min: 0.004, max: 0.08, step: 0.002,
-     desc: '拍点判定要高出底噪多少才算一拍。越小越灵敏（容易连击），越大只吃重拍。'}
+    {k: 'sens', label: '响度灵敏度', min: 0.2, max: 3.0, step: 0.05,
+     desc: '段落能量被放大的倍数，只作用于"被驱动的那部分"，不抬高底光。1=标定值，调高会更早看到起伏。'},
+    {k: 'thr', label: '高潮触发阈值', min: 0.08, max: 0.45, step: 0.01,
+     desc: '段落能量要在 20 秒里抬升多少才算"从平缓到高潮"。越大越难得亮（0.30 以上整曲可能只亮 1 次），越小越容易触发。'}
   ];
 
   var host = null, built = false, timer = 0, tune = null;
@@ -120,10 +120,12 @@
     }
     var info = $('vt-span');
     if (info && a.lo !== undefined) {
-      info.textContent = '拍点余量 ' + (a.lo || 0).toFixed(2) + ' ~ ' + (a.hi || 0).toFixed(2) +
-        '，当前 E ' + (a.E || 0).toFixed(2) + '，强度 ' + (dr.amt || 0).toFixed(2) +
-        '（本次播放最高 ' + (a.amax || 0).toFixed(2) + '，最低 ' +
-        ((a.amin === undefined || a.amin > 9) ? '—' : a.amin.toFixed(2)) + '）';
+      info.textContent = '即时 ' + (a.E || 0).toFixed(2) +
+        ' / 段落 ' + (a.slow || 0).toFixed(2) +
+        ' / 抬升 ' + (a.rise || 0).toFixed(2) +
+        '，闪烁频率 ' + (dr.speed || 0).toFixed(2) +
+        '，强度 ' + (dr.amt || 0).toFixed(2) +
+        '，高潮 ' + (a.surgeN || 0) + '/3';
     }
     KNOBS.forEach(function (kb) {
       var el = $('vt-k-' + kb.k);
@@ -165,9 +167,9 @@
   }
 
   var PRESETS = {
-    light: {label: '轻', amt: 0.75, speed: 0.85, sparkle: 0.7, depth: 0.7, smooth: 0.5},
-    std: {label: '标准', amt: 1.15, speed: 1.05, sparkle: 1.15, depth: 1.1, smooth: 0.3},
-    strong: {label: '强', amt: 1.6, speed: 1.25, sparkle: 1.5, depth: 1.3, smooth: 0.2}
+    light: {label: '轻', amt: 0.80, speed: 0.85, sparkle: 0.75, depth: 0.80, smooth: 0.6},
+    std: {label: '标准', amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.5},
+    strong: {label: '强', amt: 1.12, speed: 1.12, sparkle: 1.25, depth: 1.20, smooth: 0.35}
   };
   function applyPreset(name) {
     var p = PRESETS[name] || PRESETS.std;
@@ -181,7 +183,7 @@
     var opt = (root.CoverFx && CoverFx.options) ? CoverFx.options() : {};
     var a = autoInfo() || {};
     var pack = {
-      app: 'Audio-CPM', kind: 'vfx-tune', ver: 3,
+      app: 'Audio-CPM', kind: 'vfx-tune', ver: 4,
       createdAt: new Date().toISOString(),
       shim: opt.shim || null,
       tune: current(),

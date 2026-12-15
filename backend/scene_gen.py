@@ -13,7 +13,7 @@ import os
 import subprocess
 from typing import Dict, List, Optional
 
-SCENE_VER = "1.5"
+SCENE_VER = "1.6"
 FFMPEG = os.environ.get("AC_FFMPEG", "ffmpeg")
 ENV = None
 _BUILD = None          # 由 coverfx 注入：参数列表 → 可执行 argv（Android 需 libffmpegbin.so / linker64）
@@ -387,6 +387,68 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
                 continue
             boxes.append([bx0, by0, bx1 + 1, by1 + 1])
 
+    # ---- 行投影补一遍：宽字距大标题（LOTUS A W A K E N I N G S 这种）----
+    # 逐字母的连通块之间空得比字高还宽，靠"合并相邻块"永远连不成一行。
+    # 这里改用行投影：按行统计笔画像素，密度成峰的连续行就是一行字，
+    # 再取这些行的横向跨度当框。对字距不敏感，比凑块稳得多。
+    rowcnt = [0] * h
+    for y in range(h):
+        c = 0
+        row = bright[y]
+        for x in range(w):
+            if row[x]:
+                c += 1
+        rowcnt[y] = c
+    mx = max(rowcnt) if rowcnt else 0
+    bands = []
+    if mx >= 8:
+        lim = max(3, mx * 0.16)
+        y = 0
+        while y < h:
+            if rowcnt[y] < lim:
+                y += 1
+                continue
+            y2 = y
+            while y2 + 1 < h and rowcnt[y2 + 1] >= lim:
+                y2 += 1
+            bh = y2 - y + 1
+            strokes = 0
+            x0, x1 = w, -1
+            for yy in range(y, y2 + 1):
+                for x in range(w):
+                    if bright[yy][x]:
+                        strokes += 1
+                        if x < x0: x0 = x
+                        if x > x1: x1 = x
+            span = (x1 - x0 + 1) if x1 >= x0 else 0
+            # 文字行是"又宽又扁"的：高度 <= 7.5% 图高（192 网格里约 14px），
+            # 跨度至少 20%。散景环/光带往往是几十像素高的整片亮区，这里直接排除。
+            if bh >= 2 and bh <= 0.075 * h and span >= 0.20 * w and strokes >= 8:
+                dens = strokes / float(max(1, span * bh))
+                # 笔画宽度判别：文字的竖笔画横向只有 1~3 px；
+                # 散景环/光带是同亮度的宽弧（横向游程十几像素），在这里被挡掉。
+                runs = []
+                for yy in range(y, y2 + 1):
+                    run = 0
+                    row = bright[yy]
+                    for x in range(w):
+                        if row[x]:
+                            run += 1
+                        elif run:
+                            runs.append(run)
+                            run = 0
+                    if run:
+                        runs.append(run)
+                runs.sort()
+                med_run = runs[len(runs) // 2] if runs else 0
+                # 每行有多少段独立笔画：一行字是"一排竖笔画"（十来段），
+                # 散景/光带是小片碎点（四五段）。这条是区分二者的关键特征。
+                rpr = len(runs) / float(max(1, bh))
+                if 0.03 <= dens <= 0.62 and med_run <= max(2.5, 0.45 * bh) \
+                        and rpr >= 8.0 and strokes >= 40:
+                    bands.append([x0, y, x1 + 1, y2 + 1])
+            y = y2 + 1
+
     # 同基线合并：高度相近、纵向重叠过半、横向间隙很小 → 视为同一行文字
     boxes.sort(key=lambda b: (b[1], b[0]))
     merged = []
@@ -402,7 +464,9 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
             if ov < 0.45 * min(hh, mh):
                 continue                       # 纵向不重叠
             gap = max(b[0], m[0]) - min(b[2], m[2])
-            if gap > 0.022 * w:                # 字距允许的横向空隙
+            # 字距允许的横向空隙：大标题常做宽字距（LOTUS 那种），固定 4px 会让
+            # 每个字母各成一块、最后被 cnt<3 全丢掉。按字高给足余量。
+            if gap > max(0.022 * w, 0.62 * min(hh, mh)):
                 continue
             m[0] = min(m[0], b[0]); m[1] = min(m[1], b[1])
             m[2] = max(m[2], b[2]); m[3] = max(m[3], b[3])
@@ -413,6 +477,11 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
             merged.append(list(b))
             cnt.append(1)
 
+    # 行投影框并入候选（cnt 记为 4，天然过"至少两块"的门槛）
+    for b in bands:
+        merged.append(list(b))
+        cnt.append(4)
+
     out = []
     for mi, b in enumerate(merged):
         bw = (b[2] - b[0]) / w
@@ -421,14 +490,28 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
             continue                          # 文字行是"宽而扁"的
         if bw / max(bh, 1e-3) < 2.0:
             continue                          # 方形块是散景/主体，不是文字行
-        if cnt[mi] < 3:
-            continue                          # 至少 3 个笔画块才像一行字
+        if cnt[mi] < 2:
+            continue                          # 至少 2 个笔画块才像一行字（宽字距标题常只有两三块）
         if bw * bh > 0.20:
             continue
         out.append([b[0] / w, b[1] / h, b[2] / w, b[3] / h])
 
     out.sort(key=lambda b: -(b[2] - b[0]) * (b[3] - b[1]))
-    out = out[:4]
+    dedup = []
+    for b in out:
+        keep = True
+        for d in dedup:
+            ix = min(b[2], d[2]) - max(b[0], d[0])
+            iy = min(b[3], d[3]) - max(b[1], d[1])
+            if ix > 0 and iy > 0:
+                inter = ix * iy
+                uni = (b[2] - b[0]) * (b[3] - b[1]) + (d[2] - d[0]) * (d[3] - d[1]) - inter
+                if uni > 0 and inter / uni > 0.45:
+                    keep = False
+                    break
+        if keep:
+            dedup.append(b)
+    out = dedup[:4]
     pad = 0.010
     return [[max(0.0, b[0] - pad), max(0.0, b[1] - pad),
              min(1.0, b[2] + pad), min(1.0, b[3] + pad)] for b in out]

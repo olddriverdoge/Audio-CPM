@@ -160,7 +160,8 @@ try:
         check('scene 有分类标签', bool(sc.get('tag')), sc.get('tag'))
         # 光场：版本号用于让设备端旧缓存失效；绑定必须真的带时间/音频项
         base = sc['layers'][0]
-        check('scene 版本为 1.5（旧缓存失效）', str(sc.get('v')) == '1.5', str(sc.get('v')))
+        check('scene 版本为 1.6（文字保护区上线，旧缓存失效）',
+              str(sc.get('v')) == '1.6', str(sc.get('v')))
         bd = base.get('bindings') or {}
         check('光照绑定齐备', all(k in bd for k in
               ('light_x', 'light_y', 'relight', 'spec_amt', 'shadow_bass',

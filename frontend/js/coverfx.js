@@ -16,7 +16,7 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 9,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 10,
     tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
@@ -63,6 +63,16 @@ const CoverFx = (() => {
       o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {}, {shimAuto: true});
       o.shim = Object.assign({}, DEFAULTS.shim, o.shim || {});
       o.v = 9;
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
+    }
+    // v<10：0.7.20 把驱动量从"拍点强度"换成"段落能量"，thr 的语义也从拍点余量
+    // 变成高潮触发阈值（0.004~0.08 → 0.08~0.45）。旧表照搬只会把阈值顶到量程外，
+    // 表现是"一次都不触发"，所以整份丢弃回到标定值。
+    if ((o.v || 0) < 10) {
+      o.tune = null;
+      o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {}, {shimAuto: true});
+      o.shim = Object.assign({}, DEFAULTS.shim, o.shim || {});
+      o.v = 10;
       try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
     }
     o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});
