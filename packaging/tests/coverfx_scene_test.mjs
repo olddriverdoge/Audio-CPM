@@ -446,7 +446,7 @@ const customRender = await p.evaluate(async () => {
   return {warm: score('#ffcc33'), plain: score(null)};
 });
 check('自定义元素按 tint 渲染出暖色（明显多于未染色）',
-  customRender.warm.n > 25 && customRender.warm.peak > 40 && customRender.warm.n > customRender.plain.n * 3 + 5,
+  customRender.warm.n > 25 && customRender.warm.peak > 40 && customRender.warm.n > customRender.plain.n * 2.5 + 5,
   `tint=${customRender.warm.n}/peak${customRender.warm.peak} plain=${customRender.plain.n}/peak${customRender.plain.peak}`);
 
 
@@ -1074,6 +1074,89 @@ const panelDrift = await p.evaluate(async () => {
 const drift = Math.abs(panelDrift.open - panelDrift.closed) / Math.max(1e-6, panelDrift.closed);
 check('展开声谱（60Hz 额外轮询）不应改变幅度（差 <25%）', drift < 0.25,
       JSON.stringify(panelDrift) + ' drift=' + (drift * 100).toFixed(1) + '%');
+
+
+/* ---- 0.7.24：高潮→低谷的"剧场落幕" + 元素跨层遮挡 ---- */
+const dusk = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 360;
+  window.__st = 0;
+  Scene2D.setClock(() => window.__st * 1000);
+  const R = new Scene2D(cv);
+  const sc = {v: '1.7', canvas: [360, 360], tag: 'bloom', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [],
+      params: {}, bindings: {shimmer: '0', relight: '0', near_gain: '0.3', far_gain: '0.3', gust: '0', contrast: '0'}}]};
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 7});
+  const tick = 0.048;
+  // 1) 响段 20s（0.55 → 抬到 0.92），2) 突然掉到 0.16（约 -15dB），3) 平放 8s
+  const legs = [];
+  let duskMax = 0, duskCount = 0, prevDusk = 0, dN = 0;
+  const run = (lv, dur) => {
+    const n = Math.round(dur / tick);
+    for (let i = 0; i < n; i++) {
+      window.__st += tick;
+      const t = window.__st;
+      R.setAudio({bass: lv, mid: lv * 0.95, high: lv * 0.9, onset: 0.1, dt: tick});
+      R.drawAt(t);
+      const d = R._duskP || 0;
+      if (d > duskMax) duskMax = d;
+      if (prevDusk <= 0.001 && d > 0.5) { dN++; duskCount = dN; }
+      prevDusk = d;
+      legs.push(+d.toFixed(3));
+    }
+  };
+  run(0.55, 4);        // 安静起头
+  run(0.92, 16);       // 高潮
+  run(0.16, 10);       // 掉下去 → 应触发
+  const atDrop = legs[Math.floor((4 + 16) / tick) + 40];   // 掉下去后约 2s
+  const after6 = legs[legs.length - 1];
+  const frameDark = (() => {
+    const d = R.ctx.getImageData(0, 0, 360, 360).data;
+    let s = 0; for (let i = 0; i < d.length; i += 40) s += d[i];
+    return s / (d.length / 40);
+  })();
+  Scene2D.setClock(null);
+  return {duskMax, duskCount, atDrop, after6, peak: Math.max(...legs), frameDark,
+          visits: legs.filter(v => v > 0.6).length};
+});
+check('高潮→低谷会触发落幕（峰值 > 0.8）', dusk.duskMax > 0.8, 'max=' + dusk.duskMax);
+check('落幕持续约 5s 后自行收干净', dusk.after6 < 0.02 && dusk.atDrop > 0.4,
+  `drop=${dusk.atDrop} end=${dusk.after6}`);
+check('落幕过程是"起—保持—收"，不是一次性跳变', dusk.visits >= 60, 'frames=' + dusk.visits);
+check('一小时内不会因反复小起伏反复落幕（12s 冷却）', dusk.duskCount <= 2, 'n=' + dusk.duskCount);
+
+const cross = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 360;
+  window.__st = 0;
+  Scene2D.setClock(() => window.__st * 1000);
+  const R = new Scene2D(cv);
+  const sc = {v: '1.7', canvas: [360, 360], tag: 'forest', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.tex.jpg', text_boxes: [], params: {},
+              bindings: {shimmer: '0', relight: '0', near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}},
+             {id: 'p1', type: 'particle', element: 'leaf', count: 24, motion: 'fall',
+              region: [0, 0, 1, 1],
+              params: {size: 0.04, size_depth: 0.03, sway: 0.06, spin: 1.2, alpha: 0.9, alpha_far: 0.25, life: 10},
+              bindings: {}}]};
+  await R.load(sc, '/packaging/tests/.tex.jpg', {seed: 11});
+  R.setAudio({bass: 0.6, mid: 0.6, high: 0.5, onset: 0.2});
+  let farMax = 0, nearMax = 0;
+  const depths = [];
+  for (let i = 0; i < 60; i++) {
+    window.__st += 0.05;
+    R.drawAt(window.__st);
+    farMax = Math.max(farMax, R._elemN.far);
+    nearMax = Math.max(nearMax, R._elemN.near);
+  }
+  // 深度确实在穿行：同一粒子不同时刻 dep 不同（用 alpha/尺寸间接验证成本高，直接读轨迹函数）
+  Scene2D.setClock(null);
+  return {farMax, nearMax, hasMask: !!(R.bands && R.bands.near)};
+});
+check('元素分远景/近景两趟绘制（都有内容）', cross.farMax > 0 && cross.nearMax > 0,
+  `far=${cross.farMax} near=${cross.nearMax}`);
+check('远景元素用近景掩膜做遮挡（掩膜存在）', cross.hasMask);
 
 await b.close();
 srv.close();

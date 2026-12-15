@@ -269,6 +269,21 @@ try:
           '(1 + 0.30 * beat) * (1 + 0.30 * shock)' in scn)
     check('微光层走 glow 通道',
           "D.glow === undefined ? D.amt : D.glow" in scn)
+    # 0.7.24：高潮→低谷的"剧场落幕" + 元素跨层遮挡
+    check('落幕由"峰值掉 8dB"触发（不是拍点）',
+          'this._dpk - dt * 0.4' in scn and '(dpk - lvlDb) >= 8.0' in scn)
+    check('落幕持续 5s，0.8s 起幕、最后 2s 收幕',
+          'if (dsince < 5)' in scn and 'dsince / 0.8' in scn and '1 - (dsince - 3) / 2' in scn)
+    check('落幕用近景质心做聚光灯（不是整幅压暗）',
+          'B.spot' in scn and 'createRadialGradient(sx * W, sy * H' in scn)
+    check('落幕时近景提亮、远景压暗',
+          'nearG *= (1 + 0.70 * dusk)' in scn and 'farG *= (1 - 0.60 * dusk)' in scn)
+    check('元素按深度分两趟画（远景可被遮挡）',
+          "pass === 'far'" in scn and "pass === 'near'" in scn and "'destination-out'" in scn)
+    check('元素深度随寿命穿行（不是写死的常量）',
+          '0.32 * Math.sin(age * 6.2832 + dph)' in scn)
+    check('主体掩膜 = 近景 + 0.5×中景', 'subject: sub' in scn and 'sg.globalAlpha = 0.5' in scn)
+
     check('触发阈值默认 20dB',
           'thr: 20.0' in scn and 'thr: [12, 28]' in scn and '=== undefined ? 20 : T.thr' in scn)
 

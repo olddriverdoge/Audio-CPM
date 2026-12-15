@@ -1189,6 +1189,25 @@
     var sinceS = this._surgeT ? (now - this._surgeT) : 99;
     this._surgeP = Math.max(0, Math.exp(-sinceS * 1.5)) * (this._surgeAmp || 1);   // 1.6s 平滑收尾
 
+    /* ---- 高潮 → 低谷："剧场落幕" ----
+     * surge 管"平缓→高潮"（把主体点亮），这一条管反面：刚才是响段（近 90s 的缓降峰值够高），
+     * 现在掉下来 ≥8dB，说明段落收尾。此时给 5s：近景提亮、背景压暗，像聚光灯收束、大幕落下。
+     * 峰值用 0.4dB/s 缓降，避免"很早以前的爆点"一直把基准顶高。 */
+    this._dpk = (this._dpk === undefined) ? lvlDb : Math.max(lvlDb, this._dpk - dt * 0.4);
+    var dpk = this._dpk;
+    var wasLoud = dpk >= ((this._dbMinSong === undefined ? lvlDb : this._dbMinSong) + 10);
+    var falling = (dpk - lvlDb) >= 8.0;
+    var duskCool = (this._duskT === undefined) || ((now - this._duskT) > 12);
+    if (falling && wasLoud && duskCool) { this._duskT = now; this._duskN = (this._duskN || 0) + 1; }
+    var dsince = (this._duskT === undefined) ? 99 : (now - this._duskT);
+    var dp = 0;
+    if (dsince < 5) {                                  // 5s：0.8s 起幕 → 保持 → 最后 2s 收幕
+      var atk = Math.min(1, dsince / 0.8);
+      var rel = dsince > 3 ? Math.max(0, 1 - (dsince - 3) / 2) : 1;
+      dp = atk * rel;
+    }
+    this._duskP = dp;
+
     // 窗口推进 + 按时间淘汰（不是按条数）
     HB.bass.push(raw.bass); HB.mid.push(raw.mid); HB.high.push(raw.high);
     BE.push(beatE); HT.push(nowMs);
@@ -1231,6 +1250,7 @@
                   E: E, loud: loud, slow: this._Eslow, song: this._eSong, rise: rise, minRecent: minRecent,
                   db: Math.round((this._dbSpan || 0) * 10) / 10, dbMin: Math.round((this._dbMin || 0) * 10) / 10,
                   surge: this._surgeP, surgeN: (this._surgeN || 0),
+                  dusk: this._duskP || 0, duskN: this._duskN || 0,
                   lo: avg, hi: this._peak, bn: bn, dt: dt,
                   raw: {bass: raw.bass, mid: raw.mid, high: raw.high,
                         onset: A.onset || 0, level: A.level || 0}};
@@ -1250,6 +1270,7 @@
     this._Eslow = undefined; this._eSong = undefined; this._eTr = [];
     this._surgeT = undefined; this._surgeP = 0; this._surgeN = 0; this._surgeAmp = 1;
     this._dbTr = []; this._dbSpan = 0; this._dbMin = 0; this._dbMinSong = undefined; this._Ehi = 0;
+    this._dpk = undefined; this._duskT = undefined; this._duskP = 0; this._duskN = 0;
     this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt),
                   fromGlow: (this._lastGlow === undefined ? 0 : this._lastGlow), t0: this.t || 0};
   };
@@ -1573,12 +1594,16 @@
 
     // 每层的平均色 → 各自的打光色调（近暖远冷，但取自封面本身）
     var acc = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+    var nwx = 0, nwy = 0, nww = 0;                 // 近景层质心 → 落幕聚光灯的中心
     for (var q4 = 0; q4 < N; q4++) {
       var v4 = sm[q4], rad = radial(q4);
       var wn = flat ? smooth(0.62, 0.92, rad) : smooth(t2, t3, v4);
       var wf = flat ? 1 - smooth(0.10, 0.42, rad) : 1 - smooth(t0, t1, v4);
       var wm = Math.max(0, 1 - wn - wf);
       var ws = [wn, wm, wf];
+      if (wn > 0.02) {
+        nwx += (q4 % RW) / RW * wn; nwy += Math.floor(q4 / RW) / RW * wn; nww += wn;
+      }
       for (var bi = 0; bi < 3; bi++) {
         var wv = ws[bi];
         if (wv <= 0.001) continue;
@@ -1592,8 +1617,23 @@
       var mx = Math.max(m[0], m[1], m[2], 0.001);
       return [m[0] / mx, m[1] / mx, m[2] / mx];        // 归一化，亮度交给 gain
     });
-    return {near: near.c, mid: mid.c, far: far.c, colors: cols,
-            cov: [near.cov, mid.cov, far.cov]};
+    /* 主体掩膜 = 近景 + 0.5×中景。只按"近景"（轮廓线）做遮挡是不够的：
+     * 花瓣/脸颊这类平滑表面在清晰度分层里落的是中景，元素会从主体身上"穿过去"。 */
+    var sub = document.createElement('canvas');
+    sub.width = RW; sub.height = RW;
+    var sg = sub.getContext('2d');
+    sg.drawImage(near.c, 0, 0);
+    sg.globalCompositeOperation = 'lighter';
+    sg.globalAlpha = 0.5;
+    sg.drawImage(mid.c, 0, 0);
+    sg.globalAlpha = 1;
+    sg.globalCompositeOperation = 'source-over';
+
+    // 聚光灯：中心 = 近景层质心（主体通常就是最清晰的那一簇），半径随近景占比放大
+    var scx = nww > 0.5 ? nwx / nww : 0.5, scy = nww > 0.5 ? nwy / nww : 0.5;
+    var spotR = Math.max(0.30, Math.min(0.62, 0.34 + 0.95 * near.cov));
+    return {near: near.c, mid: mid.c, far: far.c, subject: sub, colors: cols,
+            cov: [near.cov, mid.cov, far.cov], spot: [scx, scy, spotR]};
   };
 
   /* 分层打光：不是往上叠白光，而是按层做"亮度/对比度"的局部变化
@@ -1740,6 +1780,9 @@
     gust = (FX.gust === false) ? 0 : Math.max(0, Math.min(1, gust));
     var nearG = this._bind('near_gain', t, A, 0.40 + 0.18 * A.onset + 0.08 * A.high);
     var farG = this._bind('far_gain', t, A, 0.26 + 0.14 * A.bass + 0.08 * A.mid);
+    // 剧场落幕：近景那盏提亮、远景那盏压暗，配合下面的整幅压暗 → 聚光灯收束
+    var dusk = Math.max(0, Math.min(1, this._duskP || 0));
+    if (dusk > 0.01) { nearG *= (1 + 0.70 * dusk); farG *= (1 - 0.60 * dusk); }
     // 响度只改"灯多亮"，不再往画面上糊白：亮/暗都发生在掩膜内部
     var pump = 0.80 + 0.30 * A.bass + 0.16 * A.onset;
     nearG *= pump; farG *= pump;
@@ -1797,12 +1840,96 @@
     g.globalAlpha = 1;
   };
 
-  Scene2D.prototype._particles = function (g, W, H) {
+  /* 剧场落幕：只压"近景主体以外"的像素，近景不动 → 视觉上是聚光灯收束，
+   * 而不是整幅变暗（整幅变暗只会显得脏）。掩膜就用景深分层时烘出来的 near 层。 */
+  Scene2D.prototype._duskPass = function (g, W, H, p) {
+    var B = this.bands;
+    if (B && B.spot) {
+      var sx = B.spot[0], sy = B.spot[1], sr = B.spot[2];
+      /* ① 聚光灯：以近景质心为圆心的椭圆，中心不动、外圈按距离渐黑。
+       *    这是"剧场落幕"最可靠的一种——不依赖像素级分层是否准，
+       *    也不会像整幅压暗那样把主体一起抹掉。 */
+      var rg = g.createRadialGradient(sx * W, sy * H, sr * 0.55 * Math.min(W, H),
+                                      sx * W, sy * H, sr * 1.70 * Math.min(W, H));
+      rg.addColorStop(0, 'rgba(0,0,0,0)');
+      rg.addColorStop(0.55, 'rgba(0,0,0,' + (0.16 * p).toFixed(3) + ')');
+      rg.addColorStop(1, 'rgba(0,0,0,' + (0.58 * p).toFixed(3) + ')');
+      g.globalCompositeOperation = 'source-over';
+      g.globalAlpha = 1;
+      g.fillStyle = rg;
+      g.fillRect(0, 0, W, H);
+
+      /* ② 主体补光：安静段各层的灯本身就弱（gain 跟响度），不补的话主体会跟着暗。
+       *    颜色取该层自己的平均色 → 是"打在主体上的光"，不是加白雾。 */
+      var col = (B.colors && B.colors[0]) ? B.colors[0] : [1, 0.92, 0.80];
+      var lv = this._dcv2;
+      if (!lv) { lv = this._dcv2 = document.createElement('canvas'); lv.width = 256; lv.height = 256; }
+      var lc = lv.getContext('2d');
+      lc.globalCompositeOperation = 'source-over';
+      lc.clearRect(0, 0, 256, 256);
+      lc.fillStyle = 'rgb(' + Math.round(Math.min(1, col[0] * 0.40 + 0.60) * 255) + ',' +
+                     Math.round(Math.min(1, col[1] * 0.40 + 0.60) * 255) + ',' +
+                     Math.round(Math.min(1, col[2] * 0.40 + 0.60) * 255) + ')';
+      lc.fillRect(0, 0, 256, 256);
+      lc.globalCompositeOperation = 'destination-in';
+      var lgr = lc.createRadialGradient(sx * 256, sy * 256, 0, sx * 256, sy * 256, sr * 1.05 * 256);
+      lgr.addColorStop(0, 'rgba(0,0,0,1)');
+      lgr.addColorStop(0.6, 'rgba(0,0,0,0.55)');
+      lgr.addColorStop(1, 'rgba(0,0,0,0)');
+      lc.fillStyle = lgr;
+      lc.fillRect(0, 0, 256, 256);
+      lc.globalCompositeOperation = 'source-over';
+      g.globalCompositeOperation = 'overlay';
+      g.globalAlpha = Math.min(0.40, 0.26 * p);
+      g.drawImage(lv, 0, 0, W, H);
+      g.globalCompositeOperation = 'lighter';
+      g.globalAlpha = Math.min(0.12, 0.09 * p);
+      g.drawImage(lv, 0, 0, W, H);
+    }
+
+    /* ③ 像素级补刀：远景满量压暗、中景半量、近景不动——只暗"背景那种糊的东西" */
+    var cv = this._dcv;
+    if (!cv) { cv = this._dcv = document.createElement('canvas'); cv.width = 256; cv.height = 256; }
+    var c = cv.getContext('2d');
+    c.globalCompositeOperation = 'source-over';
+    c.clearRect(0, 0, 256, 256);
+    if (B && B.far) {
+      c.globalAlpha = 1; c.drawImage(B.far, 0, 0, 256, 256);
+      if (B.mid) { c.globalCompositeOperation = 'lighter'; c.globalAlpha = 0.45; c.drawImage(B.mid, 0, 0, 256, 256); }
+      if (B.near) {
+        c.globalCompositeOperation = 'destination-out';
+        c.globalAlpha = 0.95; c.drawImage(B.near, 0, 0, 256, 256);
+      }
+      c.globalCompositeOperation = 'source-in';
+      c.globalAlpha = 1;
+      c.fillStyle = 'rgba(0,0,0,1)';
+      c.fillRect(0, 0, 256, 256);
+      c.globalCompositeOperation = 'source-over';
+      g.globalCompositeOperation = 'source-over';
+      g.globalAlpha = Math.min(0.45, 0.34 * p);
+      g.drawImage(cv, 0, 0, W, H);
+    }
+
+    /* ④ 上下大幕：顶部/底部再压一道竖向渐变，模拟幕布合拢 */
+    g.globalCompositeOperation = 'source-over';
+    var cg = g.createLinearGradient(0, 0, 0, H);
+    cg.addColorStop(0, 'rgba(0,0,0,' + (0.30 * p).toFixed(3) + ')');
+    cg.addColorStop(0.30, 'rgba(0,0,0,0)');
+    cg.addColorStop(0.76, 'rgba(0,0,0,0)');
+    cg.addColorStop(1, 'rgba(0,0,0,' + (0.38 * p).toFixed(3) + ')');
+    g.globalAlpha = 1;
+    g.fillStyle = cg;
+    g.fillRect(0, 0, W, H);
+    g.globalCompositeOperation = 'source-over';
+  };
+
+  Scene2D.prototype._particles = function (g, W, H, pass) {
     var A = this.audio, t = this.t;
     // 丰度/速度跟旋律走（dyn 在 _analyze 里统一平滑过，这里只读）
     var dyn = (this._dyn === undefined) ? 0 : Math.max(0, Math.min(1, this._dyn));
     var boxes = ((this.scene.layers[0] && this.scene.layers[0].text_boxes) || []);
     var base = Math.min(W, H);
+    if (!this._elemN) this._elemN = {far: 0, near: 0};
 
     for (var li = 0; li < this.layers.length; li++) {
       var L = this.layers[li], P = L.params || {};
@@ -1835,7 +1962,14 @@
         var seed = fi + gen * 97 + ls * 137;
         var hx = hash2(seed, 1), hy = hash2(seed, 4.3);
         var hd = hash2(seed, 9.1), hs = hash2(seed, 6.2);
-        var dep = 0.30 + 0.70 * hd;
+        // 深度不再是每个粒子写死的常量：随寿命在 0.05~1 之间穿行，
+        // 于是同一片叶子会"从背景飘到前景"（尺寸/透明度/遮挡跟着变），封面才有纵深。
+        var dph = hash2(seed, 12.7) * 6.2832;
+        var dep = 0.30 + 0.55 * hd + 0.32 * Math.sin(age * 6.2832 + dph);
+        dep = Math.max(0.05, Math.min(1, dep));
+        // 分两趟画：远景趟（会被近景主体遮住）和近景趟（盖在主体上）
+        if (pass === 'far' && dep >= 0.55) continue;
+        if (pass === 'near' && dep < 0.55) continue;
         var sx = r[0] + (r[2] - r[0]) * hx, sy = r[1] + (r[3] - r[1]) * hy;
         var m = move(age, fi * 1.7 + ls * 6.283, dep, r, sway);
         var px = sx + m.x + lat;
@@ -1886,6 +2020,7 @@
         if (rot) g.rotate(rot);
         g.drawImage(spr, -wpx / 2, -hpx / 2, wpx, hpx);
         g.restore();
+        if (pass) this._elemN[pass]++;
       }
     }
   };
@@ -1894,7 +2029,31 @@
     var g = this.ctx, W = this.canvas.width, H = this.canvas.height;
     this._base(g, W, H);
     var FX = this.fx || {};
-    if (FX.elements !== false) this._particles(g, W, H);
+    if (!this._elemN) this._elemN = {far: 0, near: 0};
+    this._elemN.far = 0; this._elemN.near = 0;
+    // 剧场落幕：独立于"动态打光"开关——它压的是"近景以外"的像素，属于演出节奏，不是灯。
+    if (FX.dusk !== false && (this._duskP || 0) > 0.01) {
+      try { this._duskPass(g, W, H, this._duskP); } catch (e) {}
+    }
+    if (FX.elements === false) return;
+    /* 元素分两趟：远景趟先画到离屏，用景深 near 掩膜挖掉"被近景主体挡住"的部分，
+     * 再叠回主画布；近景趟直接画在最上面。这样程序化元素不再只贴在表面，
+     * 而是能在层与层之间穿行、被主体遮挡，"立体感"才成立。 */
+    var pcv = this._pcv;
+    if (!pcv) { pcv = this._pcv = document.createElement('canvas'); }
+    if (pcv.width !== W || pcv.height !== H) { pcv.width = W; pcv.height = H; }
+    var pc = pcv.getContext('2d');
+    pc.clearRect(0, 0, W, H);
+    this._particles(pc, W, H, 'far');
+    if (this.bands && (this.bands.subject || this.bands.near)) {
+      pc.globalCompositeOperation = 'destination-out';
+      pc.globalAlpha = 0.90;
+      pc.drawImage(this.bands.subject || this.bands.near, 0, 0, W, H);
+      pc.globalAlpha = 1;
+      pc.globalCompositeOperation = 'source-over';
+    }
+    g.drawImage(pcv, 0, 0);
+    this._particles(g, W, H, 'near');
   };
 
   Scene2D.prototype.drawAt = function (t) { this.t = t; this._draw(); };
