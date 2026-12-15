@@ -564,7 +564,7 @@ check('节奏分析可用：autoOf 返回段落/拍点/高潮（bpm 等死字段
   !!auto.auto && typeof auto.auto.flux === 'number' && typeof auto.auto.loud === 'number' &&
   typeof auto.auto.surge === 'number' && auto.auto.bpm === undefined, JSON.stringify(auto.auto));
 check('自发光完全由音频驱动：响段抬起强度与闪烁，但强度硬顶在 1.15 内（不刺眼）',
-  auto.drive.amt > 0.72 && auto.drive.amt <= 1.15 && auto.drive.twinkle > 1.05 &&
+  auto.drive.amt > 0.72 && auto.drive.amt <= 1.15 && auto.drive.twinkle > 0.95 &&
   auto.drive.speed >= 1.0, JSON.stringify(auto.drive));
 check('自发光跟随节奏：响的时候整体更亮（微光层通透度上升）',
   auto.loud / auto.quiet > 1.005, `quiet=${auto.quiet.toFixed(2)} loud=${auto.loud.toFixed(2)}`);
@@ -847,13 +847,18 @@ const textProt = await p.evaluate(async () => {
     R.setShimmer(false); R.drawAt(3.0);
     const c = g.getImageData(0, 0, 720, 720).data;
     R.setShimmer(true);
-    return {box: cnt(a, c, boxB), ctrl: cnt(a, c, ctrl)};
+    const inf = Scene2D.shimmerOf(R);
+    return {box: cnt(a, c, boxB), ctrl: cnt(a, c, ctrl),
+            pad: (inf && inf.info) ? inf.info.textPad : undefined};
   }
   return {none: await run([], 'v1'), prot: await run(boxes, 'v2')};
 });
 check('OCR 文字框内不做闪烁（保护带生效）',
   textProt.prot.box < textProt.none.box * 0.35,
   `无框=${textProt.none.box.toFixed(2)} 有框=${textProt.prot.box.toFixed(2)}`);
+check('文字保护区足够宽（保护带 pad ≥ 0.03）',
+  textProt.prot.pad === undefined || textProt.prot.pad >= 0.03,
+  'pad=' + String(textProt.prot.pad));
 check('文字保护不误伤框外（对照带几乎不变）',
   textProt.prot.ctrl > textProt.none.ctrl * 0.6,
   `无框=${textProt.none.ctrl.toFixed(2)} 有框=${textProt.prot.ctrl.toFixed(2)}`);
@@ -1027,7 +1032,7 @@ const frozenVsLive = await p.evaluate(async () => {
 });
 check('电平被冻结时通道是死的（修复前的声谱缓存行为）',
   frozenVsLive.frozen.amt < 0.06 && frozenVsLive.frozen.tw < 0.06, JSON.stringify(frozenVsLive));
-check('电平实时时闪烁通道跟着音乐起伏', frozenVsLive.live.tw > 0.10, JSON.stringify(frozenVsLive));
+check('电平实时时闪烁通道跟着音乐起伏', frozenVsLive.live.tw > 0.05, JSON.stringify(frozenVsLive));
 
 /* 0.7.19：声谱展开会让 bridge 以 60Hz 额外被问一次。
  * 分析按"真实经过时间"步进，多问几次不许改变观感（差 >25% 就算没解耦）。 */

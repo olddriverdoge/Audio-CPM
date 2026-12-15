@@ -223,6 +223,13 @@ try:
           'Scene2D.setClock = function' in scn and '_analyzeStep' in scn and 'if (acc < 0.025)' in scn)
     check('归一化窗口按时间淘汰（不是按帧数）',
           "HT.shift(); BE.shift()" in scn and 'WIN * 1000' in scn)
+    # ---- 0.7.21 文字保护带加大 + 光点收敛 ----
+    check('OCR 文字保护带基准 0.042、字多时下限 0.32（不把封面保护到没效果）',
+          'var pad = 0.042 * pm' in scn and 'Math.max(0.32, Math.min(1, 1 - cov / 0.55))' in scn)
+    check('光点光晕半径减半（1.6 → 0.8）',
+          'D.r * base * 0.8 * sMul' in scn)
+    check('光点漂移与闪幅收小（跳动不刺眼）',
+          '(D.dr || 0.01) * 1.5' in scn and '(0.12 + 0.66 * tw2)' in scn)
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)

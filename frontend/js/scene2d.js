@@ -633,6 +633,7 @@
           self.shim = shimGet(ck) || self._bakeShimmer(im);
           if (self.shim) shimPut(ck, self.shim);
         } catch (e) { self.shim = null; }
+        try { self._textMask = self._makeTextMask(); } catch (e) { self._textMask = null; }
         try {
           var pk = bandGet(ck);
           if (!pk) {
@@ -755,7 +756,7 @@
     }
     cov = Math.min(0.92, cov);
     var pm = (padMul === undefined ? 1 : padMul);
-    var pad = 0.020 * pm * Math.max(0.18, Math.min(1, 1 - cov / 0.55));
+    var pad = 0.042 * pm * Math.max(0.32, Math.min(1, 1 - cov / 0.55));
     var tx = new Float32Array(N);
     for (var q0 = 0; q0 < N; q0++) tx[q0] = 1;
     if (boxes.length) {
@@ -932,8 +933,39 @@
     }
     var info = {layers: out.length, glints: glints.length, cand: cand.length,
                 palette: palette, textBoxes: boxes.length, textCover: +cov.toFixed(2),
-                textPad: +pad.toFixed(3), version: 'shimmer-3'};
+                textPad: +pad.toFixed(3), version: 'shimmer-4'};
     return {layers: out, glints: glints, palette: palette, info: info};
+  };
+
+  /* 文字区的屏幕空间掩膜：烘焙时已经让字上权重归零，但微光层会整体缩放 1.04、
+     光点还会自己漂移，邻近的高光仍会被"带"进字上（"字上还在跳"就是这个）。
+     这里再补一道屏幕空间裁剪：微光+光点先画到离屏，用带软边的掩膜挖掉文字区，
+     再叠加回主画布。掩膜只在有 OCR 框时生成，没文字框的封面不付这个代价。 */
+  Scene2D.prototype._makeTextMask = function () {
+    var SH = this.shim, W = this.canvas.width, H = this.canvas.height;
+    var inf = SH && SH.info;
+    var L0 = (this.scene && this.scene.layers && this.scene.layers[0]) || {};
+    var boxes = L0.text_boxes || [];
+    if (!inf || !inf.textBoxes || !boxes.length) return null;
+    var pad = Math.max(0.028, (inf.textPad || 0.03) * 1.15);
+    var c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    var m = c.getContext('2d');
+    m.fillStyle = '#fff'; m.fillRect(0, 0, W, H);
+    m.globalCompositeOperation = 'destination-out';
+    var blur = Math.max(2, pad * W * 0.85);
+    for (var i = 0; i < boxes.length; i++) {
+      var b = boxes[i];
+      var x0 = (b[0] - pad * 0.35) * W, y0 = (b[1] - pad * 0.35) * H;
+      var w0 = (b[2] - b[0] + pad * 0.7) * W, h0 = (b[3] - b[1] + pad * 0.7) * H;
+      m.save();
+      try { m.filter = 'blur(' + blur.toFixed(1) + 'px)'; } catch (e) {}
+      m.fillStyle = '#000';
+      m.fillRect(x0, y0, w0, h0);
+      m.restore();
+    }
+    m.globalCompositeOperation = 'source-over';
+    return c;
   };
 
   /* ---------------- 调参表 v2：四个旋钮，其余全部内置 ----------------
@@ -1268,10 +1300,10 @@
       // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
       var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.10 * beat) * (1 + 0.25 * shock);
+      var a = amt * (0.12 + 0.66 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.10 * beat) * (1 + 0.25 * shock);
       if (a < 0.02) continue;
       // 漂移半径放大到画面的 2~7%：小位移在散景上是看不出来的
-      var drW = (D.dr || 0.01) * 2.6, drH = (D.dr || 0.01) * 2.6;
+      var drW = (D.dr || 0.01) * 1.5, drH = (D.dr || 0.01) * 1.5;
       var px = D.x * W + drW * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
       var py = D.y * H + drH * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
       // 冲击：沿"画面中心 → 光点"方向外扩，形成呼吸式的爆散
@@ -1280,7 +1312,7 @@
         px += (rx / rl) * 0.050 * base * shock;
         py += (ry / rl) * 0.050 * base * shock;
       }
-      var size = D.r * base * 1.6 * sMul * (0.62 + 0.80 * tw2) *
+      var size = D.r * base * 0.8 * sMul * (0.74 + 0.48 * tw2) *
                  (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.06 * beat) *
                  (1 + 0.25 * shock);
       g.globalAlpha = Math.min(0.92, a);
@@ -1327,7 +1359,7 @@
       density: Math.min(1.15, amt),
       speed: flick * T.speed,
       size: 0.92 + (0.07 * Es + 0.05 * beat + 0.12 * sg) * sn,
-      twinkle: (0.42 + 0.62 * Es * sn + 0.18 * song + 0.06 * beat + 0.22 * sg) * T.sparkle
+      twinkle: (0.36 + 0.42 * Es * sn + 0.12 * song + 0.04 * beat + 0.14 * sg) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {
@@ -1383,14 +1415,14 @@
     for (var k = 0; k < Ls.length; k++) {
       var L = Ls[k], ph = L.phase;
       // 每层自己的漂移：两组不同周期的正弦合成，看起来是随机游走而不是整齐平移
-      var dx = L.amp * W * surge * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
-      var dy = L.amp * H * surge * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
+      var dx = L.amp * W * surge * 0.75 * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
+      var dy = L.amp * H * surge * 0.75 * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
       var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
       var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul * (1 + 0.04 * beat);
       // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
-      var br = 0.55 + 0.45 * Math.sin(t * L.brSp + ph * 3.1);
+      var br = 0.62 + 0.38 * Math.sin(t * L.brSp + ph * 3.1);
       // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
-      var tw = 0.78 + 0.22 * Math.sin(t * L.tw + ph * 1.7);
+      var tw = 0.85 + 0.15 * Math.sin(t * L.tw + ph * 1.7);
       var a = amt * L.base * 0.55 * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
               (1 + 0.10 * beat) * (1 + 0.25 * shock) *
               (V.base + V.high * BN.high + V.onset * (A.onset || 0));
@@ -1633,7 +1665,28 @@
 
     // 微光层（封面自身高光）：独立开关，不受打光闸控制
     if (FX.shimmer !== false) {
-      try { this._shimmerDraw(g, W, H); this._glintsDraw(g, W, H); } catch (e) {}
+      try {
+        if (this._textMask) {
+          var fc = this._fxCv;
+          if (!fc) { fc = this._fxCv = document.createElement('canvas'); }
+          if (fc.width !== W || fc.height !== H) { fc.width = W; fc.height = H; }
+          var fg = fc.getContext('2d');
+          fg.setTransform(1, 0, 0, 1, 0, 0);
+          fg.clearRect(0, 0, W, H);
+          this._shimmerDraw(fg, W, H);
+          this._glintsDraw(fg, W, H);
+          fg.globalCompositeOperation = 'destination-in';
+          fg.globalAlpha = 1;
+          fg.drawImage(this._textMask, 0, 0, W, H);
+          fg.globalCompositeOperation = 'source-over';
+          g.globalCompositeOperation = 'lighter';
+          g.globalAlpha = 1;
+          g.drawImage(fc, 0, 0);
+          g.globalCompositeOperation = 'source-over';
+        } else {
+          this._shimmerDraw(g, W, H); this._glintsDraw(g, W, H);
+        }
+      } catch (e) {}
     }
     if (!lightOn) { g.globalAlpha = 1; g.globalCompositeOperation = 'source-over'; return; }
 
