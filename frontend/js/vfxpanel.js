@@ -513,7 +513,7 @@
         '   段落(6s) ' + (c.auto.slow || 0).toFixed(2) +
         '   全曲水位 ' + (c.auto.song || 0).toFixed(2) +
         '   响度差 ' + (c.auto.db || 0).toFixed(1) + 'dB（阈值 ' +
-        Number((window.VfxTune && VfxTune.tune && VfxTune.tune.thr) || 10).toFixed(1) + 'dB）');
+        Number((window.VfxTune && VfxTune.tune && VfxTune.tune.thr) || 20).toFixed(1) + 'dB）');
       lines.push('拍点 ' + (c.auto.beat || 0).toFixed(2) +
         '   变化率 ' + (c.auto.flux || 0).toFixed(2) +
         '   高潮脉冲 ' + (c.auto.surge || 0).toFixed(2) +

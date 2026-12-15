@@ -259,8 +259,18 @@ try:
           'var pad = 0.042 * pm' in scn and 'Math.max(0.32, Math.min(1, 1 - cov / 0.55))' in scn)
     check('光点光晕半径减半（1.6 → 0.8）',
           'D.r * base * 0.8 * sMul' in scn)
-    check('光点漂移与闪幅收小（跳动不刺眼）',
-          '(D.dr || 0.01) * 1.5' in scn and '(0.12 + 0.66 * tw2)' in scn)
+    check('光点漂移保留、闪幅放大（单点灵动但面积小）',
+          '(D.dr || 0.01) * 1.9' in scn and '(0.06 + 0.94 * tw2)' in scn)
+
+    # 0.7.23：整体光晕与光点分成两条通道
+    check('整体光晕不吃拍点（低频呼吸 0.07）',
+          '0.86 + 0.14 * Math.sin' in scn and '(1 + 0.02 * beat)' in scn)
+    check('光点随拍点跳动（beat 0.30 增益）',
+          '(1 + 0.30 * beat) * (1 + 0.30 * shock)' in scn)
+    check('微光层走 glow 通道',
+          "D.glow === undefined ? D.amt : D.glow" in scn)
+    check('触发阈值默认 20dB',
+          'thr: 20.0' in scn and 'thr: [12, 28]' in scn and '=== undefined ? 20 : T.thr' in scn)
 
 finally:
     shutil.rmtree(TMP, ignore_errors=True)

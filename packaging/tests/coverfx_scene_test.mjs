@@ -509,7 +509,11 @@ const shim = await p.evaluate(async () => {
 });
 check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.layers === 3 && shim.info.glints >= 8,
   JSON.stringify(shim.info));
-check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.8, 'diff=' + shim.moving.toFixed(2));
+// 0.7.23 起光晕的明暗呼吸压到 ±7%（大面积柔光一抖就"发白在闪"），
+// 整帧差值必然比 0.7.22 低——这里守的是"还在动"，不是"动得猛"。
+check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.45, 'diff=' + shim.moving.toFixed(2));
+check('微光层：响段比安静段更动（光点随拍点跳）', shim.loud > shim.moving * 1.25,
+  'loud=' + shim.loud.toFixed(2) + ' moving=' + shim.moving.toFixed(2));
 check('微光层：节奏被抬起时动静明显更大（由音频支配，不由滑杆）',
   shim.loud > shim.moving * 1.25, `quiet=${shim.moving.toFixed(2)} loud=${shim.loud.toFixed(2)}`);
 check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,

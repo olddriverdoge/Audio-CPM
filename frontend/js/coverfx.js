@@ -16,7 +16,7 @@
 const CoverFx = (() => {
   const KEY = 'ac3_coverfx';
   const DEFAULTS = {
-    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 11,
+    on: true, tier: 'standard', maxPx: 720, forceLow: false, shimmer: true, v: 12,
     tune: null,   // 调参表：null = 用 Scene2D 出厂值；用户调过就整份存下来
     // 0.7.10：实测"主体自发光"最好，其余默认关（总闸关掉 = 原封不动的封面）
     fx: {light: false, relight: false, bands: false, gust: false, contrast: false,
@@ -80,6 +80,12 @@ const CoverFx = (() => {
     if ((o.v || 0) < 11) {
       o.tune = null;
       o.v = 11;
+      try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
+    }
+    // v<12：0.7.23 把阈值从 10dB 抬到 20dB（量程 12~28）。旧 10 会被 clamp 到 12 —— 太容易触发。
+    if ((o.v || 0) < 12) {
+      o.tune = null;
+      o.v = 12;
       try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (_) {}
     }
     o.fx = Object.assign({}, DEFAULTS.fx, o.fx || {});

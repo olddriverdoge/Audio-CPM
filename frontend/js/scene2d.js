@@ -982,11 +982,11 @@
    *   amt/speed/sparkle/depth/smooth 是呈现系数（1.0 = 标定值，不要靠调它们找效果）；
    *   sens 只放大"被音频驱动的那一部分"，thr 决定段落抬升多少才算一次高潮触发。 */
   var TUNE = {v: 4, amt: 1.00, speed: 1.00, sparkle: 1.00, depth: 1.00, smooth: 0.50,
-              sens: 1.00, thr: 10.0};
+              sens: 1.00, thr: 20.0};
   function cloneTune(t) {
     var o = {v: 4};
     var src = t || TUNE;
-    var RANGE = {sens: [0.2, 3], thr: [6, 16]};
+    var RANGE = {sens: [0.2, 3], thr: [12, 28]};
     Object.keys(TUNE).forEach(function (k) {
       if (k === 'v') return;
       var val = Number(src[k]);
@@ -1168,23 +1168,23 @@
     this._dbMinSong = (this._dbMinSong === undefined) ? lvlDb : Math.min(this._dbMinSong, lvlDb);
     // 整首歌的"最高水位"：只慢落不陡降，避免副歌之间来回跳档（频率才是主线）
     this._eSong = Math.max(this._Eslow, (this._eSong || 0) - dt * 0.02);
-    var surgeDb = (T.thr === undefined ? 10 : T.thr);
+    var surgeDb = (T.thr === undefined ? 20 : T.thr);
     var prevT = (this._surgeT === undefined) ? -99 : this._surgeT;
-    // 主规则：前后差 ≥10dB（可调 6~16dB）、段落确认、真的安静过，且整曲最多 2 次、间隔 40s
+    // 主规则：前后差 ≥20dB（可调 12~28dB）、段落确认、且真的安静过，整曲最多 2 次、间隔 40s
     // 段落包络（4s EMA）在台阶式切换时会晚 3~5s 才到 0.55，那一下爆点早就过去了。
     // 所以再给一条"立刻确认"的通道：dB 差已经够 + 当前段落已经确认很响 + 近期有瞬态。
     var readyNow = (loud > 0.85 && this._Ehi > 0.5);
     var main = (this._surgeN || 0) < 2 && this._dbSpan >= surgeDb &&
                (this._Eslow > 0.55 || readyNow) && this._Ehi > 0.28 && (now - prevT) > 40;
-    // 安全阀：整曲一次都没触发过、且已经放过 150s、这时确有 7dB 的抬升 → 给一次"半强度"脉冲，
-    // 保证"整首歌不会一次都不亮"，但强度只有 0.55，不会变成第二次高潮。
+    // 安全阀：整曲一次都没触发过、且已经放过 150s、这时确有 11dB 的抬升 → 给一次"弱脉冲"，
+    // 保证"整首歌不会一次都不亮"，但强度只有 0.45，绝不冒充高潮。
     var relax = !main && (this._surgeN || 0) === 0 && now > 150 &&
-                (lvlDb - (this._dbMinSong === undefined ? lvlDb : this._dbMinSong)) >= 7.0 &&
+                (lvlDb - (this._dbMinSong === undefined ? lvlDb : this._dbMinSong)) >= 11.0 &&
                 lvl > 0.5 && (now - prevT) > 40;
     if (main || relax) {
       this._surgeT = now;
       this._surgeN = (this._surgeN || 0) + 1;
-      this._surgeAmp = relax ? 0.55 : 1;
+      this._surgeAmp = relax ? 0.45 : 1;
     }
     var sinceS = this._surgeT ? (now - this._surgeT) : 99;
     this._surgeP = Math.max(0, Math.exp(-sinceS * 1.5)) * (this._surgeAmp || 1);   // 1.6s 平滑收尾
@@ -1250,7 +1250,8 @@
     this._Eslow = undefined; this._eSong = undefined; this._eTr = [];
     this._surgeT = undefined; this._surgeP = 0; this._surgeN = 0; this._surgeAmp = 1;
     this._dbTr = []; this._dbSpan = 0; this._dbMin = 0; this._dbMinSong = undefined; this._Ehi = 0;
-    this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt), t0: this.t || 0};
+    this._fade = {from: (this._lastAmt === undefined ? 0 : this._lastAmt),
+                  fromGlow: (this._lastGlow === undefined ? 0 : this._lastGlow), t0: this.t || 0};
   };
 
   /* 手动注入一拍（不改音频输入，只走绘制侧），用于链路自检 */
@@ -1327,13 +1328,14 @@
     g.globalCompositeOperation = 'lighter';
     for (var i = 0; i < G.length; i += stride) {
       var D = G[i];
-      // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"
+      // 每个光点自己的闪烁节奏：收得下去（接近熄灭）也炸得开，才看得出"在闪"。
+      // 这是"灵动"的来源——单点亮度对比度大，但总面积小，不会把整幅封面抬亮。
       var tw = Math.max(0, Math.sin(t * D.tw * twMul + D.ph));
-      var tw2 = tw * tw * Math.sqrt(tw);
-      var a = amt * (0.12 + 0.66 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.10 * beat) * (1 + 0.25 * shock);
+      var tw2 = tw * tw * Math.sqrt(tw);            // ≈ tw^2.5，峰窄谷宽 → 一闪而收
+      var a = amt * (0.06 + 0.94 * tw2) * (0.55 + 0.50 * D.w) * hiMod * (1 + 0.30 * beat) * (1 + 0.30 * shock);
       if (a < 0.02) continue;
       // 漂移半径放大到画面的 2~7%：小位移在散景上是看不出来的
-      var drW = (D.dr || 0.01) * 1.5, drH = (D.dr || 0.01) * 1.5;
+      var drW = (D.dr || 0.01) * 1.9, drH = (D.dr || 0.01) * 1.9;
       var px = D.x * W + drW * W * (0.65 * Math.sin(t * D.sp * spMul + D.ph) + 0.35 * Math.sin(t * D.sp * 2.1 * spMul + D.ph * 1.7));
       var py = D.y * H + drH * H * (0.60 * Math.cos(t * D.sp * 0.87 * spMul + D.ph * 1.3) + 0.40 * Math.sin(t * D.sp * 1.6 * spMul + D.ph * 0.6));
       // 冲击：沿"画面中心 → 光点"方向外扩，形成呼吸式的爆散
@@ -1342,7 +1344,7 @@
         px += (rx / rl) * 0.050 * base * shock;
         py += (ry / rl) * 0.050 * base * shock;
       }
-      var size = D.r * base * 0.8 * sMul * (0.74 + 0.48 * tw2) *
+      var size = D.r * base * 0.8 * sMul * (0.62 + 0.62 * tw2) *
                  (1.06 + 0.22 * BN.high + 0.10 * (A.onset || 0) + 0.06 * beat) *
                  (1 + 0.25 * shock);
       g.globalAlpha = Math.min(0.92, a);
@@ -1373,23 +1375,26 @@
     var dep = cl(T.depth, 0, 2);
     var sn = cl(T.sens, 0.2, 3);
 
-    /* 闪烁频率 —— 这个功能的灵魂，也是唯一允许"整首歌一路抬升"的量。
-     * 安静段 ~0.5（几乎只是呼吸），副歌 ~1.05，全曲最高水位再补 0.12，
-     * 高潮那一下再给 0.15。频率只随段落走，不随拍点抖，所以不会一上来就闪。 */
-    var flick = 0.50 + 0.55 * Es * sn + 0.12 * song + 0.05 * beat + 0.15 * sg;
-
-    /* 强度 —— 硬顶 1.15。拍点只做 0.05 的微呼吸；一次高潮才允许 +0.45。
-     * 之前 0.45*beat 直接进强度，等于"每个鼓点都亮一下"，看两分钟就疲劳，
-     * 而且大面积柔光一抬亮整张封面就糊成一片。 */
-    var amt = 0.46 + 0.30 * Es * dep * sn + 0.09 * E * sn + 0.04 * beat + 0.42 * sg;
+    /* 两条通道分开，因为它们的"闪"含义完全不同：
+     *
+     *  glow —— 整体光晕（三层微光）。大面积的柔光只要亮度一抖，整张封面就"发白在闪"，
+     *          所以它几乎不吃拍点，只有段落抬升和一次性高潮，平时是慢而稳的底。
+     *  amt  —— 光点强度（离散的高对比度亮点）。这才是该跟着节拍蹦的东西：
+     *          它占的面积小，抖起来是"碎光在跳"，不是"整幅在闪"。
+     */
+    var flick = 0.50 + 0.62 * Es * sn + 0.14 * song + 0.10 * beat + 0.18 * sg;
+    var glow = 0.30 + 0.16 * Es * dep * sn + 0.04 * E + 0.58 * sg;
+    glow = Math.min(1.00, glow) * T.amt;
+    var amt = 0.40 + 0.16 * Es * dep * sn + 0.06 * E * sn + 0.06 * beat + 0.40 * sg;
     amt = Math.min(1.02, amt) * T.amt;
 
     var out = {
       amt: amt,
-      density: Math.min(0.95, amt),
+      glow: glow,
+      density: Math.min(1, 0.72 + 0.22 * Es * sn + 0.06 * beat + 0.10 * sg),
       speed: flick * T.speed,
       size: 0.92 + (0.07 * Es + 0.05 * beat + 0.12 * sg) * sn,
-      twinkle: (0.30 + 0.36 * Es * sn + 0.10 * song + 0.03 * beat + 0.12 * sg) * T.sparkle
+      twinkle: (0.62 + 0.46 * Es * sn + 0.08 * song + 0.14 * beat + 0.10 * sg) * T.sparkle
     };
     // 过渡：seek/切歌后 350ms 内从旧幅度线性插到新幅度
     if (this._fade) {
@@ -1397,12 +1402,13 @@
       var k = Math.max(0, Math.min(1, age / 0.35));
       if (k >= 1) this._fade = null;
       else {
-        var from = this._fade.from;
+        var from = this._fade.from, fromG = this._fade.fromGlow;
         out.amt = from + (out.amt - from) * k;
-        out.density = out.amt;
+        out.glow = fromG + (out.glow - fromG) * k;
       }
     }
     this._lastAmt = out.amt;
+    this._lastGlow = out.glow;
     return out;
   };
   /* 兼容旧调用：v2 不再有"乘子"，恒 1 */
@@ -1436,9 +1442,10 @@
     // 但幅度/速度这些完全交给音频，不再被手调值稀释。
     var gate = this._bind('shimmer', t0, A, 0.50);
     if (autoOn && !(gate > 0.02)) return 0;
-    var amt = autoOn ? D.amt : gate * (P.amt === undefined ? 1 : P.amt);
+    var amt = autoOn ? (D.glow === undefined ? D.amt : D.glow) : gate * (P.amt === undefined ? 1 : P.amt);
     if (!(amt > 0.02)) return 0;
-    var t = t0 * (autoOn ? D.speed : (P.speed === undefined ? 1 : P.speed));
+    // 层速度单独压慢：微光是大面积柔光，跑快了就成"整幅在抖"
+    var t = t0 * (autoOn ? D.speed * 0.62 : (P.speed === undefined ? 1 : P.speed));
     var sMul = autoOn ? D.size : (P.size === undefined ? 1 : P.size);
     var Ls = SH.layers;
     g.globalCompositeOperation = 'lighter';
@@ -1448,13 +1455,14 @@
       var dx = L.amp * W * surge * 0.75 * (0.62 * Math.sin(t * L.sp + ph) + 0.38 * Math.sin(t * L.sp * 1.73 + ph * 2.1));
       var dy = L.amp * H * surge * 0.75 * (0.58 * Math.cos(t * L.sp * 0.83 + ph * 1.4) + 0.42 * Math.sin(t * L.sp * 1.31 + ph * 0.7));
       var rot = L.rot * Math.sin(t * L.sp * 0.41 + ph * 1.9);
-      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul * (1 + 0.04 * beat);
-      // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏
-      var br = 0.62 + 0.38 * Math.sin(t * L.brSp + ph * 3.1);
-      // 慢呼吸（此起彼伏）× 快一点点的细闪（高光在"抖"）
-      var tw = 0.85 + 0.15 * Math.sin(t * L.tw + ph * 1.7);
-      var a = amt * L.base * 0.55 * (0.26 + 0.74 * br) * tw * V.gain * bandMod *
-              (1 + 0.10 * beat) * (1 + 0.25 * shock) *
+      var sc = (1 + L.pulse * Math.sin(t * L.sp * 0.63 + ph * 2.7)) * sMul;
+      // 明暗呼吸：三层周期不同 → "此起彼伏"，不会整画面一起闪成一个节奏。
+      // 振幅压到 0.07：大面积柔光只要抖 ±10% 就已经是"发白在闪"了。
+      var br = 0.86 + 0.14 * Math.sin(t * L.brSp + ph * 3.1);
+      // 细闪几乎取消，只留一点让高光不死板
+      var tw = 0.96 + 0.04 * Math.sin(t * L.tw + ph * 1.7);
+      var a = amt * L.base * 0.55 * (0.30 + 0.70 * br) * tw * V.gain * bandMod *
+              (1 + 0.02 * beat) * (1 + 0.22 * shock) *
               (V.base + V.high * BN.high + V.onset * (A.onset || 0));
       if (a <= 0.004) continue;
       g.save();
@@ -1467,7 +1475,7 @@
       g.drawImage(L.c, -dw / 2, -dh / 2, dw, dh);
       g.restore();
     }
-    this._vis = {amt: +amt.toFixed(3), speed: +t.toFixed(2), size: +sMul.toFixed(3),
+    this._vis = {glow: +amt.toFixed(3), amt: +(D.amt || 0).toFixed(3), speed: +t.toFixed(2), size: +sMul.toFixed(3),
                  beat: +beat.toFixed(3), shock: +shock.toFixed(3),
                  bnHigh: +BN.high.toFixed(3), gate: +gate.toFixed(3)};
     g.globalAlpha = 1;
