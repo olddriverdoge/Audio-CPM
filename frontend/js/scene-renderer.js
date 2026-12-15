@@ -143,7 +143,8 @@
     '  float rot=age*uLife*uSpin*(0.5+hs)+ph;',
     '  float env=min(1.0,age/0.16)*min(1.0,(1.0-age)/0.22);',
     '  float al=(uAlphaFar+(uAlpha-uAlphaFar)*dep)*env;',
-    '  al*=(0.12+1.05*gate)*(0.62+0.72*uAudio);',
+    // uAudio 这里是「慢包络」不是拍点：拍点直接乘 alpha 会让元素跟着鼓点一明一灭
+    '  al*=(0.12+1.05*gate)*(0.74+0.26*uAudio);',
     '  float flipv=cos(age*(2.2+1.6*h11(seed*1.7))+seed);',
     '  vec2 vv=vec2(sz*uAspect,sz);',
     '  vv.x*=0.42+0.58*abs(flipv);',
@@ -505,7 +506,15 @@
     gl.bindBuffer(gl.ARRAY_BUFFER, this.corner);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
     gl.uniform1f(gl.getUniformLocation(P, 'uT'), t);
-    var band = {bass: A.bass, mid: A.mid, high: A.high, onset: A.onset};
+    // 元素的活跃度只吃 τ≈1.2s 的慢包络（与 Canvas2D 同口径），不吃瞬时频段/拍点。
+    var dtE = this._elemT === undefined ? 0.016 : Math.max(0, Math.min(0.10, t - this._elemT));
+    this._elemT = t;
+    // WebGL 这条路径没有 _analyze，就用总电平当作活动度（同样是慢量，不是拍点）。
+    var dynRaw = (this._dyn === undefined) ? (A.level || 0) : this._dyn;
+    var dynT = Math.max(0, Math.min(1, dynRaw));
+    this._elemEnv = (this._elemEnv === undefined) ? dynT
+      : this._elemEnv + (dynT - this._elemEnv) * Math.min(1, dtE / 1.2);
+    var band = {bass: this._elemEnv, mid: this._elemEnv, high: this._elemEnv, onset: this._elemEnv};
     var boxes = ((this.scene.layers && this.scene.layers[0] && this.scene.layers[0].text_boxes) || []).slice(0, 4);
     var arr = new Float32Array(16);
     for (var bi = 0; bi < boxes.length; bi++) {

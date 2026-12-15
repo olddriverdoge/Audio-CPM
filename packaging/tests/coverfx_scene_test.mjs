@@ -272,6 +272,49 @@ check('Canvas2D 落叶实际向下渲染', renderTrack.leaf.n > 100 && renderTra
 check('Canvas2D 余烬实际向上渲染', renderTrack.ember.n > 60 && renderTrack.ember.dy < -20,
   `dy=${renderTrack.ember.dy.toFixed(1)} n=${renderTrack.ember.n}`);
 
+// 0.7.26：元素不能跟着拍点闪。做法是把"活跃度"从瞬时频段换成 τ≈1.2s 的慢包络、
+// 数量写死。这里直接量：同一时刻把 onset 从 0.95 砸到 0.02，元素层像素不该变。
+const beatProof = await p.evaluate(async () => {
+  const sc = {v: '1.1', canvas: [720, 720], tag: 'x',
+    layers: [{id: 'ground', type: 'base', src: '/packaging/tests/.gray.jpg',
+              text_boxes: [], params: {}, bindings: {}},
+             {id: 'p', type: 'particle', element: 'leaf', count: 10, motion: 'fall',
+              region: [0.15, 0.10, 0.85, 0.90], params: {life: 9, size: 0.045,
+              size_depth: 0.02, sway: 0.05, alpha: 0.9, alpha_far: 0.6}, bindings: {}}],
+    pool: []};
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const r = new Scene2D(cv);
+  await r.load(sc, '/packaging/tests/.gray.jpg', {seed: 3});
+  const parts = r.layers.slice();
+  // 只取"元素这一层的贡献"：整帧 − 去掉元素层的整帧。底层微光/打光随 onset 变化的部分被抵消。
+  const elemOnly = (onset, t) => {
+    r.setAudio({bass: 0.5, mid: 0.5, high: 0.5, onset: onset});
+    r.drawAt(t);
+    const full = r.ctx.getImageData(0, 0, 720, 720).data;
+    r.layers = []; r.drawAt(t);
+    const base = r.ctx.getImageData(0, 0, 720, 720).data;
+    r.layers = parts;
+    const out = new Float32Array(720 * 720 * 3);
+    for (let i = 0, j = 0; i < full.length; i += 4, j += 3) {
+      out[j] = full[i] - base[i];
+      out[j+1] = full[i+1] - base[i+1];
+      out[j+2] = full[i+2] - base[i+2];
+    }
+    return out;
+  };
+  const a = elemOnly(0.95, 4.0);
+  const b = elemOnly(0.02, 4.0);
+  let sd = 0, n = 0;
+  for (let i = 0; i < a.length; i++) {
+    const dv = Math.abs(a[i] - b[i]);
+    if (dv > 4) { sd += dv; n++; }
+  }
+  return {changedPx: n, mean: sd / a.length};
+});
+check('元素亮度不吃拍点（onset 0.95→0.02 元素层几乎不变）',
+  beatProof.changedPx < 200, 'changed=' + beatProof.changedPx + ' 通道');
+
 const tagsets = await p.evaluate(() => {
   const R = window.SceneRenderer, fnv = R.fnv;
   const mk = (tag, names, pool) => ({tag, layers: [{id: 'ground', type: 'base', element: 'x',

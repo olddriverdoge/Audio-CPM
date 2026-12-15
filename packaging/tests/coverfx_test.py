@@ -290,6 +290,11 @@ try:
           '_bakeTextLayer' in scn and 'drawImage(this.textLayer' in scn)
     check('元素不再被文字框硬剔除（改由文字层遮挡）',
           'inText' not in scn)
+    # 0.7.26：元素"时隐时现"是因为数量跟着 _dyn 每帧变、亮度乘了瞬时频段/拍点。
+    check('元素数量写死（不再随能量每帧增减）',
+          'Math.round(n0 * (0.55 + 0.85 * dyn))' not in scn and 'L.count || 18' in scn)
+    check('元素亮度只吃 τ≈1.2s 的慢包络（不吃 band/onset）',
+          '_elemEnv' in scn and 'dtE / 1.2' in scn and '0.74 + 0.26 * env' in scn)
     check('主体掩膜 = 近景 + 0.5×中景', 'subject: sub' in scn and 'sg.globalAlpha = 0.5' in scn)
 
     check('触发阈值默认 20dB',

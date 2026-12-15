@@ -1973,8 +1973,12 @@
 
   Scene2D.prototype._particles = function (g, W, H, pass) {
     var A = this.audio, t = this.t;
-    // 丰度/速度跟旋律走（dyn 在 _analyze 里统一平滑过，这里只读）
-    var dyn = (this._dyn === undefined) ? 0 : Math.max(0, Math.min(1, this._dyn));
+    /* 元素的活跃度只吃一个「慢包络」，绝不直接吃拍点/频段。
+     * 0.7.26 之前这里用的是 L.audio 对应的频段（比如 onset），那是 15~20Hz 的瞬时量：
+     * 每拍把 alpha 从 0.72 推到 1.22、又把粒子数从 n0·0.55 拉到 n0·1.4，
+     * 于是元素跟着鼓点一明一灭、多一个少一个——观感就是"元素在闪、时隐时现"。
+     * 现在：数量写死（生命周期的淡入淡出负责出现/消失），亮度只跟 τ≈1.2s 的慢包络走。 */
+    var env = (this._elemEnv === undefined) ? 0 : Math.max(0, Math.min(1, this._elemEnv));
     var boxes = ((this.scene.layers[0] && this.scene.layers[0].text_boxes) || []);
     var base = Math.min(W, H);
     if (!this._elemN) this._elemN = {far: 0, near: 0};
@@ -1983,9 +1987,8 @@
       var L = this.layers[li], P = L.params || {};
       var el = L.element;
       var move = MOVE[el] || MOVE.dust;
-      // 数量本身也随能量涨落：安静段稀疏，副歌变密（上限仍是 40，防止糊屏）
-      var n0 = Math.min(40, L.count || 18);
-      var n = Math.max(4, Math.min(40, Math.round(n0 * (0.55 + 0.85 * dyn))));
+      // 数量固定（生命周期的淡入淡出负责出现/消失）；密集感交给慢包络调亮度。
+      var n = Math.max(4, Math.min(40, L.count || 18));
       var life = P.life === undefined ? 10 : P.life;
       var size = P.size === undefined ? 0.03 : P.size;
       var sizeD = P.size_depth === undefined ? 0.02 : P.size_depth;
@@ -2035,10 +2038,10 @@
         var gate = smooth(0.14, 0.62, mood * 0.62 + eve * 0.58);
 
         // 速度：随音频能量轻微加速（不是位移跳变，是轨迹参数缩放）
-        var spd = 0.82 + 0.34 * band + 0.22 * dyn;
+        var spd = 0.86 + 0.20 * env;
         var envIn = smooth(0, fade[0], age), envOut = 1 - smooth(1 - fade[1], 1, age);
         var alpha = (aFar + (aBase - aFar) * dep) * envIn * envOut *
-                    (0.45 + 0.75 * gate) * (0.72 + 0.50 * band) * (0.80 + 0.20 * dep);
+                    (0.45 + 0.75 * gate) * (0.74 + 0.26 * env) * (0.80 + 0.20 * dep);
         if (alpha <= 0.005) continue;
 
         // 气泡/烟/雾随年龄长大
@@ -2083,6 +2086,12 @@
       try { this._duskPass(g, W, H, this._duskP); } catch (e) {}
     }
     if (FX.elements === false) return;
+    // 元素慢包络：τ≈1.2s。两趟（远/近）共用同一个值，避免互相打架。
+    var dtE = this._elemT === undefined ? 0.016 : Math.max(0, Math.min(0.10, this.t - this._elemT));
+    this._elemT = this.t;
+    var dynT = (this._dyn === undefined) ? 0 : Math.max(0, Math.min(1, this._dyn));
+    this._elemEnv = (this._elemEnv === undefined) ? dynT
+      : this._elemEnv + (dynT - this._elemEnv) * Math.min(1, dtE / 1.2);
     /* 元素分两趟：远景趟先画到离屏，用景深 near 掩膜挖掉"被近景主体挡住"的部分，
      * 再叠回主画布；近景趟直接画在最上面。这样程序化元素不再只贴在表面，
      * 而是能在层与层之间穿行、被主体遮挡，"立体感"才成立。 */
