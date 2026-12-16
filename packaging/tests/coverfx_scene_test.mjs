@@ -530,8 +530,11 @@ const shim = await p.evaluate(async () => {
     for (let i = 0; i < a.length; i += 4) { s += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]); n += 3; }
     return s / n;
   };
+  // 0.8.1 起自发光闪烁频率降到 1/4（周期 ×4），同样 5.5s 窗口内的画面差变小，
+  // 这里把观察窗拉到 11s（等于旧口径下的 ~2.7s），守的仍是"还在动、且够明显"。
+  const SPAN = 11.0;
   const d0 = grab(0);
-  const d1 = grab(5.5);
+  const d1 = grab(SPAN);
   const moving = diff(d0, d1);
   // 把节奏分析结果抬满（等价于一段有鼓点的响段）：同一套渲染，动静应该更大
   r._dyn = 0.85;
@@ -539,20 +542,21 @@ const shim = await p.evaluate(async () => {
              rise: 0.5, minRecent: 0.2, surge: 1, surgeN: 1};
   r._auto.drive = r._autoDrive();
   const l0 = grab(0);
-  const l1 = grab(5.5);
+  const l1 = grab(SPAN);
   const loud = diff(l0, l1);
   r.setShimmer(false);
-  const s0 = grab(0), s1 = grab(5.5);
+  const s0 = grab(0), s1 = grab(SPAN);
   const frozen = diff(s0, s1);
   r.setShimmer(true);
-  const back = diff(grab(0), grab(5.5));
+  const back = diff(grab(0), grab(SPAN));
   return {info, moving, loud, frozen, back};
 });
 check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.layers === 3 && shim.info.glints >= 8,
   JSON.stringify(shim.info));
 // 0.7.23 起光晕的明暗呼吸压到 ±7%（大面积柔光一抖就"发白在闪"），
 // 整帧差值必然比 0.7.22 低——这里守的是"还在动"，不是"动得猛"。
-check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.45, 'diff=' + shim.moving.toFixed(2));
+// 0.8.1 又把闪烁频率降到 1/4（周期 ×4），11s 观察窗内的差值约 0.38，阈值同比例收到 0.25。
+check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.25, 'diff=' + shim.moving.toFixed(2));
 check('微光层：响段比安静段更动（光点随拍点跳）', shim.loud > shim.moving * 1.25,
   'loud=' + shim.loud.toFixed(2) + ' moving=' + shim.moving.toFixed(2));
 check('微光层：节奏被抬起时动静明显更大（由音频支配，不由滑杆）',
