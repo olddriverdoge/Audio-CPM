@@ -17,6 +17,8 @@ on:
         type: boolean
         default: false
   push:
+    branches:
+      - "test/0.0.1-star-layer"
     tags:
       - "v*"
 
@@ -196,7 +198,7 @@ jobs:
           path: packaging/android/app/build/outputs/apk/debug/*.apk
 
       - name: Publish debug build to debug-latest
-        if: ${{ github.ref_type != 'tag' && github.event.inputs.build_release != 'true' && github.event.inputs.main_package != 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type != 'tag' && github.event.inputs.build_release != 'true' && github.event.inputs.main_package != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
