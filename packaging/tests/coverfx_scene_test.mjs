@@ -505,6 +505,12 @@ const shim = await p.evaluate(async () => {
       rg.addColorStop(0, cols[i % 4]); rg.addColorStop(1, 'rgba(0,0,0,0)');
       g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
     }
+    // 真正的孤立微小星点：供 shimmer-6 点状分类回归，不把大散景当闪烁星点。
+    g.fillStyle = '#fff8e8';
+    for (let i = 0; i < 28; i++) {
+      const x = 22 + (i % 7) * 75, y = 18 + Math.floor(i / 7) * 110;
+      g.beginPath(); g.arc(x, y, 2.8, 0, 6.284); g.fill();
+    }
     g.strokeStyle = '#ffd9a0'; g.lineWidth = 3;
     g.beginPath(); g.arc(256, 256, 150, 0.4, 3.6); g.stroke();
     return c.toDataURL('image/jpeg', 0.92);
