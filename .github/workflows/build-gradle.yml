@@ -1,4 +1,4 @@
-name: build-audio-cpm # dev 0.7.30 acceptance build
+name: build-audio-cpm
 
 permissions:
   contents: write
@@ -17,8 +17,6 @@ on:
         type: boolean
         default: false
   push:
-    branches:
-      - "release/0.0.1"
     tags:
       - "v*"
 

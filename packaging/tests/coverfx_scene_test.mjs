@@ -869,9 +869,23 @@ check('打光保留色系（点亮的同时不把画面洗成灰白）',
 
 /* OCR 文字保护（0.7.20）：标题/水印框内不许有任何闪烁。
  * 做法是给 OCR 框加一圈羽化保护带并乘进微光权重；这里量"开/关微光"在同一框内的帧差，
- * 有框必须显著低于无框（框外对照带不受影响）。 */
+ * 有框必须显著低于无框（框外对照带不受影响）。
+ * 0.7.28（shimmer-6）起用合成亮点的封面来测：.tex.jpg 在新闸门下几乎不出光点，
+ * 框带/对照带里本来就没有闪烁，测不出保护带是否生效；合成图的亮点铺在两条带里，
+ * 并取多个时刻的平均帧差，避免单个时刻恰好全落在闪烁低谷。 */
 const textProt = await p.evaluate(async () => {
-  const P = '/packaging/tests/.tex.jpg';
+  const make = () => {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0b1018'; g.fillRect(0, 0, 512, 512);
+    g.fillStyle = '#fff8e8';
+    for (let i = 0; i < 56; i++) {
+      const x = 22 + (i % 8) * 62 + (i % 3) * 7, y = 22 + Math.floor(i / 8) * 70 + (i % 2) * 5;
+      g.beginPath(); g.arc(x, y, 3.0, 0, 6.284); g.fill();
+    }
+    return c.toDataURL('image/jpeg', 0.95);
+  };
+  const P = make();
   const boxes = [[0.20, 0.30, 0.80, 0.40]];
   function sc(bx, v) {
     return {v: v, canvas: [720, 720], tag: 'test', pool: [],
@@ -890,21 +904,26 @@ const textProt = await p.evaluate(async () => {
     return s / Math.max(1, n);
   };
   const boxB = [0.21, 0.31, 0.79, 0.39], ctrl = [0.21, 0.55, 0.79, 0.63];
+  const TIMES = [0.5, 1.2, 2.1, 3.0, 4.3, 5.6, 7.0, 8.8, 10.5, 12.7, 15.0, 18.4, 22.0, 26.0];
   async function run(bx, v) {
     document.querySelectorAll('canvas').forEach(c => c.remove());
     const cv = document.createElement('canvas'); document.body.appendChild(cv);
     const R = new Scene2D(cv);
     await R.load(sc(bx, v), P, {seed: 3});
     const g = cv.getContext('2d');
-    R.setShimmer(true);
-    R.setAudio({bass: 0.4, mid: 0.45, high: 0.5, onset: 0.2}); R.drawAt(3.0);
-    const a = g.getImageData(0, 0, 720, 720).data;
-    R.setShimmer(false); R.drawAt(3.0);
-    const c = g.getImageData(0, 0, 720, 720).data;
+    R.setAudio({bass: 0.4, mid: 0.45, high: 0.5, onset: 0.2});
+    let sb = 0, sc2 = 0;
+    for (const t of TIMES) {
+      R.setShimmer(true); R.drawAt(t);
+      const a = g.getImageData(0, 0, 720, 720).data;
+      R.setShimmer(false); R.drawAt(t);
+      const c = g.getImageData(0, 0, 720, 720).data;
+      sb += cnt(a, c, boxB); sc2 += cnt(a, c, ctrl);
+    }
     R.setShimmer(true);
     const inf = Scene2D.shimmerOf(R);
-    return {box: cnt(a, c, boxB), ctrl: cnt(a, c, ctrl),
-            pad: (inf && inf.info) ? inf.info.textPad : undefined};
+    return {box: sb / TIMES.length, ctrl: sc2 / TIMES.length,
+            pad: (inf && inf.textPad !== undefined) ? inf.textPad : undefined};
   }
   return {none: await run([], 'v1'), prot: await run(boxes, 'v2')};
 });
