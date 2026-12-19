@@ -1,4 +1,4 @@
-name: build-audio-cpm
+name: build-audio-cpm # dev 0.7.30 acceptance build
 
 permissions:
   contents: write
