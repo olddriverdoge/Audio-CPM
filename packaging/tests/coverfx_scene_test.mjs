@@ -937,7 +937,7 @@ check('文字保护不误伤框外（对照带几乎不变）',
   textProt.prot.ctrl > textProt.none.ctrl * 0.6,
   `无框=${textProt.none.ctrl.toFixed(2)} 有框=${textProt.prot.ctrl.toFixed(2)}`);
 
-/* shimmer-10：点状掩膜取反 + 长条/片状整片脉冲 + 片状整片填充/跟随主体高亮 + 中性灰闸门
+/* shimmer-11：点状掩膜取反 + 长条/片状整片脉冲 + 片状整片填充/跟随主体高亮 + 中性灰闸门
  *             + 主体掩膜平坦度门（中性灰背板/天空/剪影不进 near/mid）。
  * 合成封面：一条横向霓虹长条 + 一条斜向细亮线 + 一块方形亮片 + 一块中性灰背板 + 7 颗孤立星点。
  * 断言：① 长条/斜线/亮片各自成区域（regions ≥ 3），星点才是光点；
@@ -981,7 +981,7 @@ const stripPulse = await p.evaluate(async () => {
   const regionOnGray = regions.filter(Rg => {
     return !(Rg.x + Rg.w < gray[0] || Rg.x > gray[2] || Rg.y + Rg.h < gray[1] || Rg.y > gray[3]);
   }).length;
-  // 主体掩膜（subject）在中性灰背板框内的覆盖率：平坦背板不应进近/中景（shimmer-10）
+  // 主体掩膜（subject）在中性灰背板框内的覆盖率：平坦背板不应进近/中景（shimmer-11）
   let subjectOnGray = -1;
   if (R.bands && R.bands.subject) {
     const sg = R.bands.subject.getContext('2d');
@@ -1047,22 +1047,22 @@ const stripPulse = await p.evaluate(async () => {
           regionKinds: regions.map(r => r.kind),
           glintOnBar, glintOnDiag, glintOnPatch, patchFill, regionOnGray, subjectOnGray, minCorr, peak, trough};
 });
-check('shimmer-10：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
-  stripPulse.info && stripPulse.info.version === 'shimmer-10' && stripPulse.regionN >= 3 &&
+check('shimmer-11：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
+  stripPulse.info && stripPulse.info.version === 'shimmer-11' && stripPulse.regionN >= 3 &&
   stripPulse.regionKinds.indexOf('strip') >= 0 && stripPulse.regionKinds.indexOf('patch') >= 0,
   JSON.stringify({regions: stripPulse.regionN, kinds: stripPulse.regionKinds,
                   strips: stripPulse.info && stripPulse.info.lines, patches: stripPulse.info && stripPulse.info.patches}));
-check('shimmer-10：长条 / 斜线 / 亮片上不再冒星点（点状掩膜取反）',
+check('shimmer-11：长条 / 斜线 / 亮片上不再冒星点（点状掩膜取反）',
   stripPulse.glintN >= 5 && stripPulse.glintOnBar === 0 && stripPulse.glintOnDiag === 0 && stripPulse.glintOnPatch === 0,
   JSON.stringify({glints: stripPulse.glintN, onBar: stripPulse.glintOnBar, onDiag: stripPulse.glintOnDiag, onPatch: stripPulse.glintOnPatch}));
-check('shimmer-10：长条整块同步明灭（一片一起闪）',
+check('shimmer-11：长条整块同步明灭（一片一起闪）',
   stripPulse.minCorr > 0.85 && stripPulse.peak > stripPulse.trough * 2 && stripPulse.peak > 1.0,
   `minCorr=${stripPulse.minCorr.toFixed(3)} peak=${stripPulse.peak.toFixed(2)} trough=${stripPulse.trough.toFixed(2)}`);
-check('shimmer-10：片状色块整块填充（内部不再只有一圈描边）',
+check('shimmer-11：片状色块整块填充（内部不再只有一圈描边）',
   stripPulse.patchFill > 0.55, `patchFill=${stripPulse.patchFill.toFixed(3)}`);
-check('shimmer-10：中性灰背板不形成区域（不出矩形白框）',
+check('shimmer-11：中性灰背板不形成区域（不出矩形白框）',
   stripPulse.regionOnGray === 0, `regionsOnGray=${stripPulse.regionOnGray}`);
-check('shimmer-10：主体掩膜不覆盖中性灰背板（退潮补光不落背板）',
+check('shimmer-11：主体掩膜不覆盖中性灰背板（退潮补光不落背板）',
   stripPulse.subjectOnGray >= 0 && stripPulse.subjectOnGray < 0.30,
   `subjectOnGray=${stripPulse.subjectOnGray === -1 ? 'n/a' : stripPulse.subjectOnGray.toFixed(3)}`);
 
