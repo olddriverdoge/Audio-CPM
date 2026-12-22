@@ -36,7 +36,7 @@ try:
     os.makedirs(FX_DIR, exist_ok=True)
 except Exception:
     pass
-EFFECT_VER = "fx7"          # 渲染参数版本：改参数就换这个，旧缓存自动失效
+EFFECT_VER = "fx8"          # 渲染参数版本：改参数就换这个，旧缓存自动失效
 PROBE_N = 32                # 统计采样边长（32×32=1024 像素，够看纹理又不慢）
 MIN_PX, MAX_PX = 240, 1440
 DEFAULT_PX = 720
