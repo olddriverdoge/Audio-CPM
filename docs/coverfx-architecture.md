@@ -1062,3 +1062,33 @@ dusk    ← falling && wasLoud && 距上次 > 12s
   方形亮片 + 7 颗孤立星点）：区域数 ≥ 3 且同时含 strip / patch；长条、斜线、亮片 bbox 内
   glint 数均为 0 且星点照常出光点（glints ≥ 5）；长条 4 等分亮相曲线两两相关 > 0.85、
   峰值 > 2× 谷值且峰值 > 1.0。
+
+## 0.7.30（shimmer-8，随 0.8.5 合入主干）片状整片填充 + 退潮补光掩膜裁剪
+
+### 根因（shimmer-7 遗留）
+- hot 掩膜只收「局部对比突出」的像素（`lum − 局部背景均值 ≥ 0.18` 且 `lum ≥ 0.28`），
+  平色块内部局部对比≈0，进不了 hot 掩膜 → 连通块只剩轮廓一圈，区域 sprite 只烘焙边缘，
+  大片色块（披风、月亮、云层、折角）画面上只看到一条亮线。
+- patch 与 strip 共用 `sin²·⁵` 独立相位脉冲；平色块没有突出点，整片快闪变成一片在抖。
+- 落幕补光（`_duskPass` ②）只按径向渐变（近景质心 + `sr·1.05` 半径）裁剪，没有主体掩膜，
+  整团光斑溢到背景云团上。
+
+### 新口径
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| patch 整片填充 | `_bakeShimmer` ② | bbox 内与块均色 max-channel 距离 ≤ 0.17、`lum ≥ 0.28`、`tx ≥ 0.45` 的非 hot 像素补进 sprite；内部权重 `wi = (0.30 + 0.50·smooth(0.28,0.86,lum))·tx`，不看局部突出度；别的连通块不吞并 |
+| patch 改走 glow 通道 | `_regionsDraw` | `a = amt·G.base·(0.25 + 0.75·glowN)·(1 + 0.35·dpP)·hiMod`，`glowN = min(1, D.glow·1.15)`，不吃 beat / shock / 独立 sin 相位；strip 保留 `sw²·⁵` 尖峰脉冲 |
+| patch base 下调 | `_bakeShimmer` | patch `1.15 + 0.25·h11`，strip 仍 `1.55 + 0.35·h11` |
+| 退潮补光掩膜裁剪 | `_duskPass` ② | 径向渐变之后追加 `destination-in B.subject || B.near`；不再叠加 `filter=blur`（headless Chromium 上该路径会清空画布），软边由掩膜自身 7 轮 3×3 均值羽化提供 |
+| strip 判定放宽 | `_bakeShimmer` 分类 | `eqThk ≤ 5.2`、`axisR ≥ 3.0`、`area ≤ 1500`；细长横条不再被误归 patch |
+
+### 实测（SUPER X 4 漫画封面，探针分离渲染）
+- 分类：dots 188 / lines 19 / patches 23；regions 40、regionPixels 2663、hotPixels 3400、
+  glints 118（cand 235）；patch sprite 填充率 0.27→0.56、0.42→0.50、0.60→0.71。
+- 落幕帧（duskOnly）：亮像素 82955 → 41988；轮廓 ±2px 内占比 53% → 71%；轮廓外溢出
+  38682 → 12177（约 -69%）；主体内部提亮幅度不变（max Δlum 37.4）。
+- 后端 `EFFECT_VER` `fx5 → fx6`；info `version: 'shimmer-8'`；`dist/coverfx.min.js` 84.5KB。
+
+### 回归测试同步
+- shimmer-7 用例升级为 shimmer-8：版本断言改 `shimmer-8`；新增「patch sprite 整片填充
+  （内部不透明占比 > 0.55）」断言；三套回归 python 69 / UI 78 / scene 85 全部通过。

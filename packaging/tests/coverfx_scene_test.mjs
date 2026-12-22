@@ -937,11 +937,12 @@ check('文字保护不误伤框外（对照带几乎不变）',
   textProt.prot.ctrl > textProt.none.ctrl * 0.6,
   `无框=${textProt.none.ctrl.toFixed(2)} 有框=${textProt.prot.ctrl.toFixed(2)}`);
 
-/* shimmer-7：点状掩膜取反 + 长条/片状整片脉冲。
+/* shimmer-8：点状掩膜取反 + 长条/片状整片脉冲 + 片状整片填充/跟随主体高亮。
  * 合成封面：一条横向霓虹长条 + 一条斜向细亮线 + 一块方形亮片 + 7 颗孤立星点。
  * 断言：① 长条/斜线/亮片各自成区域（regions ≥ 3），星点才是光点；
  *       ② 长条/亮片 bbox 内没有任何 glint（不再沿线撒星点）；
- *       ③ 长条脉冲是整块同步的：沿长条 4 段亮相曲线高度相关（一片一起闪），且确实有起落。 */
+ *       ③ 长条脉冲是整块同步的：沿长条 4 段亮相曲线高度相关（一片一起闪），且确实有起落；
+ *       ④ 方形亮片 sprite 整块填充（内部不再只有一圈描边）。 */
 const stripPulse = await p.evaluate(async () => {
   const make = () => {
     const c = document.createElement('canvas'); c.width = c.height = 512;
@@ -977,6 +978,18 @@ const stripPulse = await p.evaluate(async () => {
   const glintOnBar = glints.filter(g => inBox(g, bar)).length;
   const glintOnDiag = glints.filter(g => inBox(g, diag)).length;
   const glintOnPatch = glints.filter(g => inBox(g, patch)).length;
+  // 方形亮片整片填充：找覆盖 patch bbox 的 patch 区域，统计 sprite 内部不透明占比
+  let patchFill = 0;
+  for (const Rg of regions) {
+    const rx0 = Rg.x, ry0 = Rg.y, rx1 = Rg.x + Rg.w, ry1 = Rg.y + Rg.h;
+    if (Rg.kind !== 'patch') continue;
+    if (rx1 < patch[0] || rx0 > patch[2] || ry1 < patch[1] || ry0 > patch[3]) continue;
+    const g = Rg.c.getContext('2d');
+    const d = g.getImageData(0, 0, Rg.c.width, Rg.c.height).data;
+    let nA = 0, n = 0;
+    for (let i = 3; i < d.length; i += 4) { n++; if (d[i] > 26) nA++; }
+    patchFill = Math.max(patchFill, nA / n);
+  }
   // 长条整片脉冲：按时间扫一遍，取长条 4 等分的"开-关"帧差曲线
   R.setAudio({bass: 0.3, mid: 0.3, high: 0.3, onset: 0.1});
   R.setShimmer(true);
@@ -1013,19 +1026,21 @@ const stripPulse = await p.evaluate(async () => {
   const peak = Math.max(...series), trough = Math.min(...series);
   return {info, glintN: glints.length, regionN: regions.length,
           regionKinds: regions.map(r => r.kind),
-          glintOnBar, glintOnDiag, glintOnPatch, minCorr, peak, trough};
+          glintOnBar, glintOnDiag, glintOnPatch, patchFill, minCorr, peak, trough};
 });
-check('shimmer-7：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
-  stripPulse.info && stripPulse.info.version === 'shimmer-7' && stripPulse.regionN >= 3 &&
+check('shimmer-8：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
+  stripPulse.info && stripPulse.info.version === 'shimmer-8' && stripPulse.regionN >= 3 &&
   stripPulse.regionKinds.indexOf('strip') >= 0 && stripPulse.regionKinds.indexOf('patch') >= 0,
   JSON.stringify({regions: stripPulse.regionN, kinds: stripPulse.regionKinds,
                   strips: stripPulse.info && stripPulse.info.lines, patches: stripPulse.info && stripPulse.info.patches}));
-check('shimmer-7：长条 / 斜线 / 亮片上不再冒星点（点状掩膜取反）',
+check('shimmer-8：长条 / 斜线 / 亮片上不再冒星点（点状掩膜取反）',
   stripPulse.glintN >= 5 && stripPulse.glintOnBar === 0 && stripPulse.glintOnDiag === 0 && stripPulse.glintOnPatch === 0,
   JSON.stringify({glints: stripPulse.glintN, onBar: stripPulse.glintOnBar, onDiag: stripPulse.glintOnDiag, onPatch: stripPulse.glintOnPatch}));
-check('shimmer-7：长条整块同步明灭（一片一起闪）',
+check('shimmer-8：长条整块同步明灭（一片一起闪）',
   stripPulse.minCorr > 0.85 && stripPulse.peak > stripPulse.trough * 2 && stripPulse.peak > 1.0,
   `minCorr=${stripPulse.minCorr.toFixed(3)} peak=${stripPulse.peak.toFixed(2)} trough=${stripPulse.trough.toFixed(2)}`);
+check('shimmer-8：片状色块整块填充（内部不再只有一圈描边）',
+  stripPulse.patchFill > 0.55, `patchFill=${stripPulse.patchFill.toFixed(3)}`);
 
 check('无页面异常', errs.length === 0, errs.join(';'));
 
