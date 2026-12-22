@@ -801,6 +801,90 @@ class UiRegression:
             return "stopped/playing folder tabs + direct actions + size kept"
         self.check("stopped playlist shows folders and direct actions", stopped_folder_view)
 
+        def dir_jump():
+            # 点“目录”应跳到当前播放曲目所在的目录（Album A）并展示该目录全部歌曲，
+            # 而不是停在之前浏览的 Album B 或专辑页；“返回目录”也回到当前曲目目录。
+            self.page.evaluate("(p) => PlayMgr.play(p, 0, {quiet: true})", self.fx["ui_track1"])
+            self.page.wait_for_timeout(700)
+            self.require(self.page.evaluate("Player.current") == self.fx["ui_track1"],
+                         "dir-jump fixture track did not open")
+            # 短测试音频几秒后会自动切下一首，先暂停，固定“当前曲目”为 Album A 的 Track One。
+            self.page.evaluate("() => { if (Player.isPlaying()) Player.toggle(); }")
+            if not self.page.locator("#pf-queue").is_visible() or \
+                    self.page.locator("#pf-q-toggle").get_attribute("aria-expanded") == "false":
+                if self.page.locator("#pf-q-toggle").get_attribute("aria-expanded") == "false":
+                    self.page.locator("#pf-q-toggle").click()
+                self.page.wait_for_timeout(250)
+            self.page.wait_for_function(
+                "() => document.querySelectorAll('#pf-queue .pf-qdir').length === 2",
+                timeout=5000)
+            # 先浏览到另一个目录 Album B，再进当前曲目的专辑页。
+            self.page.locator(f'#pf-queue .pf-qdir[data-dir="{self.fx["ui_album_b"]}"]').click()
+            self.page.wait_for_timeout(600)
+            self.require(self.page.evaluate("App.path") == self.fx["ui_album_b"],
+                         "could not browse Album B before directory jump")
+            self.page.locator('#pf-album-btn').click()
+            self.page.locator("#pf-queue .pf-album-head").wait_for(state="visible", timeout=6000)
+            self.page.wait_for_timeout(200)
+            self.page.locator('#pf-qview-label').click()
+            self.page.wait_for_function(
+                "() => document.querySelectorAll('#pf-queue .pf-q[data-path]').length === 4 && "
+                "!!document.querySelector('#pf-queue .pf-q.on')",
+                timeout=6000)
+            self.require(self.page.locator('#pf-qview-label').inner_text().strip() == "目录",
+                         "directory label missing after jump")
+            self.require(self.page.locator("#pf-queue .pf-qdir").count() == 0,
+                         "current track directory mixed with folders")
+            cur_row = self.page.evaluate(
+                "() => { const r = document.querySelector('#pf-queue .pf-q.on'); return r && r.dataset.path; }")
+            self.require(cur_row == self.fx["ui_track1"], f"current row not highlighted: {cur_row}")
+            cur_text = self.page.evaluate(
+                "() => document.querySelector('#pf-queue .pf-q.on .pf-q-name').innerText")
+            self.require("Track One" in cur_text, f"current row wrong: {cur_text}")
+            count_text = self.page.locator("#pf-qcount").inner_text()
+            self.require("Album A" in count_text and "4" in count_text,
+                         f"directory count did not jump to current track dir: {count_text}")
+            self.require(not self.page.evaluate(
+                "document.querySelector('#play-float').classList.contains('queue-collapsed')"),
+                "directory jump did not expand the queue")
+            self.require("collapsed" in (self.page.locator("#pf-sf-sec").get_attribute("class") or ""),
+                         "directory jump expanded the spectrum")
+            # 从专辑页点“返回目录 ‹”同样回到当前曲目目录（即使之前浏览的是 Album B）。
+            box = self.page.locator("#pf-queue").bounding_box()
+            self.require(box and box["width"] > 120, f"queue box: {box}")
+            y = box["y"] + min(18, box["height"] - 1)
+            self.page.mouse.move(box["x"] + 70, y)
+            self.page.mouse.down()
+            self.page.mouse.move(box["x"] + 200, y, steps=6)
+            self.page.mouse.up()
+            self.page.wait_for_timeout(600)
+            self.page.locator(f'#pf-queue .pf-qdir[data-dir="{self.fx["ui_album_b"]}"]').click()
+            self.page.wait_for_timeout(600)
+            self.require(self.page.evaluate("App.path") == self.fx["ui_album_b"],
+                         "could not browse Album B before album return")
+            self.page.locator('#pf-album-btn').click()
+            self.page.locator("#pf-queue .pf-album-head").wait_for(state="visible", timeout=6000)
+            self.page.wait_for_timeout(200)
+            self.require("collapsed" in (self.page.locator("#pf-sf-sec").get_attribute("class") or ""),
+                         "album view expanded the spectrum")
+            self.page.locator('#pf-album-btn').click()
+            self.page.wait_for_function(
+                "() => document.querySelectorAll('#pf-queue .pf-q[data-path]').length === 4 && "
+                "!!document.querySelector('#pf-queue .pf-q.on')",
+                timeout=6000)
+            self.require(self.page.locator('#pf-qview-label').inner_text().strip() == "目录",
+                         "return-to-directory label missing")
+            cur_row = self.page.evaluate(
+                "() => { const r = document.querySelector('#pf-queue .pf-q.on'); return r && r.dataset.path; }")
+            self.require(cur_row == self.fx["ui_track1"], f"return-to-directory row: {cur_row}")
+            # 恢复为下一项用例期待的“已停止 + 曲库根目录”状态。
+            self.page.evaluate("() => Player.close()")
+            self.page.wait_for_timeout(900)
+            self.require(self.page.locator("#pf-queue .pf-qdir").count() == 2,
+                         "dir-jump cleanup did not return to library roots")
+            return "directory button jumps to current track folder and lists all songs"
+        self.check("playlist directory button jumps to current track directory", dir_jump)
+
         def swipe_nav():
             if not self.page.locator("#pf-queue").is_visible():
                 self.page.locator("#pf-q-toggle").click()

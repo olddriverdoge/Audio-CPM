@@ -425,7 +425,10 @@ function createPlayPanel() {
   }
 
   function paintQueueView() {
-    if (qViewLabel) qViewLabel.textContent = queueView === 'album' ? tr('专辑详情') : tr('目录');
+    if (qViewLabel) {
+      qViewLabel.textContent = queueView === 'album' ? tr('专辑详情') : tr('目录');
+      qViewLabel.title = tr('跳到当前播放曲目所在目录');
+    }
     if (albumBtn) {
       albumBtn.textContent = queueView === 'album' ? tr('返回目录 ‹') : tr('专辑 ›');
       albumBtn.title = queueView === 'album' ? tr('返回曲库目录') : tr('查看当前曲目的专辑');
@@ -443,9 +446,36 @@ function createPlayPanel() {
     renderQueue();
   }
 
+  /* 目录入口：跳到当前播放曲目所在的曲库目录并展开列表，展示该目录的全部歌曲。
+     不沿用之前浏览过的 libPath，专辑页/别的目录里点“目录”或返回都直接定位到当前曲目目录；
+     当前曲目不在曲库（WebDAV/未播放）时按曲库根目录处理，由 loadLibraryDir 决定根层级。 */
+  function openCurrentDir() {
+    if (typeof Memo !== 'undefined') Memo.saveScroll(queueMemoKey(), qEl.scrollTop);
+    restoreAlbumOnOpen = false;
+    expandQueueForView();
+    queueView = 'browse';
+    paintQueueView();
+    loadLibraryDir(libraryStartPath());
+  }
+
   function renderQueue() {
     if (queueView === 'browse') renderBrowseQueue();
     else renderAlbumQueue();
+  }
+
+  /* 列表签名：格式必须和 paintLibraryDir / paintAlbumData 写入 dataset.sig 的一致，
+     否则 500ms 的 tick 每次都误判“内容变了”，整块列表会被反复重建（点击/滚动被打断）。 */
+  function queueSig() {
+    const cur = stripUri(Player.current || '');
+    if (queueView === 'album') {
+      const path = Player.current || '';
+      const cached = albumCacheData && albumCachePath === path;
+      return 'album|' + path + '|' + (cached ? (albumCacheData.tracks || []).length : -1) + '|' + cur;
+    }
+    if (!libData) return 'b|' + libPath + '|load|' + cur;
+    const dirs = libData.dirs || [], tracks = libData.tracks || [];
+    return libPath + '|' + dirs.length + '|' + tracks.length + '|' + cur + '|' +
+      tracks.map(t => t.path).join(',');
   }
 
   /* 收藏只显示落在曲库根目录内的项；+ 收藏当前曲库目录。 */
@@ -476,8 +506,7 @@ function createPlayPanel() {
 
   async function goParent() {
     if (queueView === 'album') {
-      setQueueView('browse');
-      if (!libData) loadLibraryDir(libPath || libraryStartPath());
+      openCurrentDir();
       return;
     }
     const parent = stripUri((libData && libData.parent) || '');
@@ -557,10 +586,7 @@ function createPlayPanel() {
     if (!active && lastActive) { libPath = ''; libData = null; libSeq++; }
     lastActive = active;
     // 目录页只看曲库目录状态；不再被文件浏览的 App.path/队列牵着走。
-    const sig = queueView === 'album'
-      ? 'a|' + stripUri(Player.current || '')
-      : 'b|' + libPath + '|' + (libData ? ((libData.dirs || []).length + ':' + (libData.tracks || []).length) : 'load') +
-        '|' + stripUri(Player.current || '');
+    const sig = queueSig();
     if (qEl.dataset.sig !== sig) { qEl.dataset.sig = sig; renderQueue(); }
     renderState();
     const playing = Player.isPlaying();
@@ -669,9 +695,8 @@ function createPlayPanel() {
     albumBtn.addEventListener('click', e => {
       e.stopPropagation();
       if (queueView === 'album') {
-        expandQueueForView();
-        setQueueView('browse');
-        if (!libData) loadLibraryDir(libPath || libraryStartPath());
+        // “返回目录”同样回到当前播放曲目所在目录，而不是之前浏览过的目录。
+        openCurrentDir();
         return;
       }
       if (!Player.current) { Utils.toast(tr('先播放一首歌再查看专辑'), 'warn'); return; }
@@ -682,10 +707,8 @@ function createPlayPanel() {
   if (qViewLabel) {
     qViewLabel.addEventListener('click', e => {
       e.stopPropagation();
-      // “目录”是专辑详情之外的基础视图；点它也从详情/声谱回到曲库目录。
-      expandQueueForView();
-      if (queueView === 'album') setQueueView('browse');
-      else renderQueue();
+      // 点“目录”：不管当前在专辑详情还是别的目录，都跳到当前播放曲目所在目录并展开列表。
+      openCurrentDir();
     });
   }
   if (qToggle) {
