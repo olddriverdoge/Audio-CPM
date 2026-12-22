@@ -937,6 +937,96 @@ check('文字保护不误伤框外（对照带几乎不变）',
   textProt.prot.ctrl > textProt.none.ctrl * 0.6,
   `无框=${textProt.none.ctrl.toFixed(2)} 有框=${textProt.prot.ctrl.toFixed(2)}`);
 
+/* shimmer-7：点状掩膜取反 + 长条/片状整片脉冲。
+ * 合成封面：一条横向霓虹长条 + 一条斜向细亮线 + 一块方形亮片 + 7 颗孤立星点。
+ * 断言：① 长条/斜线/亮片各自成区域（regions ≥ 3），星点才是光点；
+ *       ② 长条/亮片 bbox 内没有任何 glint（不再沿线撒星点）；
+ *       ③ 长条脉冲是整块同步的：沿长条 4 段亮相曲线高度相关（一片一起闪），且确实有起落。 */
+const stripPulse = await p.evaluate(async () => {
+  const make = () => {
+    const c = document.createElement('canvas'); c.width = c.height = 512;
+    const g = c.getContext('2d');
+    g.fillStyle = '#0b1018'; g.fillRect(0, 0, 512, 512);
+    g.fillStyle = '#ff6a4a'; g.fillRect(40, 120, 430, 8);          // 横向长条
+    g.strokeStyle = '#6fe3ff'; g.lineWidth = 4;
+    g.beginPath(); g.moveTo(318, 206); g.lineTo(414, 342); g.stroke();   // 斜向细亮线
+    g.fillStyle = '#ffd9a0'; g.fillRect(386, 396, 46, 36);         // 方形亮片
+    g.fillStyle = '#fff8e8';
+    const dots = [[50, 54], [170, 46], [296, 62], [466, 50], [60, 452], [232, 470], [120, 300]];
+    for (const [x, y] of dots) { g.beginPath(); g.arc(x, y, 3.2, 0, 6.284); g.fill(); }
+    return c.toDataURL('image/png');
+  };
+  const P = make();
+  const sc = {v: '1.3', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src: P, text_boxes: [], params: {shimmer: 0.62},
+      bindings: {light_x: '0', light_y: '0', relight: '0', spec_amt: '0', shadow_bass: '0',
+                 glint_high: '0', glint_onset: '0', subject_breath: '0', shimmer: '0.62',
+                 near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}]};
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas'); document.body.appendChild(cv);
+  const R = new Scene2D(cv);
+  await R.load(sc, P, {seed: 5, shimmer: true});
+  const info = Scene2D.shimmerOf(R);
+  const glints = (R.shim && R.shim.glints) || [];
+  const regions = (R.shim && R.shim.regions) || [];
+  // 归一化 bbox（512 画布）：长条 / 斜线 / 亮片
+  const bar = [40 / 512, 120 / 512, 470 / 512, 128 / 512];
+  const diag = [312 / 512, 200 / 512, 420 / 512, 348 / 512];
+  const patch = [380 / 512, 390 / 512, 438 / 512, 438 / 512];
+  const inBox = (g, b) => g.x >= b[0] && g.x <= b[2] && g.y >= b[1] && g.y <= b[3];
+  const glintOnBar = glints.filter(g => inBox(g, bar)).length;
+  const glintOnDiag = glints.filter(g => inBox(g, diag)).length;
+  const glintOnPatch = glints.filter(g => inBox(g, patch)).length;
+  // 长条整片脉冲：按时间扫一遍，取长条 4 等分的"开-关"帧差曲线
+  R.setAudio({bass: 0.3, mid: 0.3, high: 0.3, onset: 0.1});
+  R.setShimmer(true);
+  const g2 = cv.getContext('2d');
+  const W = 720, blocks = [[], [], [], []], series = [];
+  for (let t = 0; t <= 46; t += 0.5) {
+    R.setShimmer(true); R.drawAt(t);
+    const on = g2.getImageData(0, 0, W, W).data;
+    R.setShimmer(false); R.drawAt(t);
+    const off = g2.getImageData(0, 0, W, W).data;
+    let tot = 0;
+    for (let b = 0; b < 4; b++) {
+      const x0 = Math.round((bar[0] + (bar[2] - bar[0]) * b / 4) * W), x1 = Math.round((bar[0] + (bar[2] - bar[0]) * (b + 1) / 4) * W);
+      const y0 = Math.round((bar[1] - 0.012) * W), y1 = Math.round((bar[3] + 0.012) * W);
+      let s = 0, n = 0;
+      for (let y = y0; y <= y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * W + x) * 4;
+        s += Math.abs(on[i] - off[i]) + Math.abs(on[i + 1] - off[i + 1]) + Math.abs(on[i + 2] - off[i + 2]); n += 3;
+      }
+      const v = s / Math.max(1, n);
+      blocks[b].push(v); tot += v;
+    }
+    series.push(tot / 4);
+  }
+  R.setShimmer(true);
+  const corr = (a, b) => {
+    const n = a.length, ma = a.reduce((s, v) => s + v, 0) / n, mb = b.reduce((s, v) => s + v, 0) / n;
+    let sa = 0, sb = 0, sab = 0;
+    for (let i = 0; i < n; i++) { sa += (a[i] - ma) ** 2; sb += (b[i] - mb) ** 2; sab += (a[i] - ma) * (b[i] - mb); }
+    return (sa > 1e-9 && sb > 1e-9) ? sab / Math.sqrt(sa * sb) : 0;
+  };
+  let minCorr = 1;
+  for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) minCorr = Math.min(minCorr, corr(blocks[i], blocks[j]));
+  const peak = Math.max(...series), trough = Math.min(...series);
+  return {info, glintN: glints.length, regionN: regions.length,
+          regionKinds: regions.map(r => r.kind),
+          glintOnBar, glintOnDiag, glintOnPatch, minCorr, peak, trough};
+});
+check('shimmer-7：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
+  stripPulse.info && stripPulse.info.version === 'shimmer-7' && stripPulse.regionN >= 3 &&
+  stripPulse.regionKinds.indexOf('strip') >= 0 && stripPulse.regionKinds.indexOf('patch') >= 0,
+  JSON.stringify({regions: stripPulse.regionN, kinds: stripPulse.regionKinds,
+                  strips: stripPulse.info && stripPulse.info.lines, patches: stripPulse.info && stripPulse.info.patches}));
+check('shimmer-7：长条 / 斜线 / 亮片上不再冒星点（点状掩膜取反）',
+  stripPulse.glintN >= 5 && stripPulse.glintOnBar === 0 && stripPulse.glintOnDiag === 0 && stripPulse.glintOnPatch === 0,
+  JSON.stringify({glints: stripPulse.glintN, onBar: stripPulse.glintOnBar, onDiag: stripPulse.glintOnDiag, onPatch: stripPulse.glintOnPatch}));
+check('shimmer-7：长条整块同步明灭（一片一起闪）',
+  stripPulse.minCorr > 0.85 && stripPulse.peak > stripPulse.trough * 2 && stripPulse.peak > 1.0,
+  `minCorr=${stripPulse.minCorr.toFixed(3)} peak=${stripPulse.peak.toFixed(2)} trough=${stripPulse.trough.toFixed(2)}`);
+
 check('无页面异常', errs.length === 0, errs.join(';'));
 
 

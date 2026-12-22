@@ -1005,3 +1005,60 @@ dusk    ← falling && wasLoud && 距上次 > 12s
   无框 box≈0.49 / ctrl≈0.43，有框 box=0 / ctrl≈0.43。原 `.tex.jpg` 在新闸门下（第二轮起
   的缩采样结果只有 7 个点状连通块）几乎不出光点，两条带里本来就没有闪烁，测不出保护带。
 - `coverfx_test.py` 的光点漂移静态断言 `(D.dr || 0.01) * 1.9` → `* 0.65`。
+
+## 0.7.29（shimmer-7，随 0.8.4 合入主干）点状掩膜取反 + 长条 / 片状整片脉冲
+
+### 根因（shimmer-6 遗留）
+- 连通块闸门的清零逻辑是 `if (cg < 0 || !keepCls[cg]) { dot = 0; line = 0; }`，
+  只有「成片大块（cls 0）」被清零；细长亮线（cls 2）虽然归了 line，但线内像素的 `dot`
+  权重完整保留 → 光点候选 `w3 = dot[q3] · …` 仍沿长条 3×3 局部极大撒出一串 glint，
+  霓虹线、反光条上像撒了闪粉（用户反馈"长条/片状区域还在冒星点、一直没改成"）。
+- 形状判定用轴对齐 bbox（`longS >= 12 && longS >= 2.2·shortS`）：斜向霓虹边 bbox 近方，
+  被误判为 blob 整块清零，既不出光点也没有任何整片效果。
+- 柔光三层全部 `kind: 'line'`，只有全局 `0.97±0.03` 极弱呼吸，没有「单个区域整体脉冲」的机制。
+
+### 新口径（`_bakeShimmer`）
+| 类 | 判据（二阶矩：`eqLen = 2√(3λ1)`、`axisR = √(λ1/λ2)`、`eqThk = area / eqLen`，与朝向无关） | 表现 |
+|---|---|---|
+| dot | `area ≤ 48 && longS ≤ 11 && axisR ≤ 2.8 && fill ≥ 0.28` | 唯一能出 glint 的类（沿用 0.7.28 的光点幅度/节奏） |
+| strip | `eqLen ≥ 12 && eqThk ≤ 4.5 && axisR ≥ 2.4 && area ≤ 700` | 区域脉冲：整条一起明灭 |
+| patch | 其余 `10 ≤ area ≤ 2200` 的成片亮区 | 区域脉冲：整片一起明灭 |
+| drop | 其余（太小 / 太大 > 2200） | 不参与自发光 |
+
+- 点状掩膜取反：`kc !== 1 → dot[q] = 0`；`kc !== 1 && kc !== 2 → line[q] = 0`。
+  strip / patch 不再产生任何光点。
+- 区域 sprite：每个连通块按 bbox+6px 余量烘一张小 canvas，权重
+  `wr = (0.40 + 0.60·smooth(0.18,0.56,prom)) · (0.42 + 0.58·smooth(0.28,0.86,lum)) · tx`，
+  3×3 外扩 1px（外圈 ×0.55，颜色取源像素）→ `alpha = min(1, w^0.72·1.55)·0.90` →
+  `blur(2px)` + lighter 0.60 回叠。共 `SH.regions`（上限 40 块、总区域面积预算 16% 画幅）。
+- 过滤：平均 `tx < 0.45` 的区域直接跳过（避免"字的上半截在闪、下半截被护住"）；
+  重烤条件 `glints + regions < 8`。
+
+### 区域脉冲绘制（`_regionsDraw`，紧跟 `_shimmerDraw`、在 `_glintsDraw` 之前）
+- 每帧：`sw = max(0, sin(t·sp·twMul + ph))`，`sw2 = sw^2.5`；
+  `a = amt · base · (0.10 + 0.90·sw2) · hiMod · (1 + 0.16·beat) · (1 + 0.22·shock)`。
+  `sp = (0.80 + 1.30·h11) · TW_K`（周期约 11~31s），`base = strip 1.55~1.90 / patch 1.30~1.65`。
+  固定位置 `drawImage(sprite)`，不漂移、不旋转、不缩放 —— 整块像素共用同一个 alpha，
+  「一片一起闪」。`hiMod = 0.60 + 0.60·BN.high`（与 glints 同）。
+- 文字保护：`_base` 的离屏 `fg` 文字遮罩流程同样包住 `_regionsDraw`。
+
+### 实测（`Scene2D.shimmerOf`，真实 OCR 框）
+| 封面 | 版本 | glints | cand | regions | dot / strip / patch 连通块 |
+|---|---|---|---|---|---|
+| AVALON ZERO | shimmer-6 | 37 | 61 | 0 | 92 / 12 / — |
+| AVALON ZERO | shimmer-7 | 14 | 21 | 6（4 条 + 2 片） | 83 / 15 / 11（drop 5） |
+| LOTUS AWAKENINGS | shimmer-6 | 180 | 718 | 0 | 660 / 4 / — |
+| LOTUS AWAKENINGS | shimmer-7 | 180 | 613 | 19 | 641 / 7 / 25（drop 8） |
+| ELEMENTAL | shimmer-6 / 7 | 2 / 2 | 2 / 2 | 0 / 0 | 3 / 0 / 10（文字框护住） |
+
+- AVALON 水平霓虹线（y=0.616，125×4px 长条）在 shimmer-6 上贡献 20+ 个沿线星点；
+  shimmer-7 上该长条成为 1 个 strip 区域，整条脉冲峰值使高亮像素均值 136.7 → 153（+16.3 灰阶，
+  安静段），谷值 139.8；glint 全部来自 14 个真正孤立的小点。
+- 后端 `EFFECT_VER` `fx4 → fx5`；info 新增 `regions / patches / dropped / regionPixels`，
+  `version: 'shimmer-7'`，`blobs` 移除；`dist/coverfx.min.js` 83.9KB（CoverFX 0.7.29）。
+
+### 回归测试同步
+- `coverfx_scene_test.mjs` 新增 3 条 shimmer-7 用例（合成 512 封面：横向长条 + 斜向细亮线 +
+  方形亮片 + 7 颗孤立星点）：区域数 ≥ 3 且同时含 strip / patch；长条、斜线、亮片 bbox 内
+  glint 数均为 0 且星点照常出光点（glints ≥ 5）；长条 4 等分亮相曲线两两相关 > 0.85、
+  峰值 > 2× 谷值且峰值 > 1.0。
