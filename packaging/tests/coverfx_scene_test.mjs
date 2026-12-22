@@ -1048,7 +1048,7 @@ const stripPulse = await p.evaluate(async () => {
           glintOnBar, glintOnDiag, glintOnPatch, patchFill, regionOnGray, subjectOnGray, minCorr, peak, trough};
 });
 check('shimmer-12：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
-  stripPulse.info && stripPulse.info.version === 'shimmer-12' && stripPulse.regionN >= 3 &&
+  stripPulse.info && stripPulse.info.version === 'shimmer-13' && stripPulse.regionN >= 3 &&
   stripPulse.regionKinds.indexOf('strip') >= 0 && stripPulse.regionKinds.indexOf('patch') >= 0,
   JSON.stringify({regions: stripPulse.regionN, kinds: stripPulse.regionKinds,
                   strips: stripPulse.info && stripPulse.info.lines, patches: stripPulse.info && stripPulse.info.patches}));
@@ -1324,6 +1324,39 @@ check('落幕持续约 5s 后自行收干净', dusk.after6 < 0.02 && dusk.atDrop
   `drop=${dusk.atDrop} end=${dusk.after6}`);
 check('落幕过程是"起—保持—收"，不是一次性跳变', dusk.visits >= 60, 'frames=' + dusk.visits);
 check('一小时内不会因反复小起伏反复落幕（25s 冷却 + 整曲最多 2 次）', dusk.duskCount <= 2, 'n=' + dusk.duskCount);
+
+/* ---- 0.7.35：离线波形 plan 落幕——按歌曲进度查表，seek 回退不跳变 ---- */
+const plan = await p.evaluate(async () => {
+  document.querySelectorAll('canvas').forEach(c => c.remove());
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 360;
+  window.__st = 0;
+  Scene2D.setClock(() => window.__st * 1000);
+  const R = new Scene2D(cv);
+  const sc = {v: '1.7', canvas: [360, 360], tag: 'plan', pool: [],
+    layers: [{id: 'g', type: 'base', src: '/packaging/tests/.gray.jpg', text_boxes: [],
+      params: {}, bindings: {shimmer: '0', relight: '0', near_gain: '0.3', far_gain: '0.3', gust: '0', contrast: '0'}}]};
+  await R.load(sc, '/packaging/tests/.gray.jpg', {seed: 7});
+  const step = (sec) => {
+    window.__st = sec;
+    R.setTime(sec);
+    R.setAudio({bass: 0.5, mid: 0.5, high: 0.45, onset: 0.1, dt: 0.048});
+    R.drawAt(sec);
+    return +(R._duskP || 0).toFixed(3);
+  };
+  R.setPlan({duskAt: [30, 90]});
+  const before = step(29.0), at = step(30.0), peak = step(30.8), end = step(35.2);
+  const back = step(10), mid = step(60);   // seek 回退/跳到两点之外
+  R.setPlan(null); R.setTime(null);
+  const fallback = R._plan === null && R._songT === null;
+  Scene2D.setClock(null);
+  return {before, at, peak, end, back, mid, fallback};
+});
+check('离线 plan 到点提前 0.5s 起幕、峰值满幅（未到点不暗）',
+  plan.before < 0.02 && plan.at > 0.5 && plan.peak > 0.9, JSON.stringify(plan));
+check('plan 落幕 5s 包络收干净', plan.end < 0.02, 'end=' + plan.end);
+check('seek 回退/跳到两点之外不落旧幕（不跳变）', plan.back < 0.02 && plan.mid < 0.02, JSON.stringify(plan));
+check('清空 plan 后回退流式条件成立', plan.fallback === true, 'fallback=' + plan.fallback);
 
 const cross = await p.evaluate(async () => {
   document.querySelectorAll('canvas').forEach(c => c.remove());

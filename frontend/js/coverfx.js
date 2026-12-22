@@ -419,6 +419,9 @@ const CoverFx = (() => {
     st.audioTimer = setInterval(() => {
       var a = audioTap();
       if (st.renderer) st.renderer.setAudio(a);
+      if (st.renderer && typeof st.renderer.setTime === 'function') {
+        try { if (typeof Player !== 'undefined' && Player.position) st.renderer.setTime(Player.position()); } catch (_) {}
+      }
       tick++;
       if (tick === 60) report({audio: st.audioSrc || 'none', bass: Math.round(a.bass * 100),
                                mid: Math.round(a.mid * 100), high: Math.round(a.high * 100)});
@@ -462,6 +465,7 @@ const CoverFx = (() => {
       st.renderer.load(scene, scene.layers[0].src, {seed: seed, shimmer: cfg.shimmer !== false}).then(function () {
         if (token !== st.sceneToken) return;          // 已被更新的请求取代
         applyFx();
+        loadPlan(st.path);
         st.sceneTag = (scene.tag || '') + '/' + st.renderer.layers.length + 'L';
         paintScene.live = true;
         syncRun();
@@ -555,12 +559,89 @@ const CoverFx = (() => {
     finally { st.computing = false; }
   }
 
+  /* 基于整曲峰值包络离线标注"高潮 → 收尾"的落幕点（秒）。
+   * 只看相对形态（高簇 → 簇后下台阶），不依赖绝对 dB；播放期不再做流式阈值判定。
+   * 整曲最多取 2 个最显著的回落点，间距过近合并。peaks 为 0~1 峰值幅度。 */
+  function analyzeDuskPlan(peaks, durationMs) {
+    var n = (peaks || []).length;
+    if (!n || !(durationMs > 0)) return null;
+    var raw = peaks.map(function (v) { return Math.max(0, Math.min(1, Number(v) || 0)); });
+    // 3 桶移动平均，抹平瞬态毛刺
+    var sm = [];
+    for (var i = 0; i < n; i++) {
+      var s = 0, c = 0;
+      for (var k = -1; k <= 1; k++) { var j = i + k; if (j >= 0 && j < n) { s += raw[j]; c++; } }
+      sm.push(s / c);
+    }
+    var sorted = sm.slice().sort(function (a, b) { return a - b; });
+    var pct = function (q) { return sorted[Math.min(n - 1, Math.floor(q * n))]; };
+    var med = pct(0.5), hi = Math.max(pct(0.70), med * 1.35);
+    var bucketSec = durationMs / 1000 / n;
+    // 找高簇：连续 >= hi 的桶；一旦跌破 hi 立即断簇（副歌间的安静段不再被并进高潮簇）
+    var clusters = [], i = 0;
+    while (i < n) {
+      if (sm[i] >= hi) {
+        var j = i, pk = sm[i], pkIdx = i;
+        while (j < n && sm[j] >= hi) {
+          if (sm[j] > pk) { pk = sm[j]; pkIdx = j; }
+          j++;
+        }
+        clusters.push({start: i, end: j - 1, pk: pk, pkIdx: pkIdx});
+        i = j;
+      } else i++;
+    }
+    var totalSec = durationMs / 1000, pts = [];
+    clusters.forEach(function (cl) {
+      // 回落点：峰值之后、簇尾再放宽 2 桶内，包络下台阶到 ≤ 峰值 62% 的位置
+      var fall = -1;
+      var last = Math.min(n - 1, cl.end + 2);
+      for (var k = cl.pkIdx + 1; k <= last; k++) {
+        if (sm[k] <= cl.pk * 0.62) { fall = k; break; }
+      }
+      if (fall < 0) fall = cl.end;
+      var sec = fall * bucketSec;
+      pts.push({sec: sec, score: cl.pk});
+    });
+    // 剔除开头铺陈与结尾收束段
+    pts = pts.filter(function (p) { return p.sec > 6 && p.sec < totalSec - 8; });
+    // 显著度排序取前 2，相邻过近合并
+    pts.sort(function (a, b) { return b.score - a.score; });
+    var picked = [];
+    pts.forEach(function (p) {
+      if (picked.length >= 2) return;
+      if (picked.some(function (q) { return Math.abs(q.sec - p.sec) < 8; })) return;
+      picked.push(p);
+    });
+    picked.sort(function (a, b) { return a.sec - b.sec; });
+    if (!picked.length) return null;
+    return { duskAt: picked.map(function (p) { return Math.round(p.sec * 10) / 10; }), durationMs: durationMs };
+  }
+
+  /* 拉整曲波形（后端已有内存/磁盘双缓存），离线算好落幕点交给渲染器；
+   * 波形解码失败或拿不到进度时，渲染器自动回退流式判定。 */
+  async function loadPlan(path) {
+    var plan = null;
+    try {
+      if (path && typeof Api !== 'undefined' && Api.waveform) {
+        var d = await Api.waveform(path, 160);
+        if (d && d.peaks && d.durationMs > 0) plan = analyzeDuskPlan(d.peaks, d.durationMs);
+      }
+    } catch (_) { plan = null; }
+    if (st.path !== path) return;   // 等待期间已切到别的曲，旧结果作废
+    if (st.renderer && typeof st.renderer.setPlan === 'function') {
+      try { st.renderer.setPlan(plan); } catch (_) {}
+    }
+  }
+
   /* ---------- 对外：切歌 ---------- */
   /* 命中缓存立刻出；没有缓存就当场算（本来 60s 预计算只是省电，用户已明确要"打开即有"）。
      预算失败也不阻塞播放：paint 会回落静态封面。 */
   async function setTrack(path, album) {
     if (st.renderer && typeof st.renderer.resetEnv === 'function') {
       try { st.renderer.resetEnv(); } catch (_) {}
+    }
+    if (st.renderer && typeof st.renderer.setPlan === 'function') {
+      try { st.renderer.setPlan(null); } catch (_) {}
     }
     st.path = path || '';
     st.album = album || '';

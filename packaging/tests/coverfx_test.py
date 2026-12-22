@@ -300,6 +300,11 @@ try:
           'B.spot' in scn and 'createRadialGradient(sx * W, sy * H' in scn)
     jc('落幕时近景提亮、远景压暗',
           'nearG *= (1 + 0.70 * dusk)' in scn and 'farG *= (1 - 0.60 * dusk)' in scn)
+    # 0.7.35：离线波形 plan——setPlan 注入落幕点、setTime 注入歌曲进度，按进度查表触发
+    jc('离线 plan：setPlan/setTime 注入落幕点与歌曲进度',
+          'Scene2D.prototype.setPlan' in scn and 'Scene2D.prototype.setTime' in scn and 'plan.duskAt' in scn)
+    jc('plan 按歌曲进度查表、提前 0.5s 起幕',
+          'LEAD = 0.5' in scn and 'pts[pj] - LEAD' in scn and 'this._songT' in scn)
     jc('元素按深度分两趟画（远景可被遮挡）',
           "pass === 'far'" in scn and "pass === 'near'" in scn and "'destination-out'" in scn)
     # 0.7.25：深度不再用 rand+sin 那套（均值压在前景分界线上，看着全都浮在表面），
