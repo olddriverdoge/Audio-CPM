@@ -290,8 +290,10 @@ try:
     jc('微光层走 glow 通道',
           "D.glow === undefined ? D.amt : D.glow" in scn)
     # 0.7.24：高潮→低谷的"剧场落幕" + 元素跨层遮挡
-    jc('落幕由"峰值掉 8dB"触发（不是拍点）',
-          'this._dpk - dt * 0.4' in scn and '(dpk - lvlDb) >= 8.0' in scn)
+    # 0.7.34：收紧口径——先进过高潮段（段落响度高水位），再相对近期峰值骤降 ≥14dB；
+    # 高水位快遗忘（1.2dB/s），25s 冷却、整曲最多 2 次；seek/切歌暖机窗内不触发。
+    jc('落幕由"先响过 + 峰值骤降 ≥14dB"触发（不是拍点）',
+          'this._dpk - dt * 1.2' in scn and '(dpk - lvlDb) >= 14.0' in scn and '_dpkLoud' in scn)
     jc('落幕持续 5s，0.8s 起幕、最后 2s 收幕',
           'if (dsince < 5)' in scn and 'dsince / 0.8' in scn and '1 - (dsince - 3) / 2' in scn)
     jc('落幕用近景质心做聚光灯（不是整幅压暗）',
