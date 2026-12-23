@@ -278,9 +278,13 @@ try:
     check('OCR 文字保护带基准 0.042、字多时下限 0.32（不把封面保护到没效果）',
           'var pad = 0.042 * pm' in scn and 'Math.max(0.32, Math.min(1, 1 - cov / 0.55))' in scn)
     jc('光点光晕半径减半（1.6 → 0.8）',
-          'D.r * base * 0.8 * sMul' in scn)
-    jc('光点漂移保留、闪幅放大（单点灵动但面积小；0.7.28 漂移收敛到 0.65 倍）',
-          '(D.dr || 0.01) * 0.65' in scn and '(0.06 + 0.94 * tw2)' in scn)
+          'GF.r * base * 0.8 * sMul' in scn)
+    jc('光点固定落在原图光源像素上（无 dr 漂移、无 shock 外推）',
+          'D.dr' not in scn and 'D.sp * spMul' not in scn and 'GF.x * W - size' in scn and '(0.06 + 0.94 * tw2)' in scn)
+    jc('shimmer-14：点光源成色闸门 + 全员参与按瞬时亮度限流（不再按 stride 固定抽子集）',
+          'pMaxC < 0.40' in scn and 'contrast < 0.45' in scn and 'contrast < 0.46' in scn
+          and 'sel.sort(function (m, n) { return aa[n] - aa[m]; })' in scn
+          and 'stride' not in scn and "version: 'shimmer-14'" in scn)
 
     # 0.7.23：整体光晕与光点分成两条通道
     jc('整体光晕不吃拍点（低频呼吸 0.07）',

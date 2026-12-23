@@ -566,11 +566,13 @@ const CoverFx = (() => {
     var n = (peaks || []).length;
     if (!n || !(durationMs > 0)) return null;
     var raw = peaks.map(function (v) { return Math.max(0, Math.min(1, Number(v) || 0)); });
-    // 3 桶移动平均，抹平瞬态毛刺
+    // 移动平均抹平瞬态毛刺；平滑窗口按时长比例随桶数缩放，
+    // 桶数翻倍后窗口不缩成 1.5 桶，否则鼓点瞬态毛刺会被保留下来。
+    var half = Math.max(1, Math.round(1.5 * n / 160));
     var sm = [];
     for (var i = 0; i < n; i++) {
       var s = 0, c = 0;
-      for (var k = -1; k <= 1; k++) { var j = i + k; if (j >= 0 && j < n) { s += raw[j]; c++; } }
+      for (var k = -half; k <= half; k++) { var j = i + k; if (j >= 0 && j < n) { s += raw[j]; c++; } }
       sm.push(s / c);
     }
     var sorted = sm.slice().sort(function (a, b) { return a - b; });
@@ -623,7 +625,7 @@ const CoverFx = (() => {
     var plan = null;
     try {
       if (path && typeof Api !== 'undefined' && Api.waveform) {
-        var d = await Api.waveform(path, 160);
+        var d = await Api.waveform(path, 320);
         if (d && d.peaks && d.durationMs > 0) plan = analyzeDuskPlan(d.peaks, d.durationMs);
       }
     } catch (_) { plan = null; }

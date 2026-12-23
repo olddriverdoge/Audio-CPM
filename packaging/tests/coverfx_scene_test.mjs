@@ -562,14 +562,16 @@ check('微光层：三层羽化 + 抽出点状高光', shim.info && shim.info.la
 // 0.7.23 起光晕的明暗呼吸压到 ±7%（大面积柔光一抖就"发白在闪"），
 // 整帧差值必然比 0.7.22 低——这里守的是"还在动"，不是"动得猛"。
 // 0.8.1 又把闪烁频率降到 1/4（周期 ×4），11s 观察窗内的差值约 0.38，阈值同比例收到 0.25。
-check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.25, 'diff=' + shim.moving.toFixed(2));
+// shimmer-14 光点固定在原图光源像素上（去掉 dr 漂移 / shock 外推），帧差只剩脉冲明灭，
+// 11s 窗口的差值约 0.23，阈值同步收到 0.15（守"还在动"，不再靠漂移撑帧差）。
+check('微光层：只有光场关掉、没有元素时画面自己也在变', shim.moving > 0.15, 'diff=' + shim.moving.toFixed(2));
 check('微光层：响段比安静段更动（光点随拍点跳）', shim.loud > shim.moving * 1.25,
   'loud=' + shim.loud.toFixed(2) + ' moving=' + shim.moving.toFixed(2));
 check('微光层：节奏被抬起时动静明显更大（由音频支配，不由滑杆）',
   shim.loud > shim.moving * 1.25, `quiet=${shim.moving.toFixed(2)} loud=${shim.loud.toFixed(2)}`);
 check('微光层：关掉后两帧完全一致（光场为 0 时确实静止）', shim.frozen < 0.05,
   `off=${shim.frozen.toFixed(3)} on=${shim.moving.toFixed(2)}`);
-check('微光层：再打开能恢复运动', shim.back > 0.8, 'diff=' + shim.back.toFixed(2));
+check('微光层：再打开能恢复运动', shim.back > 0.30, 'diff=' + shim.back.toFixed(2));
 
 /* 自发光跟随节奏（0.7.10）：拍点/变化率抬亮度与闪烁；关掉 shimAuto 回到手调值 */
 const auto = await p.evaluate(async () => {
@@ -583,6 +585,13 @@ const auto = await p.evaluate(async () => {
       rg.addColorStop(0, ['#ffcf6a', '#ff8fb0', '#6fe3ff'][i % 3]);
       rg.addColorStop(1, 'rgba(0,0,0,0)');
       g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
+    }
+    // shimmer-14 点光源成色闸门只认真孤立亮点：纯柔焦散景的边缘碎点会被淘汰，
+    // 这里补一组真星点（和上面微光用例同一张底），保证"响段更亮"检验的是光点通道。
+    g.fillStyle = '#fff8e8';
+    for (let i = 0; i < 28; i++) {
+      const x = 22 + (i % 7) * 75, y = 18 + Math.floor(i / 7) * 110;
+      g.beginPath(); g.arc(x, y, 2.8, 0, 6.284); g.fill();
     }
     return c.toDataURL('image/jpeg', 0.92);
   };
@@ -1048,7 +1057,7 @@ const stripPulse = await p.evaluate(async () => {
           glintOnBar, glintOnDiag, glintOnPatch, patchFill, regionOnGray, subjectOnGray, minCorr, peak, trough};
 });
 check('shimmer-12：长条 / 斜线 / 亮片各自成为区域（不再只认轴对齐）',
-  stripPulse.info && stripPulse.info.version === 'shimmer-13' && stripPulse.regionN >= 3 &&
+  stripPulse.info && stripPulse.info.version === 'shimmer-14' && stripPulse.regionN >= 3 &&
   stripPulse.regionKinds.indexOf('strip') >= 0 && stripPulse.regionKinds.indexOf('patch') >= 0,
   JSON.stringify({regions: stripPulse.regionN, kinds: stripPulse.regionKinds,
                   strips: stripPulse.info && stripPulse.info.lines, patches: stripPulse.info && stripPulse.info.patches}));
@@ -1065,6 +1074,90 @@ check('shimmer-12：中性灰背板不形成区域（不出矩形白框）',
 check('shimmer-12：主体掩膜不覆盖中性灰背板（退潮补光不落背板）',
   stripPulse.subjectOnGray >= 0 && stripPulse.subjectOnGray < 0.30,
   `subjectOnGray=${stripPulse.subjectOnGray === -1 ? 'n/a' : stripPulse.subjectOnGray.toFixed(3)}`);
+
+
+/* shimmer-14：无点光源封面不出光点 / 文字碎片区；闪烁全员参与、只限同时亮起数量
+ *  ① 青绿云雾纹理底 + 密集碎亮点 + 橙红渐变银边字块（模拟 STRATUS 封面）：没有任何真灯光，
+ *    旧口径（PROM≥0.18）会抽出上百个碎点，现在点光源成色闸门应全部淘汰（glints=0, regions=0）。
+ *  ② 40 颗孤立星点 + 手调密度 0.25：每帧最多画 keep=10 个，但跑 120s 后 40 个点全部亮过
+ *    （谁在亮按瞬时脉冲轮换，不是固定 stride 子集）。 */
+const shim14 = await p.evaluate(async () => {
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const mkSc = (src) => ({v: '1.3', canvas: [720, 720], tag: 'test', pool: [],
+    layers: [{id: 'g', type: 'base', src, text_boxes: [], params: {shimmer: 0.62},
+      bindings: {light_x: '0', light_y: '0', relight: '0', spec_amt: '0', shadow_bass: '0',
+                 glint_high: '0', glint_onset: '0', subject_breath: '0', shimmer: '0.62',
+                 near_gain: '0', far_gain: '0', gust: '0', contrast: '0'}}]});
+  // ① 无点光源的纹理封面
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const g = c.getContext('2d');
+  const bg = g.createLinearGradient(0, 0, 512, 512);
+  bg.addColorStop(0, '#0b2e30'); bg.addColorStop(0.5, '#1a6f70'); bg.addColorStop(1, '#0d3f42');
+  g.fillStyle = bg; g.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 18; i++) {
+    const x = rnd() * 512, y = rnd() * 512, r = 40 + rnd() * 70;
+    const rg = g.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, 'rgba(150,230,225,' + (0.25 + rnd() * 0.3).toFixed(2) + ')');
+    rg.addColorStop(1, 'rgba(150,230,225,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
+  }
+  for (let i = 0; i < 2600; i++) {
+    const x = rnd() * 512, y = rnd() * 512, r = 0.8 + rnd() * 1.4;
+    g.fillStyle = 'rgba(235,250,245,' + (0.12 + rnd() * 0.26).toFixed(2) + ')';
+    g.beginPath(); g.arc(x, y, r, 0, 6.284); g.fill();
+  }
+  for (const [x, y, w, h] of [[36, 150, 130, 110], [160, 148, 100, 112], [276, 152, 110, 110], [402, 150, 96, 112]]) {
+    const lg = g.createLinearGradient(x, y, x, y + h);
+    lg.addColorStop(0, '#ff5a20'); lg.addColorStop(0.55, '#d63a10'); lg.addColorStop(1, '#5a1608');
+    g.fillStyle = lg; g.fillRect(x, y, w, h);
+    g.strokeStyle = '#d9d9d9'; g.lineWidth = 7; g.strokeRect(x, y, w, h);
+  }
+  const P = c.toDataURL('image/png');
+  document.querySelectorAll('canvas').forEach(cv => cv.remove());
+  let cv = document.createElement('canvas'); document.body.appendChild(cv);
+  let R = new Scene2D(cv);
+  await R.load(mkSc(P), P, {seed: 5, shimmer: true});
+  const inf = Scene2D.shimmerOf(R);
+  const noLight = inf ? {glints: inf.glints, regions: inf.regions, dots: inf.dots, dropped: inf.dropped} : null;
+
+  // ② 40 颗孤立星点：全员可闪，同时亮起数量受限
+  const c2 = document.createElement('canvas'); c2.width = c2.height = 512;
+  const g2 = c2.getContext('2d');
+  g2.fillStyle = '#0b1018'; g2.fillRect(0, 0, 512, 512);
+  g2.fillStyle = '#fff8e8';
+  for (let i = 0; i < 40; i++) {
+    const x = 30 + (i % 8) * 60, y = 30 + Math.floor(i / 8) * 90;
+    g2.beginPath(); g2.arc(x, y, 3.2, 0, 6.284); g2.fill();
+  }
+  const P2 = c2.toDataURL('image/png');
+  document.querySelectorAll('canvas').forEach(cv2 => cv2.remove());
+  cv = document.createElement('canvas'); document.body.appendChild(cv);
+  R = new Scene2D(cv);
+  await R.load(mkSc(P2), P2, {seed: 5, shimmer: true});
+  R.setFx({shimAuto: false});
+  R.shimP = {amt: 1, speed: 1, size: 1, density: 0.25, twinkle: 1};
+  R.setAudio({bass: 0.2, mid: 0.2, high: 0.2, onset: 0});
+  const G = (R.shim && R.shim.glints) || [];
+  const keep = Math.max(1, Math.min(G.length, Math.round(G.length * 0.25)));
+  const uni = new Set();
+  let maxDrawn = 0;
+  for (let t = 0; t <= 120; t += 2) {
+    R.drawAt(t);
+    const sel = R._glSel || [];
+    const nd = Math.min(keep, sel.length);
+    maxDrawn = Math.max(maxDrawn, nd);
+    for (let k = 0; k < nd; k++) uni.add(sel[k]);
+  }
+  return {noLight, rot: {G: G.length, keep, union: uni.size, maxDrawn}};
+});
+check('shimmer-14：无点光源的纹理封面不出光点、不出文字碎片区',
+  !!shim14.noLight && shim14.noLight.glints === 0 && shim14.noLight.regions === 0 && shim14.noLight.dots === 0,
+  JSON.stringify(shim14.noLight));
+check('shimmer-14：40 个光点全员都有机会闪，同时亮起数量不超过上限',
+  shim14.rot.G >= 30 && shim14.rot.maxDrawn <= shim14.rot.keep &&
+  shim14.rot.union === shim14.rot.G,
+  JSON.stringify(shim14.rot));
 
 check('无页面异常', errs.length === 0, errs.join(';'));
 
