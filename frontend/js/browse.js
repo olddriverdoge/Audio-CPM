@@ -262,10 +262,57 @@ function createBrowseView(cfg) {
     if (e.target.closest('input, textarea')) return;
     e.preventDefault();
   });
+  /* 选择模式下的一行（文件或文件夹）：返回可切换的 path；“.. 上级目录”返回 ''。 */
+  function rowSelInfo(row) {
+    if (!row) return {path: '', up: ''};
+    if (row.dataset.path) return {path: row.dataset.path, up: ''};
+    const dp = row.dataset.dirPath || '';
+    if (!dp) return {path: '', up: ''};
+    if (st.dirs.some(d => d.path === dp)) return {path: dp, up: ''};
+    return {path: '', up: dp};
+  }
+  function toggleRowSel(row) {
+    const info = rowSelInfo(row);
+    if (!info.path) return false;
+    const on = !st.sel.has(info.path);
+    if (on) st.sel.add(info.path); else st.sel.delete(info.path);
+    row.classList.toggle('sel', on);
+    const cb = row.querySelector('input.chk');
+    if (cb) cb.checked = on;
+    if (st.sel.size === 0) {
+      st.selMode = false;
+      el.classList.remove('sel-mode');
+    }
+    notifySel();
+    return true;
+  }
+  function exitSelMode() {
+    st.sel.clear();
+    st.selMode = false;
+    render();
+  }
+
   el.addEventListener('click', e => {
     if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); return; }
     const t = e.target;
     if (t.tagName === 'INPUT') return;
+    /* 选择模式：点文件/文件夹只切换选中，不打开目录、不播放、不弹预览；
+       点空白处退出选择模式。表头（排序/列宽/全选）保持原行为。 */
+    if (st.selMode && !t.closest('.item.head, .col-edit')) {
+      const row = t.closest('.item.file[data-path], .item.dir[data-dir-path], .tile[data-path], .tile[data-dir-path]');
+      if (row) {
+        e.preventDefault();
+        e.stopPropagation();
+        const info = rowSelInfo(row);
+        if (info.path) { toggleRowSel(row); return; }
+        if (info.up && cfg.onOpenDir) { cfg.onOpenDir(info.up); return; }
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      exitSelMode();
+      return;
+    }
     const ce = t.closest('.col-edit');
     if (ce) { e.preventDefault(); if (cfg.columns && cfg.columns.open) cfg.columns.open(); return; }
     const actEl = t.closest('[data-act]');
@@ -452,6 +499,8 @@ function createBrowseView(cfg) {
     const filePath = row.dataset.path || '';
     const dirPath = row.dataset.dirPath || '';
     if (!filePath && !dirPath) return;
+    /* “.. 上级目录”只是导航行，不能长按选中 */
+    if (!filePath && dirPath && !st.dirs.some(d => d.path === dirPath)) return;
     if (e.target.closest('input, button')) return;
     pressPt = {x: e.clientX, y: e.clientY};
     pressPath = filePath || dirPath;
@@ -462,6 +511,8 @@ function createBrowseView(cfg) {
       suppressClick = true;
       setTimeout(() => { suppressClick = false; }, 700);
       try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) {}
+      /* 已经在选择模式里：长按只防误触打开，不改选中状态 */
+      if (st.selMode) return;
       enterSelMode(pressPath);
     }, 500);
   });
@@ -480,6 +531,11 @@ function createBrowseView(cfg) {
     if (cb.checked) st.sel.add(p); else st.sel.delete(p);
     const row = cb.closest('.item, .tile');
     if (row) row.classList.toggle('sel', cb.checked);
+    /* 取消掉最后一个选中项 → 自动退出选择模式（收起复选框） */
+    if (st.sel.size === 0 && st.selMode) {
+      st.selMode = false;
+      el.classList.remove('sel-mode');
+    }
     notifySel();
   });
 
@@ -520,6 +576,7 @@ function createBrowseView(cfg) {
     clearSelection() { st.sel.clear(); st.selMode = false; render(); },
     deleteSelected,
     setSelMode(v) { st.selMode = !!v; render(); },
+    toggleSelMode() { if (st.selMode) exitSelMode(); else enterSelMode(''); },
     // 播放只触发重绘（补波形），绝不改动选择
     onExternalPlayed(path) {
       if (!st.files.some(f => f.path === path)) return;

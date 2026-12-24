@@ -22,6 +22,44 @@ const App = (() => {
   }
   function updateSelInfo() { paintSel(); }
 
+  /* ---- 播放管理显示模式 ----
+     底部·简约纯标题 / 底部·波形图 / 展开窗口组件（工作台内 play-float）/ 全局浮窗。
+     float 是现有原生系统悬浮窗，不写入持久化（下次打开回到窗口组件）。 */
+  const PLAY_VIEW_KEY = 'ac3_play_view_mode';
+  function playViewMode() {
+    const v = Store.get(PLAY_VIEW_KEY, 'window');
+    return (v === 'bar-title' || v === 'bar-wave') ? v : 'window';
+  }
+  function applyPlayViewClasses(mode) {
+    const m = (mode === 'bar-title' || mode === 'bar-wave') ? mode : 'window';
+    try {
+      document.body.classList.toggle('play-view-window', m === 'window');
+      document.body.classList.toggle('play-view-bar-title', m === 'bar-title');
+      document.body.classList.toggle('play-view-bar-wave', m === 'bar-wave');
+    } catch (_) {}
+    try { if (typeof Player !== 'undefined' && Player.syncBar) Player.syncBar(); } catch (_) {}
+    try { document.dispatchEvent(new CustomEvent('ac2:playview', {detail: {mode: m}})); } catch (_) {}
+  }
+  function setPlayViewMode(mode) {
+    if (mode === 'float') {
+      if (typeof FloatMode === 'undefined' || !FloatMode.start) {
+        Utils.toast('仅 Android App 支持全局浮窗', 'warn');
+        return false;
+      }
+      return !!FloatMode.start();
+    }
+    if (mode !== 'bar-title' && mode !== 'bar-wave' && mode !== 'window') mode = 'window';
+    Store.set(PLAY_VIEW_KEY, mode);
+    applyPlayViewClasses(mode);
+    if (mode === 'window') {
+      openModule('play');
+    } else if (openModules().indexOf('play') >= 0) {
+      toggleModule('play');
+    }
+    try { if (typeof Player !== 'undefined' && Player.syncBar) Player.syncBar(); } catch (_) {}
+    return true;
+  }
+
   /* 路径面包屑：点某一段跳到该级；长按整行弹输入框编辑路径 */
   function editPath(box) {
     const cur = box.dataset.path || '/';
@@ -1254,7 +1292,7 @@ const App = (() => {
     activateTreeRoot(treeActive).catch(() => {});
     updateSelInfo();
     Player.paintRows();
-    Player.syncBar();
+    applyPlayViewClasses();
 
     /* 熄屏回来只做轻刷新 */
     let _resumeAt = 0;
@@ -1337,6 +1375,7 @@ const App = (() => {
     }, hifiQueue, toggleModule,
     back, canBack,
     get path() { return currentPath; },
+    playViewMode, setPlayViewMode, applyPlayViewClasses,
     selection: () => (bv ? bv.selected() : []),
     currentParent: () => currentParent,
     directories: () => (bv ? bv.dirs() : []),

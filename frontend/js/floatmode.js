@@ -27,21 +27,22 @@ const FloatMode = (() => {
     const n = native();
     if (!n || typeof n.floatPlayStart !== 'function') {
       Utils.toast(t('仅 Android App 支持全局浮窗'), 'warn');
-      return;
+      return false;
     }
     const r = parse(n.floatPlayStart());
     if (r.need_permission) {
       Utils.toast(t('请在系统设置里允许“显示在其他应用上层”'), 'warn');
-      return;
+      return false;
     }
     if (!r.ok) {
       Utils.toast(r.error ? String(r.error) : t('浮窗启动失败'), 'err');
-      return;
+      return false;
     }
     handoff = true;
     try { if (typeof App !== 'undefined' && App.freezeForFloat) App.freezeForFloat(); } catch (_) {}
     Utils.toast(t('播放管理已作为全局浮窗启动'));
     refreshSettings();
+    return true;
   }
 
   function stop() {

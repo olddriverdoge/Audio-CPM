@@ -85,6 +85,7 @@ const Player = (() => {
     setCover(p);
     setWave(p);
     paintRows();
+    try { syncBar(); } catch (_) {}
     try { if (typeof App !== 'undefined' && App.onPlayed) App.onPlayed(p, {quiet: !!window.__AC2_FLOAT_MODE}); } catch (_) {}
   }
 
@@ -266,11 +267,23 @@ const Player = (() => {
     try { return !!(typeof App !== 'undefined' && App.isGridView && App.isGridView()); }
     catch (_) { return false; }
   }
-  // 底部播放条已剔除：播放控制统一收在「播放管理」浮窗，避免工作台最底部
-  // 再出现一条波形进度。保留 DOM 引用只为兼容旧调用，不再显示。
+  // 底部播放条按「播放管理 → 显示模式」决定是否出现：
+  // bar-title = 底部简约纯标题；bar-wave = 底部波形图；window = 只在展开窗口组件里显示。
+  function playViewMode() {
+    try { return (typeof App !== 'undefined' && App.playViewMode) ? App.playViewMode() : 'window'; }
+    catch (_) { return 'window'; }
+  }
   function syncBar() {
-    bar.classList.add('hidden');
-    document.body.classList.remove('has-player');
+    const mode = playViewMode();
+    const isBar = (mode === 'bar-title' || mode === 'bar-wave') && !!cur && !window.__AC2_FLOAT_MODE;
+    bar.classList.toggle('hidden', !isBar);
+    bar.classList.toggle('mini-title', mode === 'bar-title');
+    document.body.classList.toggle('has-player', isBar);
+    const vm = document.getElementById('pb-view-mode');
+    if (vm) {
+      vm.textContent = mode === 'bar-title' ? '波形' : '纯标题';
+      vm.title = mode === 'bar-title' ? '切换到波形图模式' : '切换到简约纯标题模式';
+    }
   }
   async function setWave(path) {
     curWave = '';
@@ -325,8 +338,7 @@ const Player = (() => {
     waveHi.removeAttribute('src');
     setPct(0);
     paintRows();
-    bar.classList.add('hidden');
-    document.body.classList.remove('has-player');
+    syncBar();
     titleEl.textContent = '未在播放';
     if (metaEl) { metaEl.textContent = ''; metaEl.title = ''; }
     curInfo = null;
@@ -646,6 +658,17 @@ const Player = (() => {
   btnToggle.addEventListener('click', toggle);
   document.getElementById('pb-ext').addEventListener('click', external);
   document.getElementById('pb-close').addEventListener('click', close);
+  const pbViewMode = document.getElementById('pb-view-mode');
+  if (pbViewMode) pbViewMode.addEventListener('click', () => {
+    const curMode = playViewMode();
+    const next = curMode === 'bar-title' ? 'bar-wave' : 'bar-title';
+    try { if (typeof App !== 'undefined' && App.setPlayViewMode) App.setPlayViewMode(next); } catch (_) {}
+  });
+  const pbExpand = document.getElementById('pb-expand');
+  if (pbExpand) pbExpand.addEventListener('click', () => {
+    // 展开窗口组件：回到工作台 inner 的播放管理浮窗
+    try { if (typeof App !== 'undefined' && App.setPlayViewMode) App.setPlayViewMode('window'); } catch (_) {}
+  });
 
   // 行内点击（含播放行按横向比例跳转）统一由 BrowseView.onRowClick → App.playRowClick 处理
 

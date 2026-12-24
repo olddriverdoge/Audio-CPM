@@ -651,6 +651,7 @@ class UiRegression:
         self.click_scene("builtin-listen")
         self.page.locator("#fw-browse").wait_for(state="visible", timeout=5000)
         self.page.evaluate("(p) => App.browse(p)", self.fx["ui_album_a"])
+        self.raise_browse()
         self.wait_file(self.fx["ui_track2"]).locator('.name').click()
         self.page.wait_for_timeout(350)
         self.require(self.page.evaluate("Player.current") == self.fx["ui_track2"], "track2 not playing")
@@ -1272,6 +1273,56 @@ class UiRegression:
             return self.page.locator("#sel-info").inner_text()
         self.check("checkbox selects file and reveals tools", select_row, "selection")
 
+        def sel_mode_toggle_only():
+            # 长按进入选择态后：点文件夹/文件只切换选中，不进入目录、不播放；
+            # 取消到 0 项自动退出选择态；工具栏按钮间距要留得够开。
+            self.page.wait_for_timeout(850)   # 等长按后的 suppressClick 窗口过去
+            gap_sel = self.page.evaluate("() => parseFloat(getComputedStyle(document.querySelector('#sel-tools')).gap)")
+            gap_mv = self.page.evaluate("() => parseFloat(getComputedStyle(document.querySelector('.mv-bar')).gap)")
+            self.require(gap_sel >= 9 and gap_mv >= 9, f"toolbar gaps too tight: sel={gap_sel} mv={gap_mv}")
+            self.page.evaluate("(p) => App.browse(p)", self.fx["ui_root"])
+            self.page.wait_for_timeout(600)
+            self.raise_browse()
+            a = self.page.locator(f'#view1 .item.dir[data-dir-path="{self.fx["ui_album_a"]}"]')
+            b = self.page.locator(f'#view1 .item.dir[data-dir-path="{self.fx["ui_album_b"]}"]')
+            b.wait_for(state="visible", timeout=6000)
+            a.click(position={"x": 40, "y": 15}, delay=650)     # 长按文件夹 → 选择态 + 选中
+            self.page.locator("#sel-tools").wait_for(state="visible", timeout=3000)
+            self.page.wait_for_timeout(800)
+            cur0 = self.page.evaluate("() => App.path")
+            n0 = self.page.evaluate("() => App.selection().length")
+            self.require(n0 == 1 and cur0 == self.fx["ui_root"], f"long-press folder selection failed: n={n0} path={cur0}")
+            b.click(position={"x": 40, "y": 15})                 # 选择态点另一文件夹 → 多选，不进入
+            self.page.wait_for_timeout(350)
+            n1 = self.page.evaluate("() => App.selection().length")
+            self.require(n1 == 2 and self.page.evaluate("() => App.path") == cur0,
+                         f"click folder in sel-mode navigated or did not toggle: n={n1} path={self.page.evaluate('() => App.path')}")
+            b.click(position={"x": 40, "y": 15})                 # 再点一次取消
+            self.page.wait_for_timeout(300)
+            n2 = self.page.evaluate("() => App.selection().length")
+            self.require(n2 == 1, f"second click did not deselect: n={n2}")
+            # 回到 Trash 长按文件，再点文件本身取消 → 退出选择态，不触发播放
+            self.page.evaluate("(p) => App.browse(p)", self.fx["ui_trash"])
+            self.page.wait_for_timeout(600)
+            self.raise_browse()
+            target = self.page.locator(f'#view1 .item.file[data-path="{self.fx["ui_delete_me"]}"]')
+            target.wait_for(state="visible", timeout=5000)
+            cur_before = self.page.evaluate("() => Player.current")
+            target.click(position={"x": 4, "y": 15}, delay=650)
+            self.page.wait_for_timeout(850)
+            self.require(self.page.evaluate("() => App.selection().length") == 1, "file long-press did not select")
+            target.click(position={"x": 80, "y": 15})             # 选择态点文件 → 只取消选中
+            self.page.wait_for_timeout(350)
+            self.require(self.page.evaluate("() => App.selection().length") == 0, "click file did not deselect")
+            self.require(self.page.evaluate("() => Player.current") == cur_before, "click in sel-mode started playback")
+            self.require(not self.page.locator("#sel-tools").is_visible(), "sel tools still visible at 0 selected")
+            # 重新长按选中，供后续删除用例使用
+            target.click(position={"x": 4, "y": 15}, delay=650)
+            self.page.wait_for_timeout(850)
+            self.require(self.page.evaluate("() => App.selection().length") == 1, "re-select failed")
+            return "folder/file clicks toggle only; 0 items exits sel-mode; gaps ok"
+        self.check("selection mode click toggles only (no open/play)", sel_mode_toggle_only, "selection")
+
         def delete():
             self.page.once("dialog", lambda d: d.accept())
             self.page.locator("#btn-del").click()
@@ -1283,6 +1334,76 @@ class UiRegression:
             self.shot("deleted")
             return "disk and DOM removed"
         self.check("delete selected file with confirmation", delete, "deleted")
+
+    def test_play_view_modes_and_immersion(self):
+        self.click_scene("builtin-listen")
+        self.page.locator("#fw-browse").wait_for(state="visible", timeout=5000)
+        self.page.evaluate("(p) => App.browse(p)", self.fx["ui_album_a"])
+        self.wait_file(self.fx["ui_long"]).locator('.name').click()
+        self.page.wait_for_timeout(500)
+        self.page.evaluate("() => App.openModule('play')")
+        self.page.locator("#play-float").wait_for(state="visible", timeout=5000)
+
+        def menu_items():
+            self.page.locator("#pf-view").click()
+            self.page.wait_for_timeout(200)
+            self.require(self.page.locator("#pf-view-menu").is_visible(), "view menu not visible")
+            labels = self.page.locator("#pf-view-menu .pf-view-item").all_inner_texts()
+            for kw in ("简约纯标题", "波形图", "展开窗口组件", "全局浮窗"):
+                self.require(any(kw in t for t in labels), f"menu missing {kw}: {labels}")
+            return " | ".join(t.strip() for t in labels)
+        self.check("play manager view menu lists 4 modes", menu_items)
+
+        def bar_title():
+            self.page.locator('#pf-view-menu [data-playview="bar-title"]').click()
+            self.page.wait_for_timeout(400)
+            self.require(not self.page.locator("#play-float").is_visible(), "window still visible in bar-title")
+            self.require(self.page.locator("#player-bar").is_visible(), "bottom title bar not visible")
+            self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-title')"), "body class missing")
+            self.require(self.page.locator("#player-bar .pb-wave").is_visible() is False, "wave visible in title mode")
+            self.require(bool(self.page.locator("#pb-title").inner_text().strip()), "title empty")
+            return "title bar only"
+        self.check("view mode: bottom simple title bar", bar_title)
+
+        def bar_wave():
+            self.page.locator("#pb-view-mode").click()
+            self.page.wait_for_timeout(350)
+            self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-wave')"), "wave body class missing")
+            self.require(self.page.locator("#player-bar .pb-wave").is_visible(), "wave not visible in wave mode")
+            self.require(self.page.locator("#player-bar").is_visible(), "bar hidden in wave mode")
+            return "wave bar visible"
+        self.check("view mode: bottom waveform bar", bar_wave)
+
+        def expand_window():
+            self.page.locator("#pb-expand").click()
+            self.page.wait_for_timeout(450)
+            self.require(self.page.locator("#play-float").is_visible(), "window not restored from bottom bar")
+            self.require(self.page.locator("#player-bar").is_visible() is False, "bar still visible after expand")
+            self.require(self.page.evaluate("App.playViewMode()") == "window", "view mode not persisted as window")
+            self.page.evaluate("() => App.openModule('play')")   # 重开，刷新 10 秒倒计时起点
+            self.page.wait_for_timeout(400)
+            return "expanded to window component"
+        self.check("view mode: expand window component", expand_window)
+
+        def immersive_survives_track_change():
+            self.page.wait_for_timeout(10600)
+            self.require(self.page.evaluate("document.querySelector('#play-float').classList.contains('pf-idle-dim')"),
+                         "play manager did not enter full-cover immersive state")
+            # 切歌（切到同目录另一首）后沉浸态必须保持：不能因为切歌/短暂暂停打断
+            self.page.evaluate("(p) => PlayMgr.play(p)", self.fx["ui_track2"])
+            self.page.wait_for_timeout(1200)
+            still = self.page.evaluate("document.querySelector('#play-float').classList.contains('pf-idle-dim')")
+            self.require(still, "track change exited full-cover immersive state")
+            # 只有用户在播放管理页内点击/滑动才退出
+            self.page.evaluate("""() => {
+              const w = document.querySelector('#play-float');
+              w.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true}));
+            }""")
+            self.page.wait_for_timeout(300)
+            self.require(not self.page.evaluate("document.querySelector('#play-float').classList.contains('pf-idle-dim')"),
+                         "user pointerdown in play manager did not exit immersive state")
+            return "immersive kept across track change; exits on page interaction"
+        self.check("full-cover immersive not interrupted by track change", immersive_survives_track_change)
 
     def test_convert_task(self):
         self.click_scene("builtin-convert")
@@ -1776,6 +1897,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_play_manager_navigation()
                 self.fresh_page()
                 self.test_selection_and_delete()
+                self.fresh_page()
+                self.test_play_view_modes_and_immersion()
                 self.fresh_page()
                 self.test_convert_task()
                 self.fresh_page()

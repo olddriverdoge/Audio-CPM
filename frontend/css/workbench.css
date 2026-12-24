@@ -334,12 +334,12 @@
   .fav-add:hover{color:var(--text)}
 
   /* ---------- 目标目录顶部：移动/复制工具条 ---------- */
-  .mv-bar{display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid var(--border);flex:0 0 auto}
-  .mv-bar .mv-n{font-size:10.5px;color:var(--muted);white-space:nowrap}
+  .mv-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:6px 8px;border-bottom:1px solid var(--border);flex:0 0 auto}
+  .mv-bar .mv-n{font-size:10.5px;color:var(--muted);white-space:nowrap;margin-right:2px}
   .mv-bar select{flex:0 0 auto;max-width:92px;background:var(--panel2);border:1px solid var(--border);
     color:var(--text);border-radius:6px;font-size:10.5px;padding:2px 4px;font-family:inherit}
 
-  .mv-bar button{border-radius:6px}
+  .mv-bar button{border-radius:6px;padding:3px 10px;min-width:44px}
 
 
   /* ---------- 顶部场景栏 / 右下角模块坞 ---------- */
@@ -662,3 +662,41 @@ body.float-mode #pf-resize{display:block}
 .vt-adv > summary { font-size: 12px; cursor: pointer; color: var(--fg-dim); padding: 4px 0; }
 .vt-adv[open] > summary { color: var(--fg); }
 .vt-adv .vfx-diag { max-height: 180px; overflow: auto; margin: 6px 0; }
+
+
+/* ---------- 播放管理显示模式：菜单 + 底部简约纯标题 / 波形图 ---------- */
+.pf-view-menu{position:absolute;right:6px;top:calc(100% + 4px);z-index:60;min-width:172px;
+  display:flex;flex-direction:column;gap:2px;padding:4px;border-radius:8px;
+  background:rgba(15,22,31,.98);border:1px solid var(--border);
+  box-shadow:0 10px 28px rgba(0,0,0,.55);touch-action:auto}
+.pf-view-menu.hidden{display:none}
+.pf-view-item{border:none;background:none;text-align:left;padding:7px 10px;border-radius:6px;
+  font-size:12.5px;color:var(--text);white-space:nowrap;cursor:pointer;min-width:156px}
+.pf-view-item:hover{background:#243040}
+.pf-view-item.on{color:var(--accent);font-weight:600}
+.play-float.pf-idle-dim .pf-view-menu{display:none !important}
+body.float-mode #pf-view{display:none !important}
+
+/* 工作台里重新允许底部播放条出现（仅当显示模式选了底部纯标题/波形图） */
+body.play-view-bar-title #player-bar:not(.hidden),
+body.play-view-bar-wave #player-bar:not(.hidden){display:flex !important}
+.pb-view-btn{width:auto !important;min-width:46px;padding:0 9px !important;border-radius:999px !important;font-size:12px !important}
+body.play-view-bar-title #player-bar .pb-cover,
+body.play-view-bar-title #player-bar .pb-meta,
+body.play-view-bar-title #player-bar .pb-track,
+body.play-view-bar-title #player-bar .pb-vol,
+body.play-view-bar-title #player-bar #pb-ext,
+body.play-view-bar-title #player-bar #pb-close{display:none !important}
+body.play-view-bar-title #player-bar{padding-top:8px;padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+body.play-view-bar-title #player-bar .pb-main{flex-direction:row;align-items:center;gap:10px}
+body.play-view-bar-title #player-bar .pb-title{flex:1 1 auto;font-size:13px;font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 底部波形条在手机宽度下优先给波形留空间：封面/音量/外部播放器收进展开窗口或音频面板 */
+body.play-view-bar-wave #player-bar .pb-cover,
+body.play-view-bar-wave #player-bar .pb-vol,
+body.play-view-bar-wave #player-bar #pb-ext{display:none !important}
+body.play-view-bar-wave #player-bar .pb-time{min-width:28px;font-size:10px}
+body.play-view-bar-wave #player-bar .pb-wave{min-width:56px}
+body.play-view-bar-wave #player-bar .pb-title{font-size:12px}
+/* 标题栏的下拉菜单要盖在 .pf-body 之上（二者原本同为 z-index:1，后者晚出场会压住菜单） */
+.play-float .mf-head{z-index:6}

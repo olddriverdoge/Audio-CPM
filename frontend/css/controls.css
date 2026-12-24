@@ -39,7 +39,9 @@
     font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--accent)}
   .pb-sum.open{border-color:var(--accent)}
   .pb-body{margin-top:4px}
-  .sel-tools{display:inline-flex;align-items:center;gap:6px}
+  .sel-tools{display:inline-flex;align-items:center;gap:10px;margin-left:6px}
+  .sel-tools .status{margin-right:2px}
+  .sel-tools button{padding:2px 10px;min-width:44px}
 
   /* 路径面包屑：点某段跳到该级，长按整行编辑路径 */
   .pathrow{display:flex;align-items:center;gap:6px;min-width:0}

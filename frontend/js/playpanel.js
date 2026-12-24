@@ -144,6 +144,8 @@ function createPlayPanel() {
   }
   function armIdleTimer() {
     clearIdleTimer();
+    /* 已进入全封面沉浸态：倒计时不再重开，只有用户点/滑播放管理页才退出 */
+    if (idleDimmed) return;
     if (!Player.isPlaying() || win.classList.contains('hidden')) return;
     idleTimer = setTimeout(() => {
       idleTimer = 0;
@@ -591,7 +593,9 @@ function createPlayPanel() {
     renderState();
     const playing = Player.isPlaying();
     if (playing && !lastPlaying) armIdleTimer();
-    if (!playing) { clearIdleTimer(); if (idleDimmed) wakeFromIdle(); }
+    /* 切歌/暂停/续播只停倒计时，绝不退出沉浸态：全封面隐藏只由用户在本页
+       点击或滑动来唤醒（半透明护栏上的 pointerdown 会走 wakeFromIdle） */
+    if (!playing) clearIdleTimer();
     lastPlaying = playing;
     /* 动效跟随播放状态：暂停/停止立即停帧，恢复从当前相位继续 */
     if (typeof CoverFx !== 'undefined') CoverFx.setPlaying(playing);
@@ -901,6 +905,68 @@ function createPlayPanel() {
     });
   }
 
+
+  /* ---- 显示模式菜单：底部简约纯标题 / 底部波形图 / 展开窗口组件 / 全局浮窗 ---- */
+  const viewBtn = document.getElementById('pf-view');
+  const viewMenu = document.getElementById('pf-view-menu');
+  const VIEW_LABEL = {
+    'bar-title': '底部·简约纯标题',
+    'bar-wave': '底部·波形图',
+    'window': '展开窗口组件'
+  };
+  function curViewMode() {
+    try { return (typeof App !== 'undefined' && App.playViewMode) ? App.playViewMode() : 'window'; }
+    catch (_) { return 'window'; }
+  }
+  function closeViewMenu() {
+    if (viewMenu) viewMenu.classList.add('hidden');
+    if (viewBtn) viewBtn.setAttribute('aria-expanded', 'false');
+  }
+  function paintViewMenu() {
+    if (!viewMenu) return;
+    const mode = window.__AC2_FLOAT_MODE ? 'float' : curViewMode();
+    viewMenu.querySelectorAll('.pf-view-item').forEach(b => {
+      const on = b.dataset.playview === mode;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    if (viewBtn) {
+      const label = window.__AC2_FLOAT_MODE ? '全局浮窗' : (VIEW_LABEL[mode] || '展开窗口组件');
+      viewBtn.title = tr('切换显示模式') + '：' + tr(label);
+    }
+  }
+  if (viewBtn && viewMenu) {
+    viewBtn.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const open = viewMenu.classList.toggle('hidden') === false;
+      viewBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) paintViewMenu();
+      if (idleDimmed) wakeFromIdle();
+    });
+    viewMenu.addEventListener('click', e => {
+      const item = e.target.closest('.pf-view-item');
+      if (!item) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const mode = item.dataset.playview;
+      closeViewMenu();
+      try {
+        if (typeof App !== 'undefined' && App.setPlayViewMode) App.setPlayViewMode(mode);
+      } catch (_) {}
+      paintViewMenu();
+    });
+    viewBtn.addEventListener('pointerdown', e => e.stopPropagation());
+    viewMenu.addEventListener('pointerdown', e => e.stopPropagation());
+    document.addEventListener('pointerdown', e => {
+      if (viewMenu.classList.contains('hidden')) return;
+      if (e.target.closest('#pf-view-menu, #pf-view')) return;
+      closeViewMenu();
+    }, true);
+    document.addEventListener('ac2:playview', () => paintViewMenu());
+  }
+  paintViewMenu();
+
   Player.onMeta(() => { renderMeta(); renderState(); });
 
   /* 只有播放管理内部的第一次操作会重置 10 秒倒计时；如果是淡化锁定状态，
@@ -951,6 +1017,7 @@ function createPlayPanel() {
       clearInterval(timer);
       timer = 0;
       clearIdleTimer();
+      closeViewMenu();
       wakeFromIdle();
       try { if (typeof Spectrum !== 'undefined' && Spectrum.setEmbedded) Spectrum.setEmbedded(false); } catch (_) {}
     }
@@ -1005,6 +1072,6 @@ function createPlayPanel() {
       clearInterval(timer);
       timer = setInterval(tick, 500);
     },
-    refresh: () => { renderMeta(); paintQueueView(); renderQueue(); renderFavorites(); renderState(); paintQueueState(); paintSfState(); setModeButtonState(); }
+    refresh: () => { renderMeta(); paintQueueView(); renderQueue(); renderFavorites(); renderState(); paintQueueState(); paintSfState(); setModeButtonState(); paintViewMenu(); }
   });
 }

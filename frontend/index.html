@@ -374,6 +374,8 @@
     </div>
   </div>
   <input type="range" class="pb-vol" id="pb-vol" min="0" max="1" step="0.01" value="1" title="音量">
+  <button type="button" class="pb-btn pb-view-btn" id="pb-view-mode" title="切换底部显示：简约纯标题 / 波形图">波形</button>
+  <button type="button" class="pb-btn" id="pb-expand" title="展开为窗口组件">⤢</button>
   <button type="button" class="pb-btn" id="pb-ext" title="用系统播放器打开">↗</button>
   <button type="button" class="pb-btn" id="pb-close" title="关闭播放条">✕</button>
 </div>
@@ -508,8 +510,15 @@
   <div class="pf-bg" id="pf-bg" aria-hidden="true"></div>
   <div class="mf-head" id="pf-head" title="拖动可移动 / 双指可缩放">
     <span class="mf-title">播放管理</span>
+    <button type="button" class="sf-btn" id="pf-view" title="切换显示模式" aria-expanded="false">▤ 模式</button>
     <button type="button" class="sf-btn" id="pf-float" title="全局浮窗">⧉</button>
     <button type="button" class="sf-btn" id="pf-min" title="收起">—</button>
+    <div class="pf-view-menu hidden" id="pf-view-menu" role="menu">
+      <button type="button" class="pf-view-item" data-playview="bar-title" role="menuitem">底部 · 简约纯标题</button>
+      <button type="button" class="pf-view-item" data-playview="bar-wave" role="menuitem">底部 · 波形图</button>
+      <button type="button" class="pf-view-item" data-playview="window" role="menuitem">展开窗口组件</button>
+      <button type="button" class="pf-view-item" data-playview="float" role="menuitem">全局浮窗</button>
+    </div>
   </div>
   <div class="pf-body">
     <div class="pf-now">

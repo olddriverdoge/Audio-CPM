@@ -7,6 +7,7 @@ import errno
 import os
 import re
 import shutil
+import unicodedata
 
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -19,6 +20,150 @@ from ..storage import get_dav_client, parse_ref, to_uri
 
 routes = []
 BAD_DIR_NAME = re.compile(r'[\\/:*?"<>|]')
+
+# ---------------------------------------------------------------- 本地路径解析兜底
+# 安卓真机上报过：目标目录在文件浏览里明明存在，/api/move 却得到
+# `os.path.isdir(target) == False`。常见来源是 /sdcard 与 /storage/emulated/0
+# 别名、Unicode 规范化（NFC/NFD）、目录名首尾空白/大小写差异，或 FUSE 的 stat
+# 抖动。这里统一做多候选解析，并在确实找不到时把 stat errno、父目录可读性写进
+# 错误信息，避免只回一句“目标目录不存在”无从排查。
+_STORAGE_ALIASES = ('/sdcard', '/storage/emulated/0', '/storage/self/primary')
+
+
+def _name_key(s):
+    try:
+        s = unicodedata.normalize('NFC', str(s or ''))
+    except Exception:
+        pass
+    return s.strip().casefold()
+
+
+def _swap_storage_alias(p):
+    out = []
+    for pre in _STORAGE_ALIASES:
+        if p == pre or p.startswith(pre + '/'):
+            rest = p[len(pre):]
+            for other in _STORAGE_ALIASES:
+                if other != pre:
+                    out.append(other + rest)
+            break
+    return out
+
+
+def _path_candidates(path):
+    raw = str(path or '')
+    seen, out = set(), []
+
+    def add(x):
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+
+    for base in (raw, raw.strip()):
+        if not base:
+            continue
+        add(base)
+        add(base.rstrip('/') or '/')
+        try:
+            add(os.path.normpath(base))
+        except Exception:
+            pass
+        for a in _swap_storage_alias(base):
+            add(a)
+            try:
+                add(os.path.normpath(a))
+            except Exception:
+                pass
+        for form in ('NFC', 'NFD'):
+            try:
+                add(unicodedata.normalize(form, base))
+            except Exception:
+                pass
+        stripped = base.rstrip(' .')
+        if stripped and stripped != base:
+            add(stripped)
+    return out
+
+
+def _fuzzy_find(path):
+    """父目录可读时，按忽略大小写 / Unicode 归一化 / 首尾空白找同名条目。"""
+    trimmed = str(path or '').rstrip('/')
+    name = os.path.basename(trimmed)
+    if not name:
+        return ''
+    want = _name_key(name)
+    for parent in _path_candidates(os.path.dirname(trimmed) or '/')[:8]:
+        try:
+            if not os.path.isdir(parent):
+                continue
+            entries = os.listdir(parent)
+        except OSError:
+            continue
+        if name in entries:
+            return os.path.join(parent, name)
+        for e in entries:
+            if _name_key(e) == want:
+                return os.path.join(parent, e)
+    return ''
+
+
+def _resolve_local(path, want_dir=None):
+    """返回真实可用的本地路径；want_dir=True 只认目录 / False 只认文件 / None 皆可。"""
+    for c in _path_candidates(path):
+        try:
+            if want_dir is not False and os.path.isdir(c):
+                return c
+            if want_dir is not True and os.path.isfile(c):
+                return c
+        except OSError:
+            continue
+    hit = _fuzzy_find(path)
+    if hit:
+        try:
+            if want_dir is True and os.path.isdir(hit):
+                return hit
+            if want_dir is False and os.path.isfile(hit):
+                return hit
+            if want_dir is None and (os.path.isdir(hit) or os.path.isfile(hit)):
+                return hit
+        except OSError:
+            pass
+    return ''
+
+
+def _missing_detail(path):
+    """目标解析失败时的排查信息（errno + 父目录可读性 + 相近目录名）。"""
+    bits = []
+    try:
+        if os.path.isdir(path):
+            bits.append('实际可访问，可能为并发变化')
+        elif os.path.exists(path):
+            bits.append('目标是文件，不是文件夹')
+        else:
+            bits.append('路径不存在')
+    except OSError as e:
+        bits.append('stat 失败: %s (errno=%s)' % (e.strerror or e, e.errno))
+    trimmed = str(path or '').rstrip('/')
+    parent = os.path.dirname(trimmed) or '/'
+    base = _name_key(os.path.basename(trimmed))
+    parent_ok = False
+    for cand in _path_candidates(parent)[:6]:
+        try:
+            if not os.path.isdir(cand):
+                continue
+            parent_ok = True
+            names = os.listdir(cand)
+            near = [n for n in names if base and (base in _name_key(n) or _name_key(n) in base)]
+            if near:
+                bits.append('相近名称: ' + '、'.join(near[:3]))
+            break
+        except OSError as e:
+            bits.append('父目录读取失败: %s (errno=%s)' % (e.strerror or e, e.errno))
+            break
+    if not parent_ok and not any('父目录' in b for b in bits):
+        bits.append('父目录也不存在或不可访问')
+    return '；'.join(bits)
+
 
 
 def _valid_dir_name(name):
@@ -81,36 +226,40 @@ def _move_impl(data, copy=False):
         mode = 'skip'
     if tgt.kind == 'dav':
         return _dav_move(src_refs, tgt, mode)
-    target = tgt.path
-    if not os.path.isdir(target):
-        raise HTTPException(400, f"目标目录不存在: {target}")
+    target_raw = tgt.path
+    target = _resolve_local(target_raw, want_dir=True)
+    if not target:
+        raise HTTPException(400, f"目标目录不存在: {target_raw}（{_missing_detail(target_raw)}）")
     results, moved, skipped, failed = [], 0, 0, 0
     for ref in src_refs:
-        src = ref.path
+        src_raw = ref.path
+        src = _resolve_local(src_raw, want_dir=None)
+        if not src:
+            src = src_raw
         dst = os.path.join(target, os.path.basename(src))
         try:
             src_is_dir = os.path.isdir(src)
             if not (os.path.isfile(src) or src_is_dir):
-                results.append({"src": src, "dst": dst, "status": "error", "reason": "not_found"})
+                results.append({"src": src_raw, "dst": dst, "status": "error", "reason": "not_found"})
                 failed += 1
                 continue
             if src_is_dir:
                 src_abs = os.path.abspath(src).rstrip(os.sep)
                 tgt_abs = os.path.abspath(target).rstrip(os.sep)
                 if tgt_abs == src_abs or tgt_abs.startswith(src_abs + os.sep):
-                    results.append({"src": src, "dst": dst, "status": "error", "reason": "into_self"})
+                    results.append({"src": src_raw, "dst": dst, "status": "error", "reason": "into_self"})
                     failed += 1
                     continue
             try:
                 if os.path.exists(dst) and os.path.samefile(src, dst):
-                    results.append({"src": src, "dst": dst, "status": "skip", "reason": "same_file"})
+                    results.append({"src": src_raw, "dst": dst, "status": "skip", "reason": "same_file"})
                     skipped += 1
                     continue
             except Exception:
                 pass
             if os.path.exists(dst):
                 if mode == 'skip':
-                    results.append({"src": src, "dst": dst, "status": "skip", "reason": "exists"})
+                    results.append({"src": src_raw, "dst": dst, "status": "skip", "reason": "exists"})
                     skipped += 1
                     continue
                 if mode == 'rename':
@@ -124,7 +273,7 @@ def _move_impl(data, copy=False):
                         i += 1
                 else:
                     if src_is_dir or os.path.isdir(dst):
-                        results.append({"src": src, "dst": dst, "status": "error",
+                        results.append({"src": src_raw, "dst": dst, "status": "error",
                                         "reason": "target_exists"})
                         failed += 1
                         continue
@@ -139,10 +288,10 @@ def _move_impl(data, copy=False):
                     shutil.copy2(src, dst)
             else:
                 shutil.move(src, dst)
-            results.append({"src": src, "dst": dst, "status": "ok"})
+            results.append({"src": src_raw, "dst": dst, "status": "ok"})
             moved += 1
         except Exception as e:
-            results.append({"src": src, "dst": dst, "status": "error", "reason": str(e)[:300]})
+            results.append({"src": src_raw, "dst": dst, "status": "error", "reason": str(e)[:300]})
             failed += 1
     return {"results": results, "moved": moved, "skipped": skipped, "failed": failed,
             "op": "copy" if copy else "move"}

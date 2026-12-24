@@ -344,6 +344,33 @@ class ApiRegression:
             return "source removed, target exists"
         self.check("move file", move_file)
 
+        def move_target_resolver():
+            # 真机问题：目录明明存在，但 /api/move 的 isdir 校验失败。
+            # 这里覆盖大小写差异、名称首尾空白与诊断信息，防止再退化成一句无信息的 400。
+            src_dir = Path(self.local_path(self.fx["ops"]))
+            target = Path(work, "Giant Apes Music")
+            target.mkdir(exist_ok=True)
+            wrong_case = f"local:{Path(work, 'giant apes music')}"
+            src = Path(self.local_path(self.fx["ops"])) / "Case Move.flac"
+            src.write_bytes(b"abc")
+            d = self.jpost("/api/move", {"sources": [f"local:{src}"], "target": wrong_case, "conflict": "skip"})
+            self.require(d.get("moved") == 1 and (target / "Case Move.flac").exists(), f"fuzzy target: {d}")
+            # 首尾空白
+            src2 = src_dir / "Space Move.flac"
+            src2.write_bytes(b"abc")
+            d2 = self.jpost("/api/move", {"sources": [f"local:{src2}"], "target": f"local:{target} ", "conflict": "skip"})
+            self.require(d2.get("moved") == 1 and (target / "Space Move.flac").exists(), f"space target: {d2}")
+            # 真正不存在时返回 400，且错误里带排查信息（路径/父目录/errno 至少一项）
+            missing = Path(work, "definitely-missing-dir")
+            r = self.post("/api/move", {"sources": [f"local:{target / 'Case Move.flac'}"],
+                                       "target": f"local:{missing}", "conflict": "skip"})
+            self.require(r.status_code == 400, f"missing target status: {r.status_code}")
+            text = r.text
+            self.require("目标目录不存在" in text and any(k in text for k in ("路径不存在", "stat", "父目录")),
+                         f"missing target detail: {text}")
+            return "case/space variants resolved; missing target keeps diagnostic detail"
+        self.check("move target path resolver + diagnostics", move_target_resolver)
+
         def move_into_self():
             Path(work, "move_target", "nested").mkdir(exist_ok=True)
             d = self.jpost("/api/move", {
