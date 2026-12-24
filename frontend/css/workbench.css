@@ -679,7 +679,12 @@ body.float-mode #pf-view{display:none !important}
 
 /* 工作台里重新允许底部播放条出现（仅当显示模式选了底部纯标题/波形图） */
 body.play-view-bar-title #player-bar:not(.hidden),
-body.play-view-bar-wave #player-bar:not(.hidden){display:flex !important}
+body.play-view-bar-wave #player-bar:not(.hidden){display:flex !important;
+  /* 底部播放条全局置顶：盖过所有工作台浮窗(330~335)与右下角模块坞(2147483000)，
+     但仍低于设置页/全屏预览等模态层(2147483600+)。 */
+  z-index:2147483100 !important;touch-action:pan-y}
+body.play-view-bar-title #player-bar .pb-wave,
+body.play-view-bar-wave #player-bar .pb-wave{touch-action:none}
 .pb-view-btn{width:auto !important;min-width:46px;padding:0 9px !important;border-radius:999px !important;font-size:12px !important}
 body.play-view-bar-title #player-bar .pb-cover,
 body.play-view-bar-title #player-bar .pb-meta,

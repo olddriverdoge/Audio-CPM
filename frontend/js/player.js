@@ -670,6 +670,48 @@ const Player = (() => {
     try { if (typeof App !== 'undefined' && App.setPlayViewMode) App.setPlayViewMode('window'); } catch (_) {}
   });
 
+  /* 底部播放条左右滑动切歌：只响应非波形区域，波形/进度条仍负责拖动进度。
+     左滑下一首，右滑上一首；横向位移超过阈值才接管指针，避免影响按钮点击与纵向滑动。 */
+  let barSwipe = null, barSwipeSuppressUntil = 0;
+  const BAR_SWIPE_MIN = 48;
+  bar.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (bar.classList.contains('hidden')) return;
+    if (e.target.closest('.pb-wave, input, textarea, select')) return;
+    barSwipe = {id: e.pointerId, x: e.clientX, y: e.clientY, axis: ''};
+  }, {passive: true});
+  bar.addEventListener('pointermove', e => {
+    if (!barSwipe || barSwipe.id !== e.pointerId) return;
+    const dx = e.clientX - barSwipe.x, dy = e.clientY - barSwipe.y;
+    if (!barSwipe.axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      barSwipe.axis = (Math.abs(dx) > Math.abs(dy) * 1.25) ? 'x' : 'y';
+      if (barSwipe.axis === 'x') { try { bar.setPointerCapture(e.pointerId); } catch (_) {} }
+    }
+    if (barSwipe.axis === 'x' && e.cancelable) e.preventDefault();
+  }, {passive: false});
+  const endBarSwipe = (e, cancelled) => {
+    if (!barSwipe || barSwipe.id !== e.pointerId) return;
+    const s = barSwipe;
+    barSwipe = null;
+    if (cancelled || s.axis !== 'x') return;
+    const dx = e.clientX - s.x, dy = e.clientY - s.y;
+    if (Math.abs(dx) < BAR_SWIPE_MIN || Math.abs(dx) <= Math.abs(dy) * 1.25) return;
+    barSwipeSuppressUntil = Date.now() + 450;
+    try {
+      if (dx < 0) {
+        if (typeof App !== 'undefined' && App.playNext) App.playNext(false, {quiet: true});
+      } else {
+        if (typeof App !== 'undefined' && App.playPrev) App.playPrev({quiet: true});
+      }
+    } catch (_) {}
+  };
+  bar.addEventListener('pointerup', e => endBarSwipe(e, false));
+  bar.addEventListener('pointercancel', e => endBarSwipe(e, true));
+  bar.addEventListener('click', e => {
+    if (Date.now() < barSwipeSuppressUntil) { e.preventDefault(); e.stopPropagation(); }
+  }, true);
+
   // 行内点击（含播放行按横向比例跳转）统一由 BrowseView.onRowClick → App.playRowClick 处理
 
   // 即使当前不是 HiFi（例如已回退网页、或用户在别的模块），也持续检查原生错误。

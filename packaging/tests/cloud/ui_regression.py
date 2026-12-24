@@ -1371,8 +1371,53 @@ class UiRegression:
             self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-wave')"), "wave body class missing")
             self.require(self.page.locator("#player-bar .pb-wave").is_visible(), "wave not visible in wave mode")
             self.require(self.page.locator("#player-bar").is_visible(), "bar hidden in wave mode")
-            return "wave bar visible"
+            # 底部波形必须全局置顶：z-index 高于全部浮窗与模块坞，且底边命中元素属于播放条
+            layering = self.page.evaluate("""() => {
+              const bar = document.querySelector('#player-bar');
+              const bz = Number(getComputedStyle(bar).zIndex) || 0;
+              const others = [...document.querySelectorAll('.fw-win,.play-float,.audio-float,.meta-float,.spectrum-float,.log-float,#module-fab,#module-menu')]
+                .map(el => Number(getComputedStyle(el).zIndex) || 0);
+              const hit = document.elementFromPoint(window.innerWidth / 2, window.innerHeight - 20);
+              return {bz, maxOther: Math.max(0, ...others), hitInBar: !!(hit && hit.closest('#player-bar'))};
+            }""")
+            self.require(layering["bz"] > layering["maxOther"], f"bar not topmost: {layering}")
+            self.require(layering["hitInBar"], f"bar not hit at bottom edge: {layering}")
+            return f"wave bar visible; z={layering['bz']} > {layering['maxOther']}"
         self.check("view mode: bottom waveform bar", bar_wave)
+
+        def bar_wave_no_auto_window():
+            self.raise_browse()
+            self.wait_file(self.fx["ui_track1"]).locator('.name').click()
+            self.page.wait_for_timeout(800)
+            self.require(self.page.evaluate("Player.current") == self.fx["ui_track1"], "song click did not start playback")
+            self.require(not self.page.locator("#play-float").is_visible(), "play window auto-opened in bar-wave mode")
+            self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-wave')"), "bar-wave mode lost")
+            self.require(self.page.locator("#player-bar").is_visible(), "bar hidden after song click")
+            return "song click keeps window closed in bar-wave"
+        self.check("bottom wave: song click does not auto-open window", bar_wave_no_auto_window)
+
+        def bar_swipe_track_change():
+            def drag_x(selector, dx):
+                box = self.page.locator(selector).bounding_box()
+                self.require(bool(box), f"missing drag target {selector}")
+                x = box["x"] + min(box["width"] / 2, 60)
+                y = box["y"] + box["height"] / 2
+                self.page.mouse.move(x, y)
+                self.page.mouse.down()
+                self.page.mouse.move(x + dx, y, steps=8)
+                self.page.mouse.up()
+                self.page.wait_for_timeout(900)
+            # 非波形区域左滑 → 下一首
+            drag_x("#pb-title", -130)
+            after_next = self.page.evaluate("Player.current")
+            self.require(after_next == self.fx["ui_track2"], f"left swipe did not go next: {after_next}")
+            # 非波形区域右滑 → 上一首
+            drag_x("#pb-title", 130)
+            after_prev = self.page.evaluate("Player.current")
+            self.require(after_prev == self.fx["ui_track1"], f"right swipe did not go prev: {after_prev}")
+            self.require(not self.page.locator("#play-float").is_visible(), "swipe opened play window")
+            return "left->next, right->prev on non-wave area"
+        self.check("bottom bar: drag non-wave area to switch tracks", bar_swipe_track_change)
 
         def expand_window():
             self.page.locator("#pb-expand").click()
@@ -1381,7 +1426,10 @@ class UiRegression:
             self.require(self.page.locator("#player-bar").is_visible() is False, "bar still visible after expand")
             self.require(self.page.evaluate("App.playViewMode()") == "window", "view mode not persisted as window")
             self.page.evaluate("() => App.openModule('play')")   # 重开，刷新 10 秒倒计时起点
-            self.page.wait_for_timeout(400)
+            # 前面的滑动切歌用例把当前曲切到了 1~2 秒的短曲，这里切回 16 秒长曲，
+            # 保证后续 10 秒无操作沉浸态测试期间音乐仍在播放。
+            self.page.evaluate("(p) => PlayMgr.play(p, 0, {quiet: true})", self.fx["ui_long"])
+            self.page.wait_for_timeout(500)
             return "expanded to window component"
         self.check("view mode: expand window component", expand_window)
 

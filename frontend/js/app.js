@@ -568,7 +568,9 @@ const App = (() => {
     /* 内置播放器起播：从文件浏览/网格起播时才自动展开声谱。
        从播放管理内部选曲走 quiet，不再二次弹窗。 */
     const quiet = !!(opts && opts.quiet);
-    if (!quiet && Player.current && Player.current === path) {
+    /* 底部简约纯标题 / 底部波形图模式下，底部播放条就是当前播放界面，
+       点歌起播时不能再自动展开工作台内的播放管理窗口；只有窗口模式才自动拉起。 */
+    if (!quiet && Player.current && Player.current === path && playViewMode() === 'window') {
       /* 起播只拉起播放管理；频谱/声谱默认收起，用户自己点才展开（VFX 自动生效） */
       openModule('play');
     }
