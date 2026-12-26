@@ -35,10 +35,17 @@ from .storage import local_uri, parse_ref
 from . import ffbin
 
 PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
-ENCODER_VERSION = "local-music-v2"
-EMB_DIM = 64
-HIDDEN_DIM = 16
-ENCODER_IN_DIM = 67
+ENCODER_VERSION = "local-music-v3"
+EMB_DIM_MAX = 128
+EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
+HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
+HIDDEN_DIM_MAX = 64
+ENCODER_IN_DIM = 75
+# 全曲高密度间隔抽样：<=180s 尽量铺满全曲，最长不超过约 96s 音频预算；
+# 更长的曲目仍按 24 段均匀覆盖全曲，既看到主歌/副歌内核，也控制纯 Python 计算量。
+SAMPLE_BUDGET_SEC = 96.0
+SAMPLE_DENSE_MAX_SEC = 180.0
+SAMPLE_MAX_WINDOWS = 24
 MIN_TRAIN_SAMPLES = 2
 MAX_ANALYZE_FILES = 3000
 
@@ -365,28 +372,82 @@ def _audio_duration_sec(path: str) -> float:
         return 0.0
 
 
+def _read_wav_pcm_windows(raw: bytes, windows: List[Tuple[float, float]],
+                          out_rate: int = 8000) -> List[int]:
+    """从一次解码得到的完整 WAV 字节里抽取多个时间窗口，返回拼接后的 PCM。
+
+    长曲只做一次 ffmpeg 解码，避免为 20 个窗口启动 20 次进程；Python 只保留
+    抽样后的样本，不把整首数分钟的 PCM 全部转成 Python int 列表。
+    """
+    idx = raw.find(b"data")
+    if idx < 0 or idx + 8 > len(raw):
+        return []
+    pcm = raw[idx + 8:]
+    samples = array.array("h")
+    try:
+        samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    except Exception:
+        return []
+    out = array.array("h")
+    total = len(samples)
+    for st, en in windows:
+        a = max(0, int(float(st) * out_rate))
+        b = min(total, int(float(en) * out_rate))
+        if b > a:
+            out.extend(samples[a:b])
+    return out
+
+
+def _sample_windows(dur: float) -> List[Tuple[float, float]]:
+    """按曲目时长给出覆盖全曲的抽样窗口。
+
+    - <=32 秒：直接分析全曲；
+    - 32 秒 ~ 3 分钟：每 5 秒窗口、约 8 秒一步的高密度间隔抽样，均匀铺满
+      从头到尾的整首曲目，而不是只取开头/中间/结尾 3 段；
+    - >3 分钟：固定最多 24 段 × 4 秒（96 秒预算），等间距覆盖全曲。
+    """
+    if dur <= 0:
+        return []
+    if dur <= 32.0:
+        return [(0.0, dur)]
+    if dur <= SAMPLE_DENSE_MAX_SEC:
+        win = 5.0
+        stride = 8.0
+        count = int(math.ceil((dur - win) / stride)) + 1
+        count = max(4, min(SAMPLE_MAX_WINDOWS, count))
+        max_by_budget = max(1, int(SAMPLE_BUDGET_SEC // win))
+        count = min(count, max_by_budget)
+    else:
+        win = 4.0
+        count = SAMPLE_MAX_WINDOWS
+    span = max(0.0, dur - win)
+    starts = [span * i / max(1, count - 1) for i in range(count)]
+    return [(st, min(dur, st + win)) for st in starts]
+
+
 def _decode_pcm(path: str) -> Tuple[List[int], str]:
-    """最多取 3 个 8 秒窗口（开头/中间/结尾），避免只看前 24 秒误判长曲。"""
+    """全曲高密度间隔抽样解码，覆盖主歌/副歌/桥段等曲子内核。"""
     dur = _audio_duration_sec(path)
+    windows = _sample_windows(dur) if dur > 0 else []
     try:
         if ffbin.available():
-            if dur > 26.0:
-                chunks: List[int] = []
-                starts = (0.0, max(0.0, dur / 2.0 - 4.0), max(0.0, dur - 8.0))
-                for st in starts:
-                    cmd = ffbin.cmd(
-                        "-v", "error", "-nostdin", "-ss", "%.2f" % st,
-                        "-i", path, "-vn", "-ac", "1", "-ar", "8000",
-                        "-t", "8", "-f", "wav", "-",
-                    )
-                    try:
-                        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           timeout=45, env=ffbin.ENV)
-                        chunks.extend(_read_wav_pcm(p.stdout or b"", max_sec=8))
-                    except Exception:
-                        continue
-                if chunks:
-                    return chunks, "ffmpeg-3seg"
+            if windows:
+                # 一次解码整首曲目，再在 Python 里只抽取等间距窗口。
+                # 相比逐窗口启动 ffmpeg，既能看到全曲内核，也减少进程开销。
+                cmd = ffbin.cmd(
+                    "-v", "error", "-nostdin", "-i", path, "-vn",
+                    "-ac", "1", "-ar", "8000", "-f", "wav", "-",
+                )
+                try:
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       timeout=120, env=ffbin.ENV)
+                    pcm = _read_wav_pcm_windows(p.stdout or b"", windows, out_rate=8000)
+                    if pcm:
+                        total_sec = sum(en - st for st, en in windows)
+                        return pcm, "ffmpeg-dense-%d-%ds" % (len(windows), int(round(total_sec)))
+                except Exception as e:
+                    _log("dense decode failed %s: %s" % (os.path.basename(path), e))
+            # 兜底：时长探测失败时仍读取开头 24 秒，保证流程不中断。
             cmd = ffbin.cmd(
                 "-v", "error", "-nostdin", "-i", path, "-vn",
                 "-ac", "1", "-ar", "8000", "-t", "24", "-f", "wav", "-",
@@ -399,7 +460,7 @@ def _decode_pcm(path: str) -> Tuple[List[int], str]:
     except Exception as e:
         _log("decode ffmpeg failed %s: %s" % (os.path.basename(path), e))
     if path.lower().endswith(".wav"):
-        pcm = _wav_pcm_python(path)
+        pcm = _wav_pcm_python(path, max_sec=32)
         if pcm:
             return pcm, "wave"
     return [], ""
@@ -499,6 +560,9 @@ def _fallback_embedding(path: str) -> Optional[Tuple[List[float], Dict[str, Any]
         "zcr": 0.0, "flatness": 0.45, "harmonicity": 0.55, "percussive": rhythm * 0.4,
         "speech_mod": 0.0, "tempo": 0.0, "tempo_norm": 0.35, "beat": 0.0,
         "key_strength": 0.0, "key_mode": "major", "mode_major": 0.5, "contrast": 0.5,
+        "energy_std": 0.0, "brightness_std": 0.0, "flux_std": 0.0,
+        "flatness_std": 0.0, "zcr_std": 0.0, "chroma_entropy": 1.0,
+        "chroma_peak": 1.0 / 12.0, "onset_std": 0.0,
         "mfcc": [0.0] * 13, "mel": [0.5] * 24, "chroma": [1.0 / 12.0] * 12,
         "decode_mode": "peaks",
     }
@@ -522,8 +586,15 @@ def _features_to_input(p: Dict[str, Any]) -> List[float]:
         float(p.get("beat", 0)), float(p.get("key_strength", 0)),
         float(p.get("mode_major", 0.5)), float(p.get("contrast", 0.5)),
     ]
-    vec = pad_list("mfcc", 13, 0.0) + pad_list("mel", 24, 0.5) + pad_list("chroma", 12, 1.0 / 12.0) + scalars
-    # 固定长度 67，保证 encoder 版本内向量空间一致。
+    temporal = [
+        float(p.get("energy_std", 0)), float(p.get("brightness_std", 0)),
+        float(p.get("flux_std", 0)), float(p.get("flatness_std", 0)),
+        float(p.get("zcr_std", 0)), float(p.get("chroma_entropy", 1.0)),
+        float(p.get("chroma_peak", 1.0 / 12.0)), float(p.get("onset_std", 0)),
+    ]
+    vec = (pad_list("mfcc", 13, 0.0) + pad_list("mel", 24, 0.5) +
+           pad_list("chroma", 12, 1.0 / 12.0) + scalars + temporal)
+    # 固定长度 75，保证 encoder 版本内向量空间一致。
     while len(vec) < ENCODER_IN_DIM:
         vec.append(0.0)
     return vec[:ENCODER_IN_DIM]
@@ -535,8 +606,8 @@ _ENC_W: Optional[List[List[float]]] = None
 def _enc_weights() -> List[List[float]]:
     global _ENC_W
     if _ENC_W is None:
-        rng = random.Random(20261227)
-        _ENC_W = [[rng.uniform(-0.17, 0.17) for _ in range(ENCODER_IN_DIM)] for _ in range(EMB_DIM)]
+        rng = random.Random(20261228)
+        _ENC_W = [[rng.uniform(-0.12, 0.12) for _ in range(ENCODER_IN_DIM)] for _ in range(EMB_DIM_MAX)]
     return _ENC_W
 
 
@@ -658,6 +729,12 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
     def mean(xs):
         return sum(xs) / len(xs) if xs else 0.0
 
+    def std(xs, fallback=0.0):
+        if not xs:
+            return fallback
+        mu = mean(xs)
+        return math.sqrt(sum((x - mu) * (x - mu) for x in xs) / len(xs))
+
     mean_rms = mean(rms_list)
     ordered = sorted(rms_list)
     p20 = ordered[int(len(ordered) * 0.2)]
@@ -728,6 +805,20 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
     key_mode, key_strength, mode_major = _estimate_key(chroma)
     contrast = max(0.0, min(1.0, mean(contrast_list) * 2.0))
 
+    # 全曲抽样带来的时间变化特征：区分“整首平稳”与“主歌/副歌/高潮起伏明显”的曲目。
+    energy_std = max(0.0, min(1.0, std(rms_list) / 0.24))
+    brightness_std = max(0.0, min(1.0, std(centroid_list) / 3000.0))
+    flux_std = max(0.0, min(1.0, std(flux_list)))
+    flatness_std = max(0.0, min(1.0, std(flat_list) * 4.0))
+    zcr_std = max(0.0, min(1.0, std(zcr_list) * 4.0))
+    chroma_entropy = 1.0
+    chroma_peak = max(chroma) if chroma else 1.0 / 12.0
+    probs = [v / (sum(chroma) or 1.0) for v in chroma]
+    ent = -sum(pr * math.log2(pr) for pr in probs if pr > 1e-9)
+    if ent > 0:
+        chroma_entropy = max(0.0, min(1.0, ent / math.log2(12.0)))
+    onset_std = max(0.0, min(1.0, std(onset_env) * 4.5))
+
     profile = {
         "energy": round(energy, 5), "brightness": round(brightness, 5),
         "bass": round(bass, 5), "mids": round(mids, 5), "highs": round(highs, 5),
@@ -739,6 +830,10 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
         "beat": round(beat, 5), "key_strength": round(key_strength, 5),
         "key_mode": key_mode, "mode_major": round(mode_major, 5),
         "contrast": round(contrast, 5),
+        "energy_std": round(energy_std, 5), "brightness_std": round(brightness_std, 5),
+        "flux_std": round(flux_std, 5), "flatness_std": round(flatness_std, 5),
+        "zcr_std": round(zcr_std, 5), "chroma_entropy": round(chroma_entropy, 5),
+        "chroma_peak": round(chroma_peak, 5), "onset_std": round(onset_std, 5),
         "mfcc": [round(v, 5) for v in mfcc],
         "mel": [round(v, 5) for v in mel_norm],
         "chroma": [round(v, 5) for v in chroma],
@@ -769,14 +864,35 @@ def _unpack_vec(b: bytes) -> List[float]:
     return list(a)
 
 
-def _init_weights(seed: int) -> Dict[str, Any]:
+def _adaptive_model_dims(n_samples: int) -> Tuple[int, int]:
+    """按已标注样本量自适应决定模型输入维度与隐藏层宽度。
+
+    存储的 embedding 始终为 128 维（上限）；样本少时只启用前 64/96 维和
+    较小隐藏层，降低过拟合；样本变多后自动放宽到 128 维、最多 64 隐藏单元。
+    """
+    n = max(0, int(n_samples))
+    if n < 24:
+        return 64, 16
+    if n < 64:
+        return 96, 24
+    if n < 160:
+        return 128, 32
+    if n < 400:
+        return 128, 48
+    return 128, 64
+
+
+def _init_weights(seed: int, n_in: Optional[int] = None,
+                  n_hidden: Optional[int] = None) -> Dict[str, Any]:
+    n_in = int(n_in or EMB_DIM_MAX)
+    n_hidden = int(n_hidden or HIDDEN_DIM)
     rng = random.Random(seed)
-    scale1 = math.sqrt(2.0 / (EMB_DIM + HIDDEN_DIM))
+    scale1 = math.sqrt(2.0 / (n_in + n_hidden))
     return {
-        "n_in": EMB_DIM, "n_hidden": HIDDEN_DIM,
-        "W1": [[rng.uniform(-scale1, scale1) for _ in range(EMB_DIM)] for _ in range(HIDDEN_DIM)],
-        "b1": [0.0] * HIDDEN_DIM,
-        "W2": [[rng.uniform(-0.25, 0.25) for _ in range(HIDDEN_DIM)] for _ in range(2)],
+        "n_in": n_in, "n_hidden": n_hidden, "n_hidden_max": HIDDEN_DIM_MAX,
+        "W1": [[rng.uniform(-scale1, scale1) for _ in range(n_in)] for _ in range(n_hidden)],
+        "b1": [0.0] * n_hidden,
+        "W2": [[rng.uniform(-0.25, 0.25) for _ in range(n_hidden)] for _ in range(2)],
         "b2": [0.0, 0.0],
     }
 
@@ -808,24 +924,32 @@ def _predict(weights: Dict[str, Any], x: List[float]) -> Tuple[float, float]:
 def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     pos = [s for s in samples if s["kind"] == "like"]
     neg = [s for s in samples if s["kind"] == "dislike"]
-    weights = _init_weights(12345)
-    W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
     n_pos, n_neg = len(pos), len(neg)
     n_total = max(1, n_pos + n_neg)
+    n_in, n_hidden = _adaptive_model_dims(n_total)
+    weights = _init_weights(12345, n_in, n_hidden)
+    W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
+
+    def fit_vec(x: List[float]) -> List[float]:
+        if len(x) >= n_in:
+            return x[:n_in]
+        return x + [0.0] * (n_in - len(x))
+
     w_pos = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_pos))))) if n_pos else 0.0
     w_neg = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_neg))))) if n_neg else 0.0
     epochs = 150 if n_total <= 200 else (110 if n_total <= 800 else 75)
     lr0 = 0.08
     for epoch in range(epochs):
         lr = lr0 / (1.0 + epoch * 0.012)
-        gW1 = [[0.0] * EMB_DIM for _ in range(HIDDEN_DIM)]
-        gb1 = [0.0] * HIDDEN_DIM
-        gW2 = [[0.0] * HIDDEN_DIM for _ in range(2)]
+        gW1 = [[0.0] * n_in for _ in range(n_hidden)]
+        gb1 = [0.0] * n_hidden
+        gW2 = [[0.0] * n_hidden for _ in range(2)]
         gb2 = [0.0, 0.0]
         cache = []
         loss = 0.0
         for s in samples:
-            h, z = _forward(weights, s["vec"])
+            x = fit_vec(s["vec"])
+            h, z = _forward(weights, x)
             zl, zd = z[0], z[1]
             pl, pd = _sigmoid(zl), _sigmoid(zd)
             dzl = dzd = 0.0
@@ -839,7 +963,7 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
             dzl += wt * (pl - target_l) * 2.0
             dzd += wt * (pd - target_d) * 2.0
             loss += wt * ((pl - target_l) ** 2 + (pd - target_d) ** 2)
-            cache.append([s, h, zl, dzl, dzd])
+            cache.append([s, x, h, zl, dzl, dzd])
         # 成对排序：已喜欢应当排在不喜欢的之前。这里只对喜好输出加 margin 约束。
         if pos and neg:
             pair_grad = [0.0] * len(cache)
@@ -849,7 +973,7 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                 for j, cj in enumerate(cache):
                     if cj[0]["kind"] != "dislike":
                         continue
-                    viol = 0.75 - (ci[2] - cj[2])
+                    viol = 0.75 - (ci[3] - cj[3])
                     if viol > 0:
                         g = 0.28 * viol / max(1, n_pos)
                         # dL/dz_pos = -g, dL/dz_neg = +g
@@ -857,34 +981,33 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                         pair_grad[j] += g
                         loss += 0.04 * viol * viol / max(1, n_pos)
             for idx in range(len(cache)):
-                cache[idx][3] += pair_grad[idx]
-        for s, h, zl, dzl, dzd in cache:
+                cache[idx][4] += pair_grad[idx]
+        for s, x, h, zl, dzl, dzd in cache:
             dout = [dzl, dzd]
             for k in range(2):
                 gb2[k] += dout[k]
                 g = dout[k]
-                for j in range(HIDDEN_DIM):
+                for j in range(n_hidden):
                     gW2[k][j] += g * h[j]
-            dh = [0.0] * HIDDEN_DIM
-            for j in range(HIDDEN_DIM):
+            dh = [0.0] * n_hidden
+            for j in range(n_hidden):
                 ssum = 0.0
                 for k in range(2):
                     ssum += dout[k] * W2[k][j]
                 dh[j] = ssum * (1.0 - h[j] * h[j])
-            for j in range(HIDDEN_DIM):
+            for j in range(n_hidden):
                 gb1[j] += dh[j]
                 g = dh[j]
-                x = s["vec"]
                 row = gW1[j]
-                for i in range(EMB_DIM):
+                for i in range(n_in):
                     row[i] += g * x[i]
         # 梯度下降：权重 -= lr * (loss_grad + L2)；bias 不做衰减
-        for j in range(HIDDEN_DIM):
-            for i in range(EMB_DIM):
+        for j in range(n_hidden):
+            for i in range(n_in):
                 W1[j][i] -= lr * (gW1[j][i] + 1e-4 * W1[j][i])
             b1[j] -= lr * gb1[j]
         for k in range(2):
-            for j in range(HIDDEN_DIM):
+            for j in range(n_hidden):
                 W2[k][j] -= lr * (gW2[k][j] + 1e-4 * W2[k][j])
             b2[k] -= lr * gb2[k]
         if epoch > 25 and loss / max(1, n_total) < 2e-4:
@@ -893,6 +1016,11 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
         "encoder": ENCODER_VERSION,
         "has_pos": bool(pos), "has_neg": bool(neg),
         "n_pos": n_pos, "n_neg": n_neg,
+        "embedding_dim": len(samples[0]["vec"]) if samples else EMB_DIM_MAX,
+        "embedding_dim_max": EMB_DIM_MAX,
+        "model_in_dim": n_in,
+        "hidden_dim": n_hidden,
+        "hidden_dim_max": HIDDEN_DIM_MAX,
         "trained_at": time.time(),
     }
     return weights, meta

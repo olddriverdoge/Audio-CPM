@@ -886,7 +886,14 @@ class ApiRegression:
                 self.require(title not in summary, f"report should not list track titles: {title}")
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
-            return f"{m['version']} · {len(summary)} chars"
+            mm = m.get("meta") or {}
+            self.require(int(mm.get("embedding_dim") or 0) == 128 and
+                         int(mm.get("embedding_dim_max") or 0) == 128,
+                         f"v3 embedding should be 128-dim: {mm}")
+            self.require(64 <= int(mm.get("model_in_dim") or 0) <= 128 and
+                         16 <= int(mm.get("hidden_dim") or 0) <= 64,
+                         f"adaptive model dims invalid: {mm}")
+            return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')}"
 
         self.check("local neural training produces plain-language understanding", train_and_report)
 
