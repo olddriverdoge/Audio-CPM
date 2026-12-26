@@ -636,6 +636,7 @@ function createLibraryPanel() {
       Utils.escapeHtml(t.title || t.name) + '</span>' +
       (meta.length ? '<span class="lib-row-meta">' + meta.join('') + '</span>' : '') +
       '</span>' +
+      '<span class="pref-row-badge" data-pref-badge-path="' + Utils.escapeHtml(p) + '"></span>' +
       '<span class="lib-row-side">' + (side.length ? '<b>' + Utils.escapeHtml(side[0]) + '</b>' +
       Utils.escapeHtml(side.slice(1).join(' · ')) : '') + '</span></div>';
   }
@@ -1160,6 +1161,20 @@ function createLibraryPanel() {
   });
 
   if (scanBtn) scanBtn.addEventListener('click', () => startScan(false));
+  const libPrefBtn = document.getElementById('lib-pref-btn');
+  if (libPrefBtn) libPrefBtn.addEventListener('click', () => {
+    if (typeof PrefUI === 'undefined') return;
+    // 单曲库根目录直接展示曲目时 browseDir 可能为空，但当前范围明确就是该根目录。
+    const targetDir = browseDir || (selectedDirs.length === 1 ? selectedDirs[0] : '');
+    if (!targetDir) { Utils.toast('先进入一个曲库文件夹，再分析喜好', 'warn'); return; }
+    PrefUI.openFolderAnalysis(targetDir, 'library');
+  });
+  const libSelPref = document.getElementById('lib-sel-pref');
+  if (libSelPref) libSelPref.addEventListener('click', e => {
+    e.preventDefault(); e.stopPropagation();
+    if (typeof PrefUI === 'undefined') return;
+    PrefUI.openBatch(Array.from(sel));
+  });
   if (cancelBtn) cancelBtn.addEventListener('click', async () => {
     try { await Api.libraryCancel(); } catch (e) { Utils.toast('取消失败: ' + (e.message || e), 'warn'); }
     refreshState();
@@ -1318,5 +1333,6 @@ function createLibraryPanel() {
   }
 
   return Object.assign(fw, {back, canBack, backLabel, go, goFolder, selected,
+    currentDir: () => browseDir,
     clearSelection: clearSel, refreshAfterMove});
 }

@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="/css/overlays.css">
 <link rel="stylesheet" href="/css/workbench.css">
 <link rel="stylesheet" href="/css/library.css">
+<link rel="stylesheet" href="/css/preference.css">
 <link rel="stylesheet" href="/css/coverfx.css">
 </head>
 <body>
@@ -92,11 +93,13 @@
         <input type="search" id="search-input" placeholder="搜索当前目录">
         <button id="s1-view-btn" type="button" class="small" title="切换视图：列表 / 网格">列表</button>
         <button id="s1-size-btn" type="button" class="small hidden" title="封面尺寸：S / M / L">M</button>
+        <button id="browse-pref-btn" type="button" class="small pref-folder-btn" title="用当前模型分析当前文件夹的喜好">喜好分析</button>
         <span class="spacer"></span>
         <span class="sel-tools hidden" id="sel-tools">
           <span class="status" id="sel-info">未选择</span>
           <button id="btn-selall" class="small">全选</button>
           <button id="btn-selclear" class="small">清空</button>
+          <button id="btn-pref-batch" class="small">评价</button>
           <button id="btn-del" class="small danger" title="删除选中项（不可恢复）">删除</button>
         </span>
       </div>
@@ -377,6 +380,7 @@
     <div class="pb-swipe-peek" id="pb-swipe-peek" aria-hidden="true"></div>
   </div>
   <input type="range" class="pb-vol" id="pb-vol" min="0" max="1" step="0.01" value="1" title="音量">
+  <button type="button" class="pb-btn pb-pref-btn" id="pb-pref" title="喜好评价" aria-label="喜好评价">☆</button>
   <button type="button" class="pb-btn pb-expand-btn" id="pb-expand" title="展开为窗口组件" aria-label="展开为窗口组件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/></svg></button>
   <button type="button" class="pb-btn" id="pb-ext" title="用系统播放器打开">↗</button>
   <button type="button" class="pb-btn" id="pb-close" title="关闭播放条">✕</button>
@@ -398,6 +402,7 @@
         <button type="button" class="lib-search-clear hidden" id="lib-search-clear" title="清空">✕</button>
       </div>
       <button type="button" class="small primary" id="lib-scan">扫描</button>
+      <button type="button" class="small pref-folder-btn" id="lib-pref-btn" title="分析当前文件夹的喜好">喜好分析</button>
     </div>
     <div class="lib-fields" id="lib-fields" aria-label="搜索字段"></div>
     <div class="lib-browsebar">
@@ -409,6 +414,7 @@
       <span id="lib-sel-info">已选 0 首</span>
       <button type="button" class="small" id="lib-sel-all">全选</button>
       <button type="button" class="small" id="lib-sel-clear">清空</button>
+      <button type="button" class="small" id="lib-sel-pref">评价</button>
     </div>
     <div class="lib-progress hidden" id="lib-progress">
       <span id="lib-progress-text">准备扫描…</span>
@@ -535,6 +541,17 @@
         <div class="pf-sub" id="pf-sub">从文件浏览里点一首开始</div>
       </div>
     </div>
+    <div class="pf-pref" id="pf-pref">
+      <span class="pf-pref-label">喜好</span>
+      <span class="pref-stars" id="pf-pref-stars" role="group" aria-label="喜欢程度">
+        <button type="button" data-pref-star="1" title="1 星">★</button>
+        <button type="button" data-pref-star="2" title="2 星">★</button>
+        <button type="button" data-pref-star="3" title="3 星">★</button>
+        <button type="button" data-pref-star="4" title="4 星">★</button>
+        <button type="button" data-pref-star="5" title="5 星">★</button>
+      </span>
+      <button type="button" class="pref-dislike-btn" id="pf-pref-dislike">不喜欢</button>
+    </div>
     <div class="pf-seekrow">
       <span class="pf-time" id="pf-cur">0:00</span>
       <div class="pf-wavebox" id="pf-wave">
@@ -602,6 +619,34 @@
   </div>
   <div class="pf-idle-guard" id="pf-idle-guard" aria-hidden="true"></div>
   <b class="fw-resize" id="pf-resize" title="拖动调整大小（或双指捏合）"></b>
+</div>
+<!-- 个人喜好：独立训练与文本理解模块（与元数据批处理同级） -->
+<div class="fw-win pref-win hidden" id="fw-pref">
+  <div class="mf-head" id="fw-pref-head" title="拖动可移动">
+    <span class="mf-title">个人喜好</span>
+    <span class="mf-track" id="pref-head-state">本地学习</span>
+    <button type="button" class="sf-btn" id="fw-pref-min" title="收起">—</button>
+  </div>
+  <div class="fw-body pref-body" id="fw-pref-body">
+    <div class="pref-card">
+      <div class="pref-counts" id="pref-counts">正在读取本地数据…</div>
+      <div class="pref-actions">
+        <button type="button" class="small primary" id="pref-train-btn">开始训练</button>
+        <button type="button" class="small hidden" id="pref-rollback-btn">回滚上一版</button>
+        <label class="pref-auto"><input type="checkbox" id="pref-auto-train" checked> 充电时自动训练</label>
+      </div>
+      <div class="pref-train-status" id="pref-train-status"></div>
+    </div>
+    <div class="pref-card">
+      <div class="pref-section-title">AI 对我的理解</div>
+      <div class="pref-report" id="pref-report">完成一次训练后，这里会用文字写出模型目前对你喜好的理解。</div>
+    </div>
+    <div class="pref-card">
+      <div class="pref-section-title">怎么使用</div>
+      <div class="pref-help">在播放页或曲库给歌曲打星、点“不喜欢”。训练完成后，到任意文件夹点“喜好分析”，结果会显示在独立页面里，不会改变原有列表排序和滚动位置。</div>
+    </div>
+  </div>
+  <b class="fw-resize" id="fw-pref-resize" title="拖动调整大小"></b>
 </div>
 <div class="meta-float hidden" id="meta-float">
   <div class="mf-head" id="mf-head" title="拖动可移动">
@@ -804,6 +849,82 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
     </div>
   </div>
 </div>
+<!-- 底部播放条评价面板：选星级或不喜欢，一键生效可撤销 -->
+<div class="pref-overlay hidden" id="pref-rate-overlay" role="dialog" aria-modal="true" aria-label="喜好评价">
+  <div class="pref-sheet">
+    <div class="pref-sheet-head">
+      <b id="pref-rate-title">喜好评价</b>
+      <button type="button" class="small" id="pref-rate-close">✕</button>
+    </div>
+    <div class="pref-sheet-path" id="pref-rate-path"></div>
+    <div class="pref-rate-stars" id="pref-rate-stars" role="group" aria-label="星级">
+      <button type="button" data-pref-star="1" title="1 星">★</button>
+      <button type="button" data-pref-star="2" title="2 星">★</button>
+      <button type="button" data-pref-star="3" title="3 星">★</button>
+      <button type="button" data-pref-star="4" title="4 星">★</button>
+      <button type="button" data-pref-star="5" title="5 星">★</button>
+    </div>
+    <div class="pref-sheet-actions">
+      <button type="button" class="small pref-dislike-btn" id="pref-rate-dislike">不喜欢</button>
+      <button type="button" class="small" id="pref-rate-clear">清除评价</button>
+    </div>
+    <div class="pref-sheet-hint">星级表示喜欢程度；“不喜欢”作为明确负样保留。所有评价立即可撤销。</div>
+  </div>
+</div>
+
+<!-- 批量评价确认：先选动作，再确认应用到 N 项 -->
+<div class="pref-overlay hidden" id="pref-batch-overlay" role="dialog" aria-modal="true" aria-label="批量评价">
+  <div class="pref-sheet">
+    <div class="pref-sheet-head">
+      <b>批量评价</b>
+      <button type="button" class="small" id="pref-batch-close">✕</button>
+    </div>
+    <div class="pref-sheet-path" id="pref-batch-info">已选 0 项</div>
+    <div class="pref-batch-choices" id="pref-batch-choices">
+      <button type="button" class="small pref-batch-like on" data-batch-kind="like" data-star="5">全部 5 星</button>
+      <button type="button" class="small pref-batch-like" data-batch-kind="like" data-star="4">全部 4 星</button>
+      <button type="button" class="small pref-batch-like" data-batch-kind="like" data-star="3">全部 3 星</button>
+      <button type="button" class="small pref-batch-like" data-batch-kind="like" data-star="2">全部 2 星</button>
+      <button type="button" class="small pref-batch-like" data-batch-kind="like" data-star="1">全部 1 星</button>
+      <button type="button" class="small pref-dislike-btn" data-batch-kind="dislike">全部标记不喜欢</button>
+      <button type="button" class="small" data-batch-kind="clear">全部清除评价</button>
+    </div>
+    <div class="pref-sheet-actions">
+      <button type="button" class="small primary" id="pref-batch-confirm">确认应用到 0 项</button>
+    </div>
+    <div class="pref-sheet-hint">只处理选中的音频文件；非音频项会自动跳过。批量操作执行前需要这一次确认。</div>
+  </div>
+</div>
+
+<!-- 文件夹喜好分析：独立只读结果页，不改动底层曲库/文件管理列表 -->
+<div class="pref-analysis hidden" id="pref-analysis" role="dialog" aria-modal="true" aria-label="个人喜好分析">
+  <div class="pref-analysis-card">
+    <div class="pref-analysis-head">
+      <div class="pref-analysis-title">
+        <b>个人喜好分析</b>
+        <span id="pref-analysis-dir"></span>
+      </div>
+      <button type="button" class="small" id="pref-analysis-close">✕ 返回</button>
+    </div>
+    <div class="pref-analysis-meta" id="pref-analysis-meta"></div>
+    <div class="pref-analysis-progress" id="pref-analysis-progress"></div>
+    <div class="pref-analysis-body" id="pref-analysis-body">
+      <section class="pref-result-sec" id="pref-sec-liked">
+        <div class="pref-result-head"><b>可能喜欢</b><span id="pref-liked-count">0 首</span></div>
+        <div class="pref-result-list" id="pref-liked-list"><div class="pref-result-empty">等待分析…</div></div>
+      </section>
+      <section class="pref-result-sec" id="pref-sec-disliked">
+        <div class="pref-result-head"><b>可能不喜欢</b><span id="pref-disliked-count">0 首</span></div>
+        <div class="pref-result-list" id="pref-disliked-list"><div class="pref-result-empty">等待分析…</div></div>
+      </section>
+      <details class="pref-uncertain" id="pref-uncertain">
+        <summary>不确定或尚未分析 <span id="pref-uncertain-count">0 首</span></summary>
+        <div class="pref-result-list" id="pref-uncertain-list"></div>
+      </details>
+    </div>
+  </div>
+</div>
+
 <script src="/js/keys.js"></script>
 <script src="/js/store.js"></script>
 <script src="/js/memo.js"></script>
@@ -829,6 +950,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/filepicker.js"></script>
 <script src="/js/player.js"></script>
 <script src="/js/playpanel.js"></script>
+<script src="/js/preference.js"></script>
 <script src="/js/vfxtune.js"></script>
 <script src="/js/vfxpanel.js"></script>
 <script src="/js/library.js"></script>

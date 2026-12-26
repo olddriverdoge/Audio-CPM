@@ -80,6 +80,21 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
     cover = api / "in" / "Album A" / "cover.jpg"
     _color_image(ffmpeg, cover)
 
+    # 个人喜好：单独的低/高频测试曲目，供 API/UI 回归训练和目录分析使用。
+    pref = api / "pref"
+    (pref / "like").mkdir(parents=True, exist_ok=True)
+    (pref / "dislike").mkdir(parents=True, exist_ok=True)
+    pref_like_a = pref / "like" / "Like Low.flac"
+    pref_like_b = pref / "like" / "Like Mid.flac"
+    pref_dislike_a = pref / "dislike" / "Dislike High.flac"
+    pref_dislike_b = pref / "dislike" / "Dislike Very High.flac"
+    _tone(ffmpeg, pref_like_a, 220, 2.0, {"title": "Like Low", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_like_b, 440, 2.0, {"title": "Like Mid", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_dislike_a, 1800, 2.0, {"title": "Dislike High", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_dislike_b, 3000, 2.0, {"title": "Dislike Very High", "artist": "Pref Artist"})
+    pref_archive = pref / "Archive Dislike.flac"
+    _tone(ffmpeg, pref_archive, 1200, 1.0, {"title": "Archive Dislike", "artist": "Pref Artist"})
+
     track1 = api / "in" / "Album A" / "Track One.flac"
     _tone(ffmpeg, track1, 440, 2.0, {
         "title": "Track One", "artist": "Test Artist", "album": "Test Album",
@@ -137,6 +152,13 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
     shutil.copy2(track1, ui / "Trash" / "Delete Me.flac")
     shutil.copy2(track1, ui / "Convert In" / "Track To Convert.flac")
 
+    # 个人喜好：文件管理/曲库入口与批量评价专用目录，不被既有用例移动或修改。
+    ui_pref_dir = ui / "Pref Folder"
+    ui_pref_dir.mkdir(parents=True, exist_ok=True)
+    _tone(ffmpeg, ui_pref_dir / "Pref One.flac", 220, 2.0, {"title": "Pref One", "artist": "Pref Artist"})
+    _tone(ffmpeg, ui_pref_dir / "Pref Two.flac", 440, 2.0, {"title": "Pref Two", "artist": "Pref Artist"})
+    _tone(ffmpeg, ui_pref_dir / "Pref Three.flac", 1800, 2.0, {"title": "Pref Three", "artist": "Pref Artist"})
+
     # 曲库文件夹层级/多选移动专用目录树（与 Album A 隔离，避免影响播放管理目录用例）
     lib_tree = ui / "Lib Tree"
     lib_parent = lib_tree / "Parent"
@@ -171,6 +193,12 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "api_root": f"local:{api}",
         "ui_root": f"local:{ui}",
         "api_in": f"local:{api / 'in'}",
+        "pref_dir": f"local:{pref}",
+        "pref_like_a": f"local:{pref_like_a}",
+        "pref_like_b": f"local:{pref_like_b}",
+        "pref_dislike_a": f"local:{pref_dislike_a}",
+        "pref_dislike_b": f"local:{pref_dislike_b}",
+        "pref_archive": f"local:{pref_archive}",
         "album_a": f"local:{api / 'in' / 'Album A'}",
         "album_b": f"local:{api / 'in' / 'Album B'}",
         "cover_only": f"local:{api / 'in' / 'Cover Only'}",
@@ -193,6 +221,8 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "ui_out": f"local:{ui / 'out'}",
         "ui_delete_me": f"local:{ui / 'Trash' / 'Delete Me.flac'}",
         "ui_convert_track": f"local:{ui / 'Convert In' / 'Track To Convert.flac'}",
+        "ui_pref_dir": f"local:{ui_pref_dir}",
+        "ui_pref_one": f"local:{ui_pref_dir / 'Pref One.flac'}",
         "ui_lib_tree": f"local:{lib_tree}",
         "ui_lib_parent": f"local:{lib_parent}",
         "ui_lib_child": f"local:{lib_child}",

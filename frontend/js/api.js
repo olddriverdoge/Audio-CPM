@@ -9,7 +9,7 @@ const Api = (() => {
       let text = '';
       try { text = await r.text(); } catch (_) {}
       let msg = text;
-      try { const j = JSON.parse(text); msg = j.detail || j.message || text; } catch (_) {}
+      try { const j = JSON.parse(text); msg = j.error || j.detail || j.message || text; } catch (_) {}
       throw new Error(I18n.tr((msg || ('HTTP ' + r.status)).slice(0, 300)));
     }
     try { return await r.json(); }
@@ -84,6 +84,15 @@ const Api = (() => {
     libraryBrowse: path => jfetch('/api/library/browse?path=' + enc(path || '')),
     librarySearch: (q, fields) => jfetch('/api/library/search?q=' + enc(q || '') +
       '&fields=' + enc((fields || []).join(',')) + '&limit=200'),
+    prefState: () => jfetch('/api/preference/state'),
+    prefFeedback: (path, action, rating, source) => jpost('/api/preference/feedback', {path, action, rating: Number(rating) || 0, source: source || ''}),
+    prefBatch: (paths, action, rating, source) => jpost('/api/preference/feedback', {paths: paths || [], action, rating: Number(rating) || 0, source: source || 'batch'}),
+    prefSettings: data => jpost('/api/preference/settings', data || {}),
+    prefTrain: force => jpost('/api/preference/train', {force: force !== false, source: 'manual'}),
+    prefTrainState: () => jfetch('/api/preference/train/state'),
+    prefRollback: () => jpost('/api/preference/rollback', {}),
+    prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
+    prefAnalysisState: job => jfetch('/api/preference/analysis_state?job=' + enc(job || '')),
     libraryAlbum: path => jfetch('/api/library/album?path=' + enc(path)),
     libraryGroups: (field, q) => jfetch('/api/library/groups?field=' + enc(field || 'folder') +
       '&q=' + enc(q || '') + '&limit=800'),

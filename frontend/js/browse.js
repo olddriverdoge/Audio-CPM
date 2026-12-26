@@ -127,6 +127,7 @@ function createBrowseView(cfg) {
           : '<span class="name" data-act="probe" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
             '<span class="size">' + Utils.fmtSize(f.size) + '</span>' +
             '<span class="mtime">' + Utils.fmtTime(f.mtime) + '</span>') +
+        '<span class="pref-row-badge" data-pref-badge-path="' + esc(f.path) + '"></span>' +
         '</div>';
     }
     return html;
@@ -170,6 +171,7 @@ function createBrowseView(cfg) {
           '<span class="played-dot' + (played ? ' on' : '') + '"></span>' +
         '</div>' +
         '<div class="tile-name" data-act="probe" title="' + esc(f.name) + '">' + esc(f.name) + '</div>' +
+        '<span class="pref-row-badge" data-pref-badge-path="' + esc(f.path) + '"></span>' +
         '</div>';
     };
     if (st.folderOrder !== 'last') { for (const d of dirs) html += dirHtml(d); }

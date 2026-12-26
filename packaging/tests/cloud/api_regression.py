@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -831,10 +832,109 @@ class ApiRegression:
             return f"{len(posts)} control routes + spectrum/diag"
         self.check("all native playback routes have cloud fallbacks", playback_routes)
 
+    def test_preference(self):
+        fx = self.fx
+
+        def feedback_and_archive():
+            for ref, rating in ((fx["pref_like_a"], 5), (fx["pref_like_b"], 4)):
+                d = self.jpost("/api/preference/feedback", {
+                    "path": ref, "action": "like", "rating": rating, "source": "api_test"})
+                self.require(d.get("ok") is True, f"like failed {ref}: {d}")
+            for ref in (fx["pref_dislike_a"], fx["pref_dislike_b"]):
+                d = self.jpost("/api/preference/feedback", {
+                    "path": ref, "action": "dislike", "source": "api_test"})
+                self.require(d.get("ok") is True, f"dislike failed {ref}: {d}")
+            # 永久封存：对独立曲目点不喜欢后删除文件，封存计数和标签记录仍在。
+            archive_file = Path(self.local_path(fx["pref_archive"]))
+            d = self.jpost("/api/preference/feedback", {
+                "path": str(archive_file), "action": "dislike", "source": "api_test"})
+            self.require(d.get("ok") is True, f"archive dislike failed: {d}")
+            st1 = self.jget("/api/preference/state")
+            before = int(st1["counts"]["archiveCount"])
+            archive_file.unlink()
+            st2 = self.jget("/api/preference/state")
+            self.require(int(st2["counts"]["archiveCount"]) == before,
+                         f"archive count changed after delete: {before} -> {st2['counts']}")
+            lab = (st2.get("labels") or {}).get(str(archive_file))
+            self.require(lab and lab.get("disliked") is True and lab.get("pathExists") is False,
+                         f"deleted dislike label missing: {lab}")
+            self.require(int(st2["counts"]["unavailable"]) >= 1, f"unavailable count: {st2['counts']}")
+            return f"likes=2 dislikes=2 archive={before} persists after file delete"
+
+        self.check("preference explicit feedback + sealed dislike archive", feedback_and_archive)
+
+        def train_and_report():
+            d = self.jpost("/api/preference/train", {"force": True})
+            self.require(d.get("ok") is True and d.get("started") is True, f"train start: {d}")
+            deadline = time.time() + 45
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(not t.get("running") and t.get("phase") == "done", f"train state: {t}")
+            st = self.jget("/api/preference/state")
+            m = st.get("model") or {}
+            summary = m.get("summary") or ""
+            self.require(bool(m.get("version")), f"no active model: {m}")
+            self.require("我目前对你的理解" in summary and "喜欢" in summary and "不喜欢" in summary,
+                         f"natural-language summary missing: {summary[:160]}")
+            for bad in ("AUC", "损失值", "准确率", "model comparison"):
+                self.require(bad not in summary, f"technical metric leaked into summary: {bad}")
+            return f"{m['version']} · {len(summary)} chars"
+
+        self.check("local neural training produces plain-language understanding", train_and_report)
+
+        def analyze_folder():
+            d = self.jpost("/api/preference/analyze", {
+                "dir": fx["pref_dir"], "includeSubdirs": True})
+            self.require(d.get("ok") is True and d.get("job"), f"analyze start: {d}")
+            job = d["job"]
+            deadline = time.time() + 45
+            out = {}
+            while time.time() < deadline:
+                out = self.jget("/api/preference/analysis_state", params={"job": job})
+                if not out.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(out.get("ok") and out.get("status") == "done", f"analysis state: {out}")
+            liked = out.get("liked") or []
+            disliked = out.get("disliked") or []
+            self.require(len(liked) >= 2 and len(disliked) >= 2,
+                         f"expected both groups, got {out.get('counts')}")
+            ltitles = {x.get("title") for x in liked}
+            dtitles = {x.get("title") for x in disliked}
+            self.require("Like Low" in ltitles and "Like Mid" in ltitles, f"liked titles: {ltitles}")
+            self.require("Dislike High" in dtitles and "Dislike Very High" in dtitles,
+                         f"disliked titles: {dtitles}")
+            self.require(not (ltitles & dtitles), "same track in liked and disliked")
+            scores = [float(x.get("likeScore") or 0) for x in liked]
+            self.require(scores == sorted(scores, reverse=True), f"liked not sorted desc: {scores}")
+            self.require(all(x.get("bucket") == "liked" for x in liked), "liked bucket mismatch")
+            self.require(all(x.get("bucket") == "disliked" for x in disliked), "disliked bucket mismatch")
+            return f"liked={len(liked)} disliked={len(disliked)} uncertain={len(out.get('uncertain') or [])}"
+
+        self.check("folder analysis returns ranked liked + disliked", analyze_folder)
+
+        def settings_and_errors():
+            st = self.jpost("/api/preference/settings", {"auto_train": False, "auto_threshold": 6})
+            self.require(st.get("ok") is True and st["auto"]["enabled"] is False, f"settings: {st}")
+            st = self.jpost("/api/preference/settings", {"auto_train": True})
+            self.require(st["auto"]["enabled"] is True, f"settings restore: {st}")
+            bad = self.post("/api/preference/analyze", {"dir": "/definitely/not/here"})
+            self.require(bad.status_code == 400, f"bad dir should be 400: {bad.status_code}")
+            bad2 = self.post("/api/preference/feedback", {"path": fx["pref_like_a"], "action": "like", "rating": 9})
+            self.require(bad2.status_code == 400, f"bad rating should be 400: {bad2.status_code}")
+            return "settings + invalid dir/rating rejected"
+
+        self.check("preference settings and validation", settings_and_errors)
+
     def run(self):
         self.test_static_and_capabilities()
         self.test_browse_and_metadata()
         self.test_library()
+        self.test_preference()
         self.test_media()
         self.test_filesystem()
         self.test_storage_sources()

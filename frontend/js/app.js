@@ -4,7 +4,7 @@ const App = (() => {
   let metaFloat = null, tree = null, playPanel = null, audioPanel = null;
   let currentPath = '';
   let currentParent = '';
-  let fwBrowse = null, fwTask = null, fwTree = null, fwLibrary = null;
+  let fwBrowse = null, fwTask = null, fwTree = null, fwLibrary = null, fwPref = null;
   const MODULE_REGISTRY = {};
 
   function viewMode() { return Store.get(K.viewMode, 'list') === 'grid' ? 'grid' : 'list'; }
@@ -1038,10 +1038,21 @@ const App = (() => {
     });
 
     if (typeof createLibraryPanel === 'function') fwLibrary = createLibraryPanel();
+    if (typeof PrefUI !== 'undefined') {
+      fwPref = createFloatWin({
+        winId: 'fw-pref', headId: 'fw-pref-head', resizeId: 'fw-pref-resize',
+        minId: 'fw-pref-min', storeKey: 'ac3_win_pref',
+        defW: Math.min(520, window.innerWidth - 24),
+        defH: Math.min(560, window.innerHeight - 190),
+        minW: 300, minH: 260,
+        onOpen: () => { try { PrefUI.refresh(); } catch (_) {} }
+      });
+    }
     MODULE_REGISTRY.browse = {win: 'fw-browse', fw: fwBrowse};
     MODULE_REGISTRY.task = {win: 'fw-task', fw: fwTask};
     MODULE_REGISTRY.tree = {win: 'fw-tree', fw: fwTree};
     MODULE_REGISTRY.library = {win: 'fw-library', fw: fwLibrary};
+    if (fwPref) MODULE_REGISTRY.pref = {win: 'fw-pref', fw: fwPref};
     if (typeof createPlayPanel === 'function') playPanel = createPlayPanel();
     MODULE_REGISTRY.play = {win: 'play-float', fw: playPanel};
     if (typeof createAudioPanel === 'function') audioPanel = createAudioPanel();
@@ -1072,7 +1083,7 @@ const App = (() => {
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
-      audio: '音频输出', meta: '元数据', log: '日志'
+      audio: '音频输出', pref: '个人喜好', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
@@ -1210,6 +1221,16 @@ const App = (() => {
     if (selDel) selDel.addEventListener('click', () => {
       if (bv) Promise.resolve(bv.deleteSelected()).catch(e => Utils.toast('删除失败: ' + (e && e.message || e), 'err'));
     });
+    const prefBatchBtn = document.getElementById('btn-pref-batch');
+    if (prefBatchBtn) prefBatchBtn.addEventListener('click', () => {
+      if (typeof PrefUI !== 'undefined' && bv) PrefUI.openBatch(bv.selected());
+    });
+    const browsePrefBtn = document.getElementById('browse-pref-btn');
+    if (browsePrefBtn) browsePrefBtn.addEventListener('click', () => {
+      if (typeof PrefUI === 'undefined') return;
+      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
+      PrefUI.openFolderAnalysis(currentPath, 'browse');
+    });
     /* 目标目录树头部的“展开/收起”：之前只有函数没有绑定按钮，点了完全没反应 */
     const treeExpand = document.getElementById('tree-expand-one');
     const treeCollapse = document.getElementById('tree-collapse-all');
@@ -1312,6 +1333,7 @@ const App = (() => {
     applyCanvasPan(savedPan && savedPan.x, savedPan && savedPan.y, false);
     setUiScale(Store.get(K.uiScale, 1), false);
     initMods();
+    if (typeof PrefUI !== 'undefined') { try { PrefUI.init(); } catch (_) {} }
     initHandLock();
     if (typeof CoverFx !== 'undefined') CoverFx.init();
     if (typeof SceneStore !== 'undefined') SceneStore.init();

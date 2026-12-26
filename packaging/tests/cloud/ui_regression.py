@@ -7,6 +7,7 @@ real device.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import time
@@ -2306,6 +2307,215 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             return f"float progress {first:.1f}s -> {second:.1f}s"
         self.check("float overlay progress advances", run)
 
+    def test_preference_ui(self):
+        page = self.page
+        fx = self.fx
+
+        def prepare_model():
+            # 直接跑 UI 套件时也能自给自足：通过同源 fetch 写入显式评价并训练一次。
+            res = page.evaluate("""async (fx) => {
+              let st = await (await fetch('/api/preference/state')).json();
+              if (!st.model) {
+                const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
+                await post('/api/preference/feedback', {path: fx.pref_like_a, action: 'like', rating: 5, source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_like_b, action: 'like', rating: 4, source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_dislike_a, action: 'dislike', source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_dislike_b, action: 'dislike', source: 'ui_test'});
+                await post('/api/preference/train', {force: true});
+                for (let i = 0; i < 120; i++) {
+                  const t = await (await fetch('/api/preference/train/state')).json();
+                  if (!t.training.running) break;
+                  await new Promise(r => setTimeout(r, 150));
+                }
+                st = await (await fetch('/api/preference/state')).json();
+              }
+              await PrefUI.refresh();
+              return {ok: !!st.model, version: st.model && st.model.version, summary: st.model && st.model.summary};
+            }""", fx)
+            self.require(res.get("ok") and res.get("version"), f"preference model not prepared: {res}")
+            self.require("我目前对你的理解" in (res.get("summary") or ""), f"plain summary missing: {res}")
+            return res["version"]
+
+        self.check("preference: prepare local model", prepare_model)
+
+        def bottom_bar_rating_and_dislike():
+            page.evaluate("App.setPlayViewMode('bar-wave')")
+            page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_track1"]))
+            page.wait_for_function("() => Player.current && document.getElementById('pb-pref') && document.getElementById('player-bar').classList.contains('hidden') === false", timeout=12000)
+            page.wait_for_timeout(450)
+            page.click("#pb-pref")
+            page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
+            self.require(fx["ui_track1"].replace("local:", "") in page.inner_text("#pref-rate-path"),
+                         "rate sheet should show current path")
+            page.click('#pref-rate-stars [data-pref-star="3"]')
+            page.wait_for_function("() => document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=6000)
+            lab = page.evaluate("() => PrefUI.labelOf(Player.current)")
+            self.require(int(lab.get("rating") or 0) == 3 and not lab.get("disliked"), f"star not saved: {lab}")
+            self.require(page.inner_text("#pb-pref").strip() == "★3", f"bottom badge text: {page.inner_text('#pb-pref')}")
+            page.click("#pb-pref")
+            page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
+            page.click("#pref-rate-dislike")
+            page.wait_for_function("() => document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=6000)
+            lab = page.evaluate("() => PrefUI.labelOf(Player.current)")
+            self.require(lab.get("disliked") is True and int(lab.get("rating") or 0) == 0, f"dislike not saved: {lab}")
+            self.require("disliked" in (page.get_attribute("#pb-pref", "class") or ""), "bottom dislike state missing")
+            return "bottom bar sheet: 3 stars -> dislike"
+
+        self.check("preference: bottom bar rating sheet", bottom_bar_rating_and_dislike)
+
+        def play_manager_rating_and_row_badge():
+            page.evaluate("App.openModule('play')")
+            page.wait_for_function("() => !document.getElementById('play-float').classList.contains('hidden')", timeout=4000)
+            page.wait_for_timeout(500)
+            page.click('#pf-pref-stars [data-pref-star="4"]')
+            page.wait_for_function("() => Number(PrefUI.labelOf(Player.current).rating) === 4", timeout=8000)
+            self.require(page.inner_text("#pf-pref-dislike").strip() == "不喜欢",
+                         f"dislike button should reset: {page.inner_text('#pf-pref-dislike')}")
+            page.click("#pf-pref-dislike")
+            page.wait_for_function("() => PrefUI.labelOf(Player.current).disliked === true", timeout=8000)
+            self.require(page.inner_text("#pf-pref-dislike").strip() == "已不喜欢", "dislike state text missing")
+            # 收起到曲库/文件管理可复用的状态：恢复 4 星，用于检查列表行徽标
+            page.click("#pf-pref-dislike")
+            page.wait_for_function("() => PrefUI.labelOf(Player.current).disliked === false", timeout=8000)
+            page.click('#pf-pref-stars [data-pref-star="4"]')
+            page.wait_for_function("() => Number(PrefUI.labelOf(Player.current).rating) === 4", timeout=8000)
+            page.evaluate("App.openModule('browse')")
+            page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_album_a"]))
+            page.wait_for_function("() => App.path && App.path.indexOf('Album A') >= 0", timeout=10000)
+            page.wait_for_timeout(600)
+            badge = page.evaluate("""() => {
+              const el = Array.from(document.querySelectorAll('#view1 [data-pref-badge-path]'))
+                .find(x => x.dataset.prefBadgePath.indexOf('Track One.flac') >= 0);
+              return el ? el.textContent : '';
+            }""")
+            self.require(badge.strip() == "★4", f"row badge not updated: {badge!r}")
+            return "play manager stars/dislike + file row badge"
+
+        self.check("preference: play manager rating and row badge", play_manager_rating_and_row_badge)
+
+        def batch_confirmation():
+            page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_pref_dir"]))
+            page.wait_for_function("() => App.path && App.path.indexOf('Pref Folder') >= 0 && document.querySelectorAll('#view1 .item.file').length >= 3", timeout=10000)
+            page.wait_for_timeout(400)
+            first = page.locator("#view1 .item.file").first
+            target = first.get_attribute("data-path")
+            box = first.bounding_box()
+            self.require(box is not None, "first file row has no box")
+            page.mouse.move(box["x"] + min(120, box["width"] / 3), box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.wait_for_timeout(650)
+            page.mouse.up()
+            page.wait_for_function("() => !document.getElementById('sel-tools').classList.contains('hidden')", timeout=4000)
+            page.click("#btn-pref-batch")
+            page.wait_for_function("() => !document.getElementById('pref-batch-overlay').classList.contains('hidden')", timeout=4000)
+            self.require("1" in page.inner_text("#pref-batch-info"), "batch sheet count mismatch")
+            page.click('#pref-batch-choices [data-batch-kind="like"][data-star="5"]')
+            self.require(page.is_enabled("#pref-batch-confirm"), "batch confirm button disabled")
+            with page.expect_response(lambda r: "/api/preference/feedback" in r.url and r.request.method == "POST", timeout=10000) as resp_info:
+                page.click("#pref-batch-confirm")
+            resp = resp_info.value
+            self.require(resp.status == 200, f"batch HTTP {resp.status}: {resp.text()[:200]}")
+            page.wait_for_function("() => document.getElementById('pref-batch-overlay').classList.contains('hidden')", timeout=10000)
+            lab = page.evaluate("p => PrefUI.labelOf(p)", target)
+            self.require(int(lab.get("rating") or 0) == 5 and not lab.get("disliked"), f"batch rating not saved: {lab}")
+            return f"batch 5-star applied to {target.rsplit('/', 1)[-1]}"
+
+        self.check("preference: batch rating requires confirmation", batch_confirmation)
+
+        def training_module():
+            page.evaluate("App.openModule('pref')")
+            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
+            page.wait_for_timeout(500)
+            counts = page.inner_text("#pref-counts")
+            self.require("喜欢" in counts and "不喜欢" in counts and "封存记录" in counts, f"counts missing: {counts}")
+            report = page.inner_text("#pref-report")
+            self.require("我目前对你的理解" in report, f"summary not shown before train: {report[:80]}")
+            page.click("#pref-train-btn")
+            page.wait_for_function("""() => {
+              const s = document.getElementById('pref-train-status').textContent || '';
+              return s.indexOf('训练完成') >= 0;
+            }""", timeout=30000)
+            report = page.inner_text("#pref-report")
+            self.require("我目前对你的理解" in report and "喜欢" in report, f"summary missing after train: {report[:100]}")
+            for bad in ("AUC", "损失值", "准确率"):
+                self.require(bad not in report, f"technical metric leaked: {bad}")
+            self.require(page.locator("#pref-rollback-btn").is_visible(), "rollback should appear after second model")
+            return "module counts + manual train + plain-language report"
+
+        self.check("preference: standalone training module", training_module)
+
+        def folder_analysis_both_entries():
+            # 1) 文件管理入口：App.browse 当前目录 → 点击“喜好分析”
+            page.evaluate("App.openModule('browse')")
+            page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_pref_dir"]))
+            page.wait_for_function("() => App.path && App.path.indexOf('Pref Folder') >= 0", timeout=10000)
+            page.wait_for_timeout(500)
+            before_path = page.evaluate("() => App.path")
+            before_rows = page.locator("#view1 .item.file").count()
+            page.click("#browse-pref-btn")
+            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function("""() => {
+              const p = document.getElementById('pref-analysis-progress').textContent || '';
+              return p.indexOf('分析完成') >= 0;
+            }""", timeout=40000)
+            info = page.evaluate("""() => {
+              const num = id => parseInt(((document.getElementById(id) || {}).textContent || '0').replace(/[^0-9]/g, ''), 10) || 0;
+              return {
+                likedRows: document.querySelectorAll('#pref-liked-list .pref-result-row').length,
+                dislikedRows: document.querySelectorAll('#pref-disliked-list .pref-result-row').length,
+                uncertainRows: document.querySelectorAll('#pref-uncertain-list .pref-result-row').length,
+                likedText: num('pref-liked-count'), dislikedText: num('pref-disliked-count'), uncertainText: num('pref-uncertain-count')
+              };
+            }""")
+            liked = int(info["likedRows"])
+            disliked = int(info["dislikedRows"])
+            total_rows = liked + disliked + int(info["uncertainRows"])
+            total_text = int(info["likedText"]) + int(info["dislikedText"]) + int(info["uncertainText"])
+            self.require(liked >= 1, f"expected at least one liked result: {info}")
+            self.require(total_rows >= 3 and total_text == total_rows,
+                         f"analysis counts inconsistent: {info}")
+            self.require(before_path == fx["ui_pref_dir"], f"analysis changed App.path: {before_path}")
+            self.require(page.locator("#view1 .item.file").count() == before_rows,
+                         "analysis changed underlying browse list")
+            page.click("#pref-analysis-close")
+            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
+            self.require(page.evaluate("() => App.path") == before_path, "path changed after closing analysis")
+
+            # 2) 曲库入口：配置单个曲库目录后自动进入，再点“喜好分析”
+            page.evaluate("""async (dir) => {
+              const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
+              await post('/api/library/config', {dirs:[dir]});
+              await post('/api/library/scan', {force: false});
+              for (let i = 0; i < 80; i++) {
+                const st = await (await fetch('/api/library/state')).json();
+                if (!st.scanning) break;
+                await new Promise(r => setTimeout(r, 150));
+              }
+            }""", fx["ui_pref_dir"].replace("local:", ""))
+            page.reload(wait_until="load", timeout=20000)
+            page.wait_for_function("typeof App !== 'undefined' && typeof PrefUI !== 'undefined'", timeout=15000)
+            page.wait_for_timeout(800)
+            page.evaluate("App.openModule('library')")
+            page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=4000)
+            page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=12000)
+            lib_rows_before = page.locator("#lib-list .lib-row[data-path]").count()
+            page.click("#lib-pref-btn")
+            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function("""() => {
+              const p = document.getElementById('pref-analysis-progress').textContent || '';
+              return p.indexOf('分析完成') >= 0;
+            }""", timeout=40000)
+            self.require(page.locator("#pref-liked-list .pref-result-row").count() +
+                         page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
+                         "library analysis produced no result rows")
+            page.click("#pref-analysis-close")
+            page.wait_for_timeout(250)
+            self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
+                         "library list changed after closing analysis")
+            return f"file manager liked={liked}, library entry works, original lists preserved"
+
+        self.check("preference: folder analysis from browse and library", folder_analysis_both_entries)
+
     def run(self):
         with sync_playwright() as p:
             launch_kwargs = {"headless": True}
@@ -2333,6 +2543,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_library_folder_wave_selection()
                 self.fresh_page()
                 self.test_selection_and_delete()
+                self.fresh_page()
+                self.test_preference_ui()
                 self.fresh_page()
                 self.test_play_view_modes_and_immersion()
                 self.fresh_page()
