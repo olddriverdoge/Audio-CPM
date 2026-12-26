@@ -242,9 +242,90 @@ const TaskRunner = (() => {
     } catch (e) { lg('err', '删除失败: ' + e.message); }
   }
 
+  /* 每次执行批处理前的全局置顶确认：避免误触直接改动文件。
+     展示本次将要执行的关键参数（尤其是删除源文件、仅处理选中项等），
+     只有用户明确点“确认执行”才真正发请求；取消/点遮罩/按 Esc 都不执行。 */
+  function showConfirm(cfg) {
+    return new Promise(resolve => {
+      const box = document.getElementById('batch-confirm');
+      const body = document.getElementById('batch-confirm-body');
+      const btnOk = document.getElementById('batch-confirm-ok');
+      const btnCancel = document.getElementById('batch-confirm-cancel');
+      if (!box || !body || !btnOk || !btnCancel) { resolve(true); return; }
+      const esc = v => (typeof Utils !== 'undefined' && Utils.escapeHtml)
+        ? Utils.escapeHtml(String(v == null ? '' : v)) : String(v == null ? '' : v);
+      const dispPath = v => String(v || '').replace(/^local:/, '');
+      const taskLabels = {convert: '转换格式', tags: '重命名', metadata: '编辑元数据', cover: '替换封面'};
+      const rows = [];
+      const add = (k, v) => rows.push('<div class="batch-confirm-row"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></div>');
+      add('任务', taskLabels[cfg.task] || cfg.task);
+      if (cfg.only_files && cfg.only_files.length) {
+        add('处理范围', '仅选中的 ' + cfg.only_files.length + ' 个文件');
+        add('所在目录', dispPath(cfg.path));
+      } else {
+        add('处理范围', '整个当前目录');
+        add('目录', dispPath(cfg.path));
+      }
+      if (cfg.task === 'convert') {
+        add('目标格式', String(cfg.format || '').toUpperCase());
+        add('输出目录', cfg.output_dir ? dispPath(cfg.output_dir) : '默认（源文件同目录）');
+        add('同时写标签', cfg.also_tags ? '是' : '否');
+        if (cfg.name_pattern && cfg.name_pattern.trim()) add('重命名规则', cfg.name_pattern.trim());
+        if (cfg.delete_source) rows.push('<div class="batch-confirm-warn">已勾选“删除源文件”：转换成功后将删除原文件，请确认已了解该操作。</div>');
+      } else if (cfg.task === 'tags') {
+        add('命名规则', (cfg.name_pattern || '').trim() || '默认格式');
+      } else if (cfg.task === 'metadata') {
+        add('写入方式', cfg.meta_mode === 'regex' ? '正则处理已有标签' : '直接填写标签');
+        if (cfg.meta_mode === 'regex') {
+          const rp = cfg.regex_params || cfg.regex || {};
+          add('正则操作', String(cfg.regex_op || rp.op || ''));
+          if (rp.pattern !== undefined) add('匹配表达式', rp.pattern);
+          if (rp.replacement !== undefined) add('替换文本', rp.replacement);
+          if (rp.keep !== undefined) add('保留规则', rp.keep);
+        } else {
+          const tags = cfg.tags || {};
+          const keys = Object.keys(tags);
+          add('填写标签', keys.length ? keys.map(k => k + '=' + tags[k]).join('；') : '（未填写，将仅按文件名模板处理）');
+        }
+        if (cfg.filename_template && cfg.filename_template !== 'auto') add('文件名模板', cfg.filename_template);
+        add('跳过已有值', cfg.skip_existing ? '是' : '否');
+      } else if (cfg.task === 'cover') {
+        add('封面图片', cfg.cover_path ? dispPath(cfg.cover_path) : '从音频同目录查找 cover/folder/front');
+      }
+      body.innerHTML = rows.join('');
+      btnOk.disabled = false;
+      btnCancel.disabled = false;
+      btnOk.textContent = '确认执行';
+      const prevFocus = document.activeElement;
+      const cleanup = (ok) => {
+        box.classList.add('hidden');
+        box.onclick = null;
+        btnOk.onclick = null;
+        btnCancel.onclick = null;
+        document.removeEventListener('keydown', onKey, true);
+        try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (_) {}
+        resolve(!!ok);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup(false); }
+        else if (e.key === 'Enter' && document.activeElement === btnCancel) { e.preventDefault(); cleanup(false); }
+      };
+      btnOk.onclick = (e) => { e.preventDefault(); e.stopPropagation(); cleanup(true); };
+      btnCancel.onclick = (e) => { e.preventDefault(); e.stopPropagation(); cleanup(false); };
+      box.onclick = (e) => { if (e.target === box) cleanup(false); };
+      document.addEventListener('keydown', onKey, true);
+      box.classList.remove('hidden');
+      setTimeout(() => { try { btnCancel.focus(); } catch (_) {} }, 30);
+    });
+  }
   async function start() {
     const cfg = collectConfig();
     if (!cfg.path) { alert('请先选择目录'); return; }
+    const confirmed = await showConfirm(cfg);
+    if (!confirmed) return;
+    return runTask(cfg);
+  }
+  async function runTask(cfg) {
     if (typeof Logs !== 'undefined') Logs.clear('process');
     const bar = document.getElementById('progress-bar');
     bar.style.width = '0%';
@@ -503,6 +584,6 @@ const TaskRunner = (() => {
     checkUnfinished();
   }
 
-  return {init, syncUI, loadTaskPresets, applyPreset, saveAsPreset, deletePreset, start, previewNames, previewMetadata,
-          openCoverEditor, currentTask, collectConfig, checkUnfinished};
+  return {init, syncUI, loadTaskPresets, applyPreset, saveAsPreset, deletePreset, start, runTask, showConfirm,
+          previewNames, previewMetadata, openCoverEditor, currentTask, collectConfig, checkUnfinished};
 })();

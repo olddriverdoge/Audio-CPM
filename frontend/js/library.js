@@ -30,6 +30,10 @@ function createLibraryPanel() {
   const pickerList = document.getElementById('lib-picker-list');
   const pickerPath = document.getElementById('lib-picker-path');
   const pickerChoose = document.getElementById('lib-picker-choose');
+  const selToolsEl = document.getElementById('lib-sel-tools');
+  const selInfoEl = document.getElementById('lib-sel-info');
+  const selAllBtn = document.getElementById('lib-sel-all');
+  const selClearBtn = document.getElementById('lib-sel-clear');
 
   const FIELD_DEFS = [
     ['title', '标题'],
@@ -71,6 +75,16 @@ function createLibraryPanel() {
   let browseDim = '';
   let browseKey = '';
   let browseLabel = '';
+  /* 按文件夹浏览：目录层级单独记录（folder 维度不再走扁平分组），
+     browseDir 使用接口返回的 local:/... 形式，便于缓存键与后端一致。 */
+  let browseDir = '';
+  let browseDirParent = '';
+  let browseRoots = [];
+  /* 曲库多选：与文件管理长期共用的 MoveMgr 联动，选中项为曲目路径 local:/... */
+  let selMode = false;
+  const sel = new Set();
+  let libPress = null;
+  let libSuppressClickUntil = 0;
   let fields = Store.get('ac3_library_fields', DEFAULT_FIELDS);
   if (!Array.isArray(fields) || !fields.length) fields = DEFAULT_FIELDS.slice();
   fields = fields.filter(f => FIELD_LABEL[f]);
@@ -116,18 +130,54 @@ function createLibraryPanel() {
 
   function renderBrowse() {
     if (!browseEl) return;
-    browseEl.innerHTML = GROUP_DEFS.map(([f, label]) =>
-      '<button type="button" class="lib-field lib-browse-chip' +
-      (browseDim === f && !browseKey ? ' on' : '') + (browseDim === f && browseKey ? ' on dim' : '') +
-      '" data-group="' + f + '" aria-pressed="' + (browseDim === f ? 'true' : 'false') + '">' +
-      Utils.escapeHtml(tr(label)) + '</button>').join('');
+    browseEl.innerHTML = GROUP_DEFS.map(([f, label]) => {
+      const inSub = f === 'folder' ? !!browseDir : !!browseKey;
+      const on = browseDim === f;
+      return '<button type="button" class="lib-field lib-browse-chip' +
+        (on && !inSub ? ' on' : '') + (on && inSub ? ' on dim' : '') +
+        '" data-group="' + f + '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
+        Utils.escapeHtml(tr(label)) + '</button>';
+    }).join('');
   }
 
-  /* 面包屑只在"下钻到组内"时出现，点它回上一层分组。 */
+  /* 面包屑：普通维度下钻时回上一层分组；按文件夹浏览时展示可点击的多级目录路径。 */
   function renderCrumb() {
     if (!crumbEl) return;
     const q = String((searchEl && searchEl.value) || '').trim();
-    const show = !!browseDim && !!browseKey && !q;
+    if (browseDim === 'folder' && !q) {
+      if (!browseDir) { crumbEl.classList.add('hidden'); crumbEl.innerHTML = ''; return; }
+      const curPlain = stripLocal(browseDir).replace(/\/+$/, '') || '/';
+      // 找到包含当前目录的曲库根，从根开始生成路径段（根名 + 各级子目录）
+      let base = '';
+      for (const r of browseRoots) {
+        const rp = stripLocal(r).replace(/\/+$/, '');
+        if (!rp) continue;
+        if (curPlain === rp || curPlain.indexOf(rp + '/') === 0) {
+          if (rp.length > base.length) base = rp;
+        }
+      }
+      const segs = [];
+      if (base) {
+        segs.push({path: base, name: shortName(base)});
+        const rest = curPlain.slice(base.length).split('/').filter(Boolean);
+        let acc = base;
+        rest.forEach(part => { acc += '/' + part; segs.push({path: acc, name: part}); });
+      } else {
+        const parts = curPlain.split('/').filter(Boolean);
+        let acc = '';
+        parts.forEach(part => { acc += '/' + part; segs.push({path: acc, name: part}); });
+      }
+      crumbEl.classList.remove('hidden');
+      crumbEl.innerHTML = segs.map((sg, i) => {
+        const isCur = i === segs.length - 1;
+        return (i ? '<span class="lib-crumb-sep">›</span>' : '') +
+          '<button type="button" class="lib-crumb-seg' + (isCur ? ' cur' : '') +
+          '" data-crumb-dir="' + Utils.escapeHtml(sg.path) + '" title="' +
+          Utils.escapeHtml(sg.path) + '">' + Utils.escapeHtml(sg.name) + '</button>';
+      }).join('');
+      return;
+    }
+    const show = browseDim !== 'folder' && !!browseDim && !!browseKey && !q;
     crumbEl.classList.toggle('hidden', !show);
     if (!show) { crumbEl.innerHTML = ''; return; }
     crumbEl.innerHTML =
@@ -284,22 +334,40 @@ function createLibraryPanel() {
   function viewKey() {
     const q = currentQuery();
     if (q) return 'search:' + q + '|' + fields.join(',');
+    if (browseDim === 'folder') return 'dir:' + browseDir;
     if (browseDim && browseKey) return 'group:' + browseDim + ':' + browseKey;
     if (browseDim) return 'groups:' + browseDim;
     return 'search:';
   }
   const listMemoKey = () => 'lib:' + lastListViewKey;
+  const normPath = p => String(p || '').replace(/^local:/, '');
+  /* 滚动保存策略：只跳过“加载占位中”和“值与 Memo 已存目标相同”的程序性事件，
+     不按时间封窗；用户哪怕刚切目录就立刻滑动，也不会丢掉这一次入口位置。 */
+  function guardLibScroll() {}
   function snapshotScroll() {
-    if (listEl && lastListViewKey) Memo.saveScroll(listMemoKey(), listEl.scrollTop);
+    if (!listEl || !lastListViewKey) return;
+    if (listEl.classList.contains('lib-loading')) return;
+    if (searching && listEl.querySelector('.lib-empty')) return;
+    Memo.saveScroll(listMemoKey(), listEl.scrollTop);
   }
   function persistView() {
-    Memo.setView('lib', {dim: browseDim, key: browseKey, label: browseLabel, q: currentQuery()});
+    Memo.setView('lib', {dim: browseDim, key: browseKey, label: browseLabel, dir: browseDir, q: currentQuery()});
   }
   function restoreView() {
-    const v = Memo.view('lib', {dim: '', key: '', label: '', q: ''});
+    const v = Memo.view('lib', {dim: '', key: '', label: '', dir: '', q: ''});
     browseDim = GROUP_LABEL[v.dim] ? v.dim : '';
-    browseKey = browseDim ? String(v.key || '') : '';
-    browseLabel = browseKey ? String(v.label || v.key || '') : '';
+    if (browseDim === 'folder') {
+      // 旧版本记忆里 folder 维度的 key 是扁平分组名，不是目录路径；只恢复有 dir 的层级状态
+      browseDir = (v.dir && String(v.dir).startsWith('local:')) ? String(v.dir) : '';
+      browseDirParent = '';
+      browseKey = '';
+      browseLabel = '';
+    } else {
+      browseDir = '';
+      browseDirParent = '';
+      browseKey = browseDim ? String(v.key || '') : '';
+      browseLabel = browseKey ? String(v.label || v.key || '') : '';
+    }
     if (v.q && searchEl) {
       searchEl.value = v.q;
       if (clearEl) clearEl.classList.remove('hidden');
@@ -314,6 +382,7 @@ function createLibraryPanel() {
     if (!rec) return false;
     lastListViewKey = viewKey();
     if (rec.kind === 'groups') renderGroups(rec.payload);
+    else if (rec.kind === 'libdir') { applyFolderPayload(rec.payload); renderFolder(rec.payload); }
     else renderResults(rec.payload, rec.grp || null);
     return true;
   }
@@ -325,28 +394,66 @@ function createLibraryPanel() {
   function go(next, opts) {
     const target = next || {};
     snapshotScroll();
+    const prevDim = browseDim, prevDir = browseDir, prevKey = browseKey;
     browseDim = GROUP_LABEL[target.dim] ? target.dim : '';
-    browseKey = browseDim ? String(target.key || '') : '';
-    browseLabel = browseKey ? String(target.label || target.key || '') : '';
+    if (browseDim === 'folder') {
+      browseDir = target.dir !== undefined ? String(target.dir || '') : '';
+      browseDirParent = '';
+      browseKey = '';
+      browseLabel = browseDir ? shortName(browseDir) : '';
+    } else {
+      browseDir = '';
+      browseDirParent = '';
+      browseKey = browseDim ? String(target.key || '') : '';
+      browseLabel = browseKey ? String(target.label || target.key || '') : '';
+    }
+    // 进入/切换目录或维度时清空上一视图的多选，避免隐藏选中项被误移动
+    if (prevDim !== browseDim || prevDir !== browseDir || prevKey !== browseKey) clearSel();
     if (opts && opts.clearSearch && searchEl && searchEl.value) {
       searchEl.value = '';
       if (clearEl) clearEl.classList.add('hidden');
     }
+    /* 切到新视图前先把 key 切过去并锁住滚动写入：加载占位/重绘归零的事件
+       不会再覆盖旧视图或目标视图已记住的位置。 */
+    lastListViewKey = viewKey();
+    guardLibScroll();
     renderBrowse();
     renderCrumb();
     persistView();
     return runSearch();
   }
-  /* 点同一个维度=退出聚合；点别的维度=切过去 */
+  /* 点同一个维度=退出聚合；点别的维度=切过去。文件夹维度进入的是层级目录根 */
   function goDim(f) {
+    if (f === 'folder') {
+      if (browseDim === 'folder') {
+        if (!browseDir) return go({dim: ''}, {clearSearch: true});
+        const curPlain = stripLocal(browseDir).replace(/\/+$/, '');
+        const isRoot = browseRoots.some(r => stripLocal(r).replace(/\/+$/, '') === curPlain);
+        // 只配置了一个曲库根且已在根目录：再点“文件夹”= 退出文件夹浏览，避免无意义地原地重进
+        if (isRoot && browseRoots.length <= 1) return go({dim: ''}, {clearSearch: true});
+        return go({dim: 'folder', dir: ''}, {clearSearch: true});
+      }
+      return go({dim: 'folder', dir: ''}, {clearSearch: true});
+    }
     if (browseDim === f && !browseKey) return go({dim: ''});
     return go({dim: f}, {clearSearch: true});
   }
   function goGroup(key, label) { return go({dim: browseDim, key, label}); }
-  /* 上一级：组内 → 分组层 → 搜索层 */
+  function goFolder(path) {
+    let p = String(path || '');
+    if (p && p.indexOf('local:') !== 0 && p.indexOf('dav:') !== 0) p = 'local:' + p;
+    return go({dim: 'folder', dir: p}, {clearSearch: true});
+  }
+  /* 上一级：文件夹层级 → 上级目录/曲库根列表/搜索层；普通维度：组内 → 分组层 → 搜索层 */
   function canBack() { return !!(browseDim && !currentQuery()); }
   function back() {
     if (!canBack()) return Promise.resolve(false);
+    if (browseDim === 'folder') {
+      if (!browseDir) return go({dim: ''}).then(() => true);
+      if (browseDirParent) return goFolder(browseDirParent).then(() => true);
+      if (browseRoots.length > 1) return goFolder('').then(() => true);
+      return go({dim: ''}).then(() => true);
+    }
     if (browseKey) return go({dim: browseDim}).then(() => true);
     return go({dim: ''}).then(() => true);
   }
@@ -363,6 +470,7 @@ function createLibraryPanel() {
     const q = currentQuery();
     renderCrumb();
     persistView();
+    if (browseDim === 'folder' && !q) return loadFolder(browseDir);
     if (browseDim && !q) {
       return browseKey ? loadGroupTracks(browseKey) : loadGroups();
     }
@@ -379,10 +487,12 @@ function createLibraryPanel() {
     const q = currentQuery();
     searching = true;
     const cached = Memo.get(key);
+    lastListViewKey = viewKey();
+    guardLibScroll();
     if (cached && cached.kind === 'results') {
-      lastListViewKey = viewKey();
       renderResults(cached.payload);
     } else if (listEl) {
+      listEl.classList.add('lib-loading');
       listEl.innerHTML = '<div class="lib-empty">搜索中…</div>';
     }
     try {
@@ -397,6 +507,8 @@ function createLibraryPanel() {
       renderResults(r);
     } catch (e) {
       if (seq === searchSeq && listEl && !cached) {
+        guardLibScroll();
+        listEl.classList.remove('lib-loading');
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('搜索失败：' + (e.message || e)) + '</div>';
       }
@@ -411,10 +523,12 @@ function createLibraryPanel() {
     const q = currentQuery();
     searching = true;
     const cached = Memo.get(key);
+    lastListViewKey = viewKey();
+    guardLibScroll();
     if (cached && cached.kind === 'groups') {
-      lastListViewKey = viewKey();
       renderGroups(cached.payload);
     } else if (listEl) {
+      listEl.classList.add('lib-loading');
       listEl.innerHTML = '<div class="lib-empty">正在整理…</div>';
     }
     try {
@@ -427,6 +541,8 @@ function createLibraryPanel() {
       renderGroups(r);
     } catch (e) {
       if (seq === searchSeq && listEl && !cached) {
+        guardLibScroll();
+        listEl.classList.remove('lib-loading');
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('聚合失败：' + (e.message || e)) + '</div>';
       }
@@ -440,10 +556,12 @@ function createLibraryPanel() {
     const seq = ++searchSeq;
     searching = true;
     const cached = Memo.get(cacheKey);
+    lastListViewKey = viewKey();
+    guardLibScroll();
     if (cached && cached.kind === 'group') {
-      lastListViewKey = viewKey();
       renderResults(cached.payload, cached.grp || null);
     } else if (listEl) {
+      listEl.classList.add('lib-loading');
       listEl.innerHTML = '<div class="lib-empty">正在加载…</div>';
     }
     try {
@@ -459,6 +577,8 @@ function createLibraryPanel() {
       renderResults(payload, r);
     } catch (e) {
       if (seq === searchSeq && listEl && !cached) {
+        guardLibScroll();
+        listEl.classList.remove('lib-loading');
         listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
           Utils.escapeHtml('读取分组失败：' + (e.message || e)) + '</div>';
       }
@@ -482,9 +602,139 @@ function createLibraryPanel() {
     return '<span class="lib-row-ico">♪</span>';
   }
 
+  /* 单曲行：搜索结果与文件夹视图共用（含多选勾选框、封面、标签与播放态） */
+  function trackRowHtml(t) {
+    const p = t.path || '';
+    const cur = normPath((typeof Player !== 'undefined' && Player.current) || '');
+    const on = normPath(p) === cur;
+    const picked = sel.has(p);
+    const artist = t.artist || t.albumArtist || '';
+    const album = t.album || '';
+    const fallback = t.folder || t.dir;
+    const meta = [];
+    if (artist) meta.push('<span class="lib-row-artist">' + Utils.escapeHtml(artist) + '</span>');
+    if (album) meta.push('<span class="lib-row-album">' + Utils.escapeHtml(album) + '</span>');
+    if (!meta.length && fallback) meta.push('<span class="lib-row-folder">' + Utils.escapeHtml(fallback) + '</span>');
+    const side = [];
+    if (trackNum(t.track)) side.push('#' + trackNum(t.track));
+    // 年份换成码率 + 格式，列表展示对选歌更有用
+    const br = Number(t.bitrate) || 0;
+    if (br > 0) side.push(Math.round(br / 1000) + ' kbps');
+    let fmt = String(t.format || '').trim();
+    if (fmt.indexOf(',') >= 0 || /^(mov|mp4|matroska)$/i.test(fmt)) {
+      const ext = (String(p).split('.').pop() || '').trim();
+      if (ext && ext.length <= 5) fmt = ext;
+    }
+    if (fmt) side.push(fmt.toUpperCase());
+    if (fmtDuration(t.duration)) side.push(fmtDuration(t.duration));
+    return '<div class="lib-row' + (on ? ' on' : '') + (picked ? ' sel' : '') +
+      '" data-path="' + Utils.escapeHtml(p) + '" title="' + Utils.escapeHtml(p) + '">' +
+      '<input type="checkbox" class="lib-chk" tabindex="-1" aria-label="选择"' +
+      (picked ? ' checked' : '') + '>' +
+      trackIcon(t, on) +
+      '<span class="lib-row-main"><span class="lib-row-title">' +
+      Utils.escapeHtml(t.title || t.name) + '</span>' +
+      (meta.length ? '<span class="lib-row-meta">' + meta.join('') + '</span>' : '') +
+      '</span>' +
+      '<span class="lib-row-side">' + (side.length ? '<b>' + Utils.escapeHtml(side[0]) + '</b>' +
+      Utils.escapeHtml(side.slice(1).join(' · ')) : '') + '</span></div>';
+  }
+
+  /* ---- 超长文本低频走马灯（与文件管理同思路，但更慢、起播前有停顿） ----
+   * 标题默认保留两行换行，只有超过两行被截断时才转成单行滚动；
+   * 艺术家/专辑/目录这些单行省略号字段溢出时才挂 .mq。
+   * 只包裹真正需要滚动的节点，避免每次重绘给所有行加一层 DOM。 */
+  let libMqTimer = 0;
+  function scheduleLibMarquee(keepScroll) {
+    if (libMqTimer) clearTimeout(libMqTimer);
+    libMqTimer = setTimeout(() => {
+      libMqTimer = 0;
+      const top = (keepScroll && listEl) ? listEl.scrollTop : 0;
+      applyLibMarquee();
+      if (keepScroll && listEl) listEl.scrollTop = top;
+    }, 260);
+  }
+  function mqWrap(n) {
+    let inner = n.querySelector(':scope > .cell-in');
+    if (!inner) {
+      inner = document.createElement('span');
+      inner.className = 'cell-in';
+      while (n.firstChild) inner.appendChild(n.firstChild);
+      n.appendChild(inner);
+    }
+    return inner;
+  }
+  function mqUnwrap(n) {
+    const inner = n.querySelector(':scope > .cell-in');
+    if (inner) n.textContent = inner.textContent;
+    n.classList.remove('mq');
+    n.style.removeProperty('--mq-shift');
+    n.style.removeProperty('--mq-dur');
+  }
+  function mqSet(n, over) {
+    n.classList.add('mq');
+    n.style.setProperty('--mq-shift', (-(over + 6)) + 'px');
+    // 比文件管理更慢（≥14s），16% 首尾停顿 + 1.5s 延迟，降低滚动频率
+    n.style.setProperty('--mq-dur', Math.max(14, Math.round(over / 14)) + 's');
+  }
+  function applyLibMarquee() {
+    if (!listEl || listEl.offsetParent === null) return;
+    const nodes = listEl.querySelectorAll('.lib-row-title, .lib-row-artist, .lib-row-album, .lib-row-folder');
+    if (!nodes.length) return;
+    const items = [];
+    nodes.forEach(n => {
+      mqUnwrap(n);
+      items.push({n, title: n.classList.contains('lib-row-title')});
+    });
+    // 先测量：标题临时解除两行截断，量完整换行高度是否真的超过两行；
+    // 元数据保持单行省略号，量 scrollWidth 是否溢出。只在必要时才挂走马灯。
+    const plans = items.map(it => {
+      if (it.title) {
+        const n = it.n;
+        const cs = getComputedStyle(n);
+        const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 13) * 1.35;
+        const prevDisplay = n.style.display;
+        const prevClamp = n.style.getPropertyValue('-webkit-line-clamp');
+        n.style.display = 'block';
+        n.style.setProperty('-webkit-line-clamp', 'unset');
+        const fullH = n.scrollHeight;
+        if (prevDisplay) n.style.display = prevDisplay; else n.style.removeProperty('display');
+        if (prevClamp) n.style.setProperty('-webkit-line-clamp', prevClamp);
+        else n.style.removeProperty('-webkit-line-clamp');
+        return {n, title: true, over: fullH > lh * 2 + 4 ? 1 : 0};
+      }
+      return {n: it.n, title: false, over: it.n.scrollWidth - it.n.clientWidth};
+    });
+    for (const pl of plans) {
+      const n = pl.n;
+      if (!pl.over) continue;
+      if (pl.title) {
+        mqWrap(n);
+        n.classList.add('mq');
+        const inner = n.querySelector(':scope > .cell-in');
+        const over = inner ? inner.offsetWidth - n.clientWidth : 0;
+        if (over < 6) { mqUnwrap(n); continue; }
+        mqSet(n, over);
+      } else {
+        if (pl.over < 6) continue;
+        const inner = mqWrap(n);
+        const over = inner.offsetWidth - n.clientWidth;
+        if (over < 6) { mqUnwrap(n); continue; }
+        mqSet(n, over);
+      }
+    }
+  }
+
+  function afterListRender() {
+    try { syncSelectionUI(); } catch (_) {}
+    try { if (typeof Player !== 'undefined' && Player.paintRows) Player.paintRows(); } catch (_) {}
+  }
+
   function renderResults(r, grp) {
     if (!listEl) return;
     lastListViewKey = viewKey();
+    guardLibScroll();
+    listEl.classList.remove('lib-loading');
     const total = Number(r.total) || 0;
     const tracks = r.tracks || [];
     if (!tracks.length) {
@@ -492,34 +742,12 @@ function createLibraryPanel() {
         (lastQuery ? '没有匹配的音频。<br>可减少搜索字段或换关键词。' :
          (browseKey ? '这个分组里没有曲目。' : '曲库还没有音频。点“扫描”建立索引。')) + '</div>';
     } else {
-      const cur = String((typeof Player !== 'undefined' && Player.current) || '').replace(/^local:/, '');
-      listEl.innerHTML = tracks.map(t => {
-        const p = t.path || '';
-        const on = String(p).replace(/^local:/, '') === cur;
-        const artist = t.artist || t.albumArtist || '';
-        const album = t.album || '';
-        const fallback = t.folder || t.dir;
-        const meta = [];
-        if (artist) meta.push('<span class="lib-row-artist">' + Utils.escapeHtml(artist) + '</span>');
-        if (album) meta.push('<span class="lib-row-album">' + Utils.escapeHtml(album) + '</span>');
-        if (!meta.length && fallback) meta.push('<span class="lib-row-folder">' + Utils.escapeHtml(fallback) + '</span>');
-        const side = [];
-        if (trackNum(t.track)) side.push('#' + trackNum(t.track));
-        if (t.year) side.push(t.year);
-        if (fmtDuration(t.duration)) side.push(fmtDuration(t.duration));
-        return '<div class="lib-row' + (on ? ' on' : '') + '" data-path="' + Utils.escapeHtml(p) +
-          '" title="' + Utils.escapeHtml(p) + '">' +
-          trackIcon(t, on) +
-          '<span class="lib-row-main"><span class="lib-row-title">' +
-          Utils.escapeHtml(t.title || t.name) + '</span>' +
-          (meta.length ? '<span class="lib-row-meta">' + meta.join('') + '</span>' : '') +
-          '</span>' +
-          '<span class="lib-row-side">' + (side.length ? '<b>' + Utils.escapeHtml(side[0]) + '</b>' +
-          Utils.escapeHtml(side.slice(1).join(' · ')) : '') + '</span></div>';
-      }).join('');
+      listEl.innerHTML = tracks.map(t => trackRowHtml(t)).join('');
       if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
     }
+    applyLibMarquee();
     Memo.restoreScroll(listEl, listMemoKey());
+    afterListRender();
     if (footEl) {
       const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
       if (grp) {
@@ -528,6 +756,119 @@ function createLibraryPanel() {
       } else {
         footEl.textContent = (r.query ? '匹配 ' + total + ' 首' : '共 ' + total + ' 首') +
           ' · 上次扫描 ' + scanned + (total > tracks.length ? ' · 显示前 ' + tracks.length + ' 首' : '');
+      }
+    }
+  }
+
+  /* ---- 按文件夹浏览：调用曲库目录接口，按父子层级逐级进入 ---- */
+  function applyFolderPayload(r) {
+    if (!r) return;
+    browseDir = r.path || '';
+    browseDirParent = r.parent || '';
+    browseRoots = Array.isArray(r.roots) ? r.roots.slice() : [];
+    browseLabel = browseDir ? shortName(browseDir) : '';
+  }
+
+  async function loadFolder(path) {
+    const targetPath = String(path || '');
+    const cacheKey = 'libdata:' + viewKey();
+    const seq = ++searchSeq;
+    searching = true;
+    const cached = Memo.get(cacheKey);
+    lastListViewKey = viewKey();
+    guardLibScroll();
+    if (cached && cached.kind === 'libdir') {
+      applyFolderPayload(cached.payload);
+      lastListViewKey = viewKey();
+      renderCrumb();
+      renderFolder(cached.payload);
+    } else if (listEl) {
+      listEl.classList.add('lib-loading');
+      listEl.innerHTML = '<div class="lib-empty">正在读取文件夹…</div>';
+    }
+    try {
+      const r = await Api.libraryBrowse(targetPath);
+      if (seq !== searchSeq) return;
+      if (!r || !r.ok) {
+        // 目录已失效（被移动/删除）：退到记录的上级目录；否则退到曲库根列表
+        if (targetPath) {
+          const parent = (browseDirParent && browseDirParent !== targetPath) ? browseDirParent : '';
+          Utils.toast((r && r.error) || '目录不可用，已返回上级', 'warn');
+          return go({dim: 'folder', dir: parent});
+        }
+        throw new Error((r && r.error) || '读取目录失败');
+      }
+      // 只有一个曲库根且请求根列表时直接进入该根，省一层无意义点击
+      if (!targetPath && r.dirs && r.dirs.length === 1 && !((r.tracks || []).length)) {
+        return go({dim: 'folder', dir: r.dirs[0].path});
+      }
+      Memo.set(cacheKey, {kind: 'libdir', payload: r});
+      applyFolderPayload(r);
+      renderCrumb();
+      renderBrowse();
+      if (cached && sameJson(cached.payload, r)) return;
+      lastListViewKey = viewKey();
+      renderFolder(r);
+    } catch (e) {
+      if (seq === searchSeq && listEl && !cached) {
+        guardLibScroll();
+        listEl.classList.remove('lib-loading');
+        listEl.innerHTML = '<div class="lib-empty" style="color:var(--err)">' +
+          Utils.escapeHtml('读取文件夹失败：' + (e.message || e)) + '</div>';
+      }
+    } finally {
+      if (seq === searchSeq) searching = false;
+    }
+  }
+
+  function renderFolder(r) {
+    if (!listEl) return;
+    lastListViewKey = viewKey();
+    guardLibScroll();
+    listEl.classList.remove('lib-loading');
+    const dirs = (r && r.dirs) || [];
+    const tracks = (r && r.tracks) || [];
+    const roots = (r && r.roots) || [];
+    const rows = [];
+    const upTarget = (r && r.parent) || '';
+    // 根目录没有上级，但存在多个曲库根时给一个回到根列表的入口
+    if (upTarget || (browseDir && roots.length > 1)) {
+      rows.push('<div class="lib-row lib-folder-row lib-up-row" data-dir-path="' +
+        Utils.escapeHtml(upTarget) + '" title="返回上级目录">' +
+        '<span class="lib-row-ico">⬆</span>' +
+        '<span class="lib-row-main"><span class="lib-row-title">.. 上级目录</span></span>' +
+        '<span class="lib-row-side"><b>返回</b></span></div>');
+    }
+    dirs.forEach(d => {
+      const img = '<span class="lib-row-ico thumb"><img class="lib-thumb" data-thumb="' +
+        Utils.escapeHtml(Api.folderCoverUrl(d.path)) + '" alt="" onerror="ThumbMgr.onError(this)"></span>';
+      rows.push('<div class="lib-row lib-folder-row" data-dir-path="' + Utils.escapeHtml(d.path) +
+        '" title="' + Utils.escapeHtml(stripLocal(d.path)) + '">' +
+        img +
+        '<span class="lib-row-main"><span class="lib-row-title">' + Utils.escapeHtml(d.name) + '</span>' +
+        '<span class="lib-row-meta"><span class="lib-row-album">' + (Number(d.count) || 0) + ' 首' +
+        (d.root ? ' · 曲库目录' : '') + '</span></span></span>' +
+        '<span class="lib-row-side"><b>打开 ›</b></span></div>');
+    });
+    tracks.forEach(t => rows.push(trackRowHtml(t)));
+    if (!rows.length) {
+      listEl.innerHTML = '<div class="lib-empty">' +
+        (browseDir ? '这个文件夹里没有已索引的音频。' : '曲库目录下还没有已索引的音频。点“扫描”建立索引。') +
+        '</div>';
+    } else {
+      listEl.innerHTML = rows.join('');
+      if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
+    }
+    applyLibMarquee();
+    Memo.restoreScroll(listEl, listMemoKey());
+    afterListRender();
+    if (footEl) {
+      const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
+      if (!browseDir) {
+        footEl.textContent = '曲库根目录 ' + dirs.length + ' 个 · 上次扫描 ' + scanned;
+      } else {
+        footEl.textContent = stripLocal(browseDir) + ' · 本目录 ' + tracks.length + ' 首 · ' +
+          dirs.length + ' 个子文件夹 · 上次扫描 ' + scanned;
       }
     }
   }
@@ -543,6 +884,8 @@ function createLibraryPanel() {
   function renderGroups(r) {
     if (!listEl) return;
     lastListViewKey = viewKey();
+    guardLibScroll();
+    listEl.classList.remove('lib-loading');
     const groups = r.groups || [];
     const total = Number(r.total) || 0;
     if (!groups.length) {
@@ -567,7 +910,9 @@ function createLibraryPanel() {
       }).join('');
       if (typeof ThumbMgr !== 'undefined') ThumbMgr.attach(listEl, 48);
     }
+    applyLibMarquee();
     Memo.restoreScroll(listEl, listMemoKey());
+    afterListRender();
     if (footEl) {
       const scanned = state ? fmtTime(state.lastScan) : '尚未扫描';
       footEl.textContent = (currentQuery() ? '匹配 ' : '按' + tr(GROUP_LABEL[browseDim] || browseDim) +
@@ -608,6 +953,50 @@ function createLibraryPanel() {
   }
 
   function closePicker() { if (pickerEl) pickerEl.classList.add('hidden'); }
+
+  /* ---- 曲库多选：长按进入；选中变化同步给 MoveMgr；0 选中自动退出多选 ---- */
+  function syncSelectionUI() {
+    if (listEl) {
+      listEl.classList.toggle('sel-mode', selMode);
+      listEl.querySelectorAll('.lib-row[data-path]').forEach(row => {
+        const on = sel.has(row.dataset.path);
+        row.classList.toggle('sel', on);
+        const chk = row.querySelector('.lib-chk');
+        if (chk) chk.checked = on;
+      });
+    }
+    if (selToolsEl) selToolsEl.classList.toggle('hidden', !selMode);
+    if (selInfoEl) selInfoEl.textContent = '已选 ' + sel.size + ' 首';
+    if (typeof MoveMgr !== 'undefined') { try { MoveMgr.update(); } catch (_) {} }
+  }
+  function clearSel() {
+    sel.clear();
+    selMode = false;
+    syncSelectionUI();
+  }
+  function toggleSel(path) {
+    if (!path) return;
+    if (sel.has(path)) sel.delete(path); else sel.add(path);
+    if (!sel.size) { clearSel(); return; }
+    selMode = true;
+    syncSelectionUI();
+  }
+  function enterSelWith(path) {
+    if (!path) return;
+    selMode = true;
+    sel.add(path);
+    syncSelectionUI();
+    try { if (navigator.vibrate) navigator.vibrate(25); } catch (_) {}
+  }
+  function playFromLib(path, ratio) {
+    // 同步文件浏览上下文，底部播放条预计算下一首/上一首时能按所在目录拿到列表
+    try {
+      const plain = stripLocal(path);
+      const dir = Utils.dirname(plain);
+      if (dir && typeof App !== 'undefined' && App.browse) App.browse(dir).catch(() => {});
+    } catch (_) {}
+    PlayMgr.play(path, Number(ratio) || 0, {quiet: true}).catch(() => {});
+  }
 
   function addDir(raw) {
     let p = stripLocal(raw).replace(/\/+$/, '');
@@ -666,24 +1055,109 @@ function createLibraryPanel() {
   }
   if (crumbEl) {
     crumbEl.addEventListener('click', e => {
-      // 整条面包屑都是返回热区：箭头和组名点了都回上一层
+      // 文件夹视图：点任意一级路径段跳到该目录
+      const seg = e.target.closest('[data-crumb-dir]');
+      if (seg) {
+        if (seg.classList.contains('cur')) return;
+        goFolder(seg.dataset.crumbDir || '');
+        return;
+      }
+      // 普通维度：整条面包屑都是返回热区：箭头和组名点了都回上一层
       if (!e.target.closest('[data-crumb="back"]') && !e.target.closest('.lib-crumb')) return;
       back();
     });
   }
 
   if (listEl) {
+    /* 长按 500ms 进入多选：移动超过 10px 视为滚动/滑动取消；触发后抑制随后的 click */
+    listEl.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const row = e.target.closest('.lib-row[data-path]');
+      if (!row) return;
+      if (libPress) { clearTimeout(libPress.timer); libPress = null; }
+      libPress = {id: e.pointerId, x: e.clientX, y: e.clientY, path: row.dataset.path, timer: 0, fired: false};
+      libPress.timer = setTimeout(() => {
+        if (!libPress || libPress.id !== e.pointerId) return;
+        libPress.fired = true;
+        enterSelWith(libPress.path);
+      }, 500);
+    }, {passive: true});
+    listEl.addEventListener('pointermove', e => {
+      if (!libPress || libPress.id !== e.pointerId || libPress.fired) return;
+      if (Math.abs(e.clientX - libPress.x) > 10 || Math.abs(e.clientY - libPress.y) > 10) {
+        clearTimeout(libPress.timer);
+        libPress = null;
+      }
+    }, {passive: true});
+    const cancelLibPress = e => {
+      if (!libPress || (e && libPress.id !== e.pointerId)) return;
+      clearTimeout(libPress.timer);
+      if (libPress.fired) libSuppressClickUntil = Date.now() + 500;
+      libPress = null;
+    };
+    listEl.addEventListener('pointerup', cancelLibPress);
+    listEl.addEventListener('pointercancel', cancelLibPress);
+    listEl.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') cancelLibPress(e); });
+    // 防止移动端长按弹出系统文本选择/上下文菜单打断多选
+    listEl.addEventListener('contextmenu', e => {
+      if (e.target.closest('.lib-row[data-path]')) e.preventDefault();
+    });
+
     listEl.addEventListener('click', e => {
+      if (Date.now() < libSuppressClickUntil) { e.preventDefault(); e.stopPropagation(); return; }
+      const folderRow = e.target.closest('.lib-folder-row[data-dir-path]');
+      if (folderRow) {
+        if (selMode) return; // 多选态不进入/返回目录，避免隐藏的选中项被误操作
+        goFolder(folderRow.dataset.dirPath || '');
+        return;
+      }
       const grp = e.target.closest('.lib-group-row');
       if (grp && grp.dataset.groupKey !== undefined) {
+        if (selMode) return;
         goGroup(grp.dataset.groupKey, grp.dataset.groupLabel || grp.dataset.groupKey);
         return;
       }
-      const row = e.target.closest('.lib-row');
-      if (!row || !row.dataset.path) return;
-      PlayMgr.play(row.dataset.path, 0, {quiet: true}).catch(() => {});
+      const row = e.target.closest('.lib-row[data-path]');
+      if (!row || !row.dataset.path) {
+        if (selMode) clearSel();
+        return;
+      }
+      const path = row.dataset.path;
+      if (selMode) { toggleSel(path); return; }
+      // 点击封面：正在播放则从头播放，其它曲目从 0 起播
+      if (e.target.closest('.lib-row-ico')) {
+        if (Player.samePath ? Player.samePath(path, Player.current) : normPath(path) === normPath(Player.current)) {
+          if (typeof Player !== 'undefined' && Player.replay) Player.replay();
+        } else {
+          playFromLib(path, 0);
+        }
+        return;
+      }
+      // 其余区域：与文件管理一致，按横向点击位置一键 seek（正在播放也支持）
+      const box = row.querySelector('.row-wave') || row;
+      const rect = box.getBoundingClientRect();
+      const ratio = rect && rect.width > 0
+        ? Math.max(0, Math.min(0.999, (e.clientX - rect.left) / rect.width)) : 0;
+      if (Player.samePath ? Player.samePath(path, Player.current) : normPath(path) === normPath(Player.current)) {
+        if (typeof Player !== 'undefined' && Player.seekRatio) Player.seekRatio(ratio);
+        return;
+      }
+      playFromLib(path, ratio);
     });
   }
+  if (selAllBtn) selAllBtn.addEventListener('click', e => {
+    e.preventDefault(); e.stopPropagation();
+    if (!listEl) return;
+    const paths = Array.from(listEl.querySelectorAll('.lib-row[data-path]'))
+      .map(r => r.dataset.path).filter(Boolean);
+    paths.forEach(p => sel.add(p));
+    if (sel.size) selMode = true;
+    syncSelectionUI();
+  });
+  if (selClearBtn) selClearBtn.addEventListener('click', e => {
+    e.preventDefault(); e.stopPropagation();
+    clearSel();
+  });
 
   if (scanBtn) scanBtn.addEventListener('click', () => startScan(false));
   if (cancelBtn) cancelBtn.addEventListener('click', async () => {
@@ -756,7 +1230,32 @@ function createLibraryPanel() {
     if (!last || (Date.now() / 1000 - last) > 30 * 60) startScan(false);
   }
 
-  if (listEl) Memo.bindScroll(listEl, () => listMemoKey());
+  if (listEl) {
+    let libScrollRaf = 0;
+    listEl.addEventListener('scroll', () => {
+      if (libScrollRaf) return;
+      libScrollRaf = requestAnimationFrame(() => {
+        libScrollRaf = 0;
+        if (!lastListViewKey || listEl.offsetParent === null) return;
+        if (listEl.classList.contains('lib-loading')) return;
+        if (searching && listEl.querySelector('.lib-empty')) return;
+        const top = Math.round(listEl.scrollTop);
+        // 程序性重绘归零/恢复目标值的事件不写回；用户滚到任意新位置都会立刻保存
+        if (top === Math.round(Memo.scrollTop(listMemoKey()))) return;
+        Memo.saveScroll(listMemoKey(), top);
+      });
+    }, {passive: true});
+    if (typeof ResizeObserver !== 'undefined') {
+      let forW = listEl.clientWidth;
+      const ro = new ResizeObserver(() => {
+        const w = listEl.clientWidth;
+        if (!w || Math.abs(w - forW) < 2) return;
+        forW = w;
+        scheduleLibMarquee(true);
+      });
+      ro.observe(listEl);
+    }
+  }
   /* 右滑"返回深度"：档位由 NavHub 动态给出（返回分组 / 关闭曲库 / 退出），
      滑动中跨档震动，松手执行所在档。与面包屑、系统返回键共用同一份记忆逻辑。 */
   if (listEl && typeof SwipeBack !== 'undefined' && typeof NavHub !== 'undefined') {
@@ -773,6 +1272,7 @@ function createLibraryPanel() {
       if (!state) restoreView();
       else persistView();
       paintCachedView();
+      scheduleLibMarquee(true);
       loadState().then(() => {
         if (selectedDirs.length) {
           runSearch(true);
@@ -784,13 +1284,39 @@ function createLibraryPanel() {
       clearInterval(autoTimer);
       autoTimer = setInterval(maybeAutoScan, 60 * 1000);
     } else {
+      snapshotScroll();
       clearInterval(pollTimer); pollTimer = 0;
       clearInterval(autoTimer); autoTimer = 0;
     }
   });
 
-  /* 返回键/手势的档位文案：组内 → 分组层；分组层 → 搜索层 */
-  function backLabel() { return browseKey ? '返回分组' : '返回搜索结果'; }
+  /* 返回键/手势的档位文案 */
+  function backLabel() {
+    if (browseDim === 'folder') {
+      if (!browseDir) return '返回搜索结果';
+      if (browseDirParent || browseRoots.length > 1) return '返回上级目录';
+      return '返回搜索结果';
+    }
+    return browseKey ? '返回分组' : '返回搜索结果';
+  }
 
-  return Object.assign(fw, {back, canBack, backLabel, go});
+  /* 供 MoveMgr 联动：曲库选中的曲目路径（local:/...） */
+  function selected() { return Array.from(sel); }
+  /* 目标目录移动/复制完成后：清空选择，等增量扫描把旧路径从索引移除后再刷新当前视图。
+     不能发完扫描就立刻重读：扫描可能还没跑到，列表会残留已移动的旧行。 */
+  async function refreshAfterMove() {
+    clearSel();
+    try { await Api.libraryScan(false); } catch (_) {}
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      let st = null;
+      try { st = await Api.libraryState(); } catch (_) { break; }
+      if (st) { state = st; paintState(); if (!st.scanning) break; }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    try { runSearch(true); } catch (_) {}
+  }
+
+  return Object.assign(fw, {back, canBack, backLabel, go, goFolder, selected,
+    clearSelection: clearSel, refreshAfterMove});
 }

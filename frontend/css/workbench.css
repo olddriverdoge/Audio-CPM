@@ -685,8 +685,17 @@ body.play-view-bar-wave #player-bar:not(.hidden){display:flex !important;
   z-index:2147483100 !important;touch-action:pan-y}
 body.play-view-bar-title #player-bar .pb-wave,
 body.play-view-bar-wave #player-bar .pb-wave{touch-action:none}
-.pb-view-btn{width:auto !important;min-width:46px;padding:0 9px !important;border-radius:999px !important;font-size:12px !important}
-body.play-view-bar-title #player-bar .pb-cover,
+/* 播放条主内容与左右滑动预览层：拖动时当前内容随手势位移，下一首/上一首从反方向滑入 */
+#player-bar .pb-main-wrap{position:relative;flex:1 1 auto;min-width:0;overflow:hidden}
+#player-bar .pb-main-wrap .pb-main{width:100%;min-width:0}
+.pb-swipe-peek{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:2px;
+  padding:0 2px;opacity:0;pointer-events:none;will-change:transform,opacity;color:#e8f4ff}
+.pb-swipe-peek b{font-size:11px;line-height:1.2;color:#9fdfff;font-weight:600;white-space:nowrap}
+.pb-swipe-peek .pb-swipe-name{font-size:12.5px;line-height:1.3;color:#fff;font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#player-bar .pb-main,#player-bar .pb-swipe-peek{transition:transform .18s ease,opacity .18s ease}
+#player-bar.pb-dragging .pb-main,#player-bar.pb-dragging .pb-swipe-peek{transition:none}
+/* 底部纯标题条 / 波形条都保留封面缩略图；播放暂停键做成半透明，避免实心圆太抢眼 */
 body.play-view-bar-title #player-bar .pb-meta,
 body.play-view-bar-title #player-bar .pb-track,
 body.play-view-bar-title #player-bar .pb-vol,
@@ -696,12 +705,42 @@ body.play-view-bar-title #player-bar{padding-top:8px;padding-bottom:calc(8px + e
 body.play-view-bar-title #player-bar .pb-main{flex-direction:row;align-items:center;gap:10px}
 body.play-view-bar-title #player-bar .pb-title{flex:1 1 auto;font-size:13px;font-weight:600;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-/* 底部波形条在手机宽度下优先给波形留空间：封面/音量/外部播放器收进展开窗口或音频面板 */
-body.play-view-bar-wave #player-bar .pb-cover,
+body.play-view-bar-title #player-bar .pb-swipe-peek{flex-direction:row;align-items:center;gap:6px}
+body.play-view-bar-title #player-bar .pb-swipe-peek b{flex:0 0 auto}
 body.play-view-bar-wave #player-bar .pb-vol,
 body.play-view-bar-wave #player-bar #pb-ext{display:none !important}
 body.play-view-bar-wave #player-bar .pb-time{min-width:28px;font-size:10px}
 body.play-view-bar-wave #player-bar .pb-wave{min-width:56px}
 body.play-view-bar-wave #player-bar .pb-title{font-size:12px}
+body.play-view-bar-title #player-bar #pb-toggle,
+body.play-view-bar-wave #player-bar #pb-toggle{
+  background:rgba(8,14,22,.42) !important;border:1px solid rgba(255,255,255,.22);
+  color:rgba(255,255,255,.88);opacity:.78;
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+body.play-view-bar-title #player-bar #pb-toggle svg,
+body.play-view-bar-wave #player-bar #pb-toggle svg{width:16px;height:16px}
+.pb-expand-btn{line-height:0}
+.pb-expand-btn svg{width:20px !important;height:20px !important;display:block;margin:auto;
+  fill:none !important;stroke:currentColor !important;stroke-width:2!important;
+  stroke-linecap:round;stroke-linejoin:round}
 /* 标题栏的下拉菜单要盖在 .pf-body 之上（二者原本同为 z-index:1，后者晚出场会压住菜单） */
 .play-float .mf-head{z-index:6}
+
+/* ---------- 批处理执行确认：全局最上层弹窗 ---------- */
+.batch-confirm{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;
+  padding:16px;background:rgba(2,6,12,.72);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+  overscroll-behavior:contain}
+.batch-confirm.hidden{display:none}
+.batch-confirm-card{width:min(92vw,430px);max-height:84vh;display:flex;flex-direction:column;gap:10px;
+  background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;
+  box-shadow:0 20px 60px rgba(0,0,0,.72)}
+.batch-confirm-title{font-size:15px;font-weight:700;color:#fff;letter-spacing:.01em}
+.batch-confirm-body{overflow:auto;font-size:12.5px;line-height:1.55;color:var(--text);
+  display:flex;flex-direction:column;gap:6px}
+.batch-confirm-row{display:flex;gap:8px;min-width:0}
+.batch-confirm-row .k{flex:0 0 76px;color:var(--muted)}
+.batch-confirm-row .v{flex:1 1 auto;min-width:0;word-break:break-all}
+.batch-confirm-warn{color:#fde68a;font-size:11.5px;line-height:1.5;border:1px solid rgba(253,230,138,.25);
+  background:rgba(253,230,138,.07);border-radius:7px;padding:6px 8px}
+.batch-confirm-actions{display:flex;justify-content:flex-end;gap:10px;padding-top:2px}
+.batch-confirm-actions button{min-width:88px;min-height:34px;padding:4px 12px}

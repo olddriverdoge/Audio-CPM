@@ -43,7 +43,8 @@ const PlayMgr = (() => {
   async function play(path, startRatio, opts) {
     if (!path) return;
     if (Settings.playMode() === 'system') return playExternal(path);
-    if (Player.current === path && !startRatio) { Player.toggle(); return; }  // 同一首：播放 / 暂停
+    const same = Player.current && (Player.samePath ? Player.samePath(Player.current, path) : Player.current === path);
+    if (same && !startRatio) { Player.toggle(); return; }  // 同一首：播放 / 暂停
     try {
       await Player.open(path, startRatio);
       markPlayed(path);

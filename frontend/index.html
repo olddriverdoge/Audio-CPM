@@ -360,22 +360,24 @@
     <span class="ph">♪</span>
   </div>
   <button type="button" class="pb-btn" id="pb-toggle" title="播放 / 暂停"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,3 20,12 6,21"/></svg></button>
-  <div class="pb-main">
-    <div class="pb-title" id="pb-title">未在播放</div>
-    <div class="pb-meta" id="pb-meta"></div>
-    <div class="pb-track">
-      <span class="pb-time" id="pb-cur">0:00</span>
-      <div class="pb-wave" id="pb-wave" title="拖动选择进度">
-        <img id="pb-wave-base" class="wave-base" alt="">
-        <img id="pb-wave-hi" class="wave-hi" alt="">
-        <input type="range" id="pb-seek" min="0" max="0" step="0.1" value="0" aria-label="播放进度">
+  <div class="pb-main-wrap" id="pb-main-wrap">
+    <div class="pb-main" id="pb-main">
+      <div class="pb-title" id="pb-title">未在播放</div>
+      <div class="pb-meta" id="pb-meta"></div>
+      <div class="pb-track">
+        <span class="pb-time" id="pb-cur">0:00</span>
+        <div class="pb-wave" id="pb-wave" title="拖动选择进度">
+          <img id="pb-wave-base" class="wave-base" alt="">
+          <img id="pb-wave-hi" class="wave-hi" alt="">
+          <input type="range" id="pb-seek" min="0" max="0" step="0.1" value="0" aria-label="播放进度">
+        </div>
+        <span class="pb-time" id="pb-dur">0:00</span>
       </div>
-      <span class="pb-time" id="pb-dur">0:00</span>
     </div>
+    <div class="pb-swipe-peek" id="pb-swipe-peek" aria-hidden="true"></div>
   </div>
   <input type="range" class="pb-vol" id="pb-vol" min="0" max="1" step="0.01" value="1" title="音量">
-  <button type="button" class="pb-btn pb-view-btn" id="pb-view-mode" title="切换底部显示：简约纯标题 / 波形图">波形</button>
-  <button type="button" class="pb-btn" id="pb-expand" title="展开为窗口组件">⤢</button>
+  <button type="button" class="pb-btn pb-expand-btn" id="pb-expand" title="展开为窗口组件" aria-label="展开为窗口组件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/></svg></button>
   <button type="button" class="pb-btn" id="pb-ext" title="用系统播放器打开">↗</button>
   <button type="button" class="pb-btn" id="pb-close" title="关闭播放条">✕</button>
 </div>
@@ -403,6 +405,11 @@
       <div class="lib-browse" id="lib-browse" aria-label="聚合浏览维度"></div>
     </div>
     <div class="lib-crumb hidden" id="lib-crumb"></div>
+    <div class="lib-seltools hidden" id="lib-sel-tools">
+      <span id="lib-sel-info">已选 0 首</span>
+      <button type="button" class="small" id="lib-sel-all">全选</button>
+      <button type="button" class="small" id="lib-sel-clear">清空</button>
+    </div>
     <div class="lib-progress hidden" id="lib-progress">
       <span id="lib-progress-text">准备扫描…</span>
       <button type="button" class="small" id="lib-cancel">取消</button>
@@ -782,6 +789,18 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
     <div class="row" style="margin-top:10px;justify-content:flex-end">
       <button type="button" class="small" id="cols-reset">恢复默认</button>
       <button type="button" class="primary small" id="cols-close">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 批处理执行确认：全局最上层模态，任何浮窗/播放条/模块坞之上 -->
+<div class="batch-confirm hidden" id="batch-confirm" role="dialog" aria-modal="true" aria-labelledby="batch-confirm-title">
+  <div class="batch-confirm-card">
+    <div class="batch-confirm-title" id="batch-confirm-title">确认执行批处理</div>
+    <div class="batch-confirm-body" id="batch-confirm-body"></div>
+    <div class="batch-confirm-actions">
+      <button type="button" class="small" id="batch-confirm-cancel">取消</button>
+      <button type="button" class="small primary" id="batch-confirm-ok">确认执行</button>
     </div>
   </div>
 </div>

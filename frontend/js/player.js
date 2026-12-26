@@ -2,6 +2,9 @@
 const Player = (() => {
   const audio = document.getElementById('audio-el');
   const bar = document.getElementById('player-bar');
+  const barMainWrap = document.getElementById('pb-main-wrap');
+  const barMain = document.getElementById('pb-main');
+  const barPeek = document.getElementById('pb-swipe-peek');
   const btnToggle = document.getElementById('pb-toggle');
   const seek = document.getElementById('pb-seek');
   const curEl = document.getElementById('pb-cur');
@@ -15,7 +18,10 @@ const Player = (() => {
   const waveHi = document.getElementById('pb-wave-hi');
   let cur = '';
   let curWave = '';
+  let curWavePath = '';
   let curInfo = null;
+  /* 曲库/文件管理里同一条目可能带或不带 local: 前缀，比较/高亮必须统一规范化。 */
+  function pathKey(p) { return String(p || '').replace(/^local:/, ''); }
   const metaSubs = [];
   coverImg.alt = '';
   coverImg.addEventListener('load', () => coverEl.classList.add('on'));
@@ -174,7 +180,7 @@ const Player = (() => {
     const on = !!path && !!cur && (hifi ? hifiPlaying : !audio.paused);
     document.querySelectorAll('[data-act="play"]').forEach(b => {
       const row = b.closest('[data-path]');
-      const active = !!(row && path && row.dataset.path === path) && on;
+      const active = !!(row && path && pathKey(row.dataset.path) === pathKey(path)) && on;
       const state = active ? 'on' : 'off';
       if (b.dataset.state === state) return;
       b.dataset.state = state;
@@ -279,14 +285,10 @@ const Player = (() => {
     bar.classList.toggle('hidden', !isBar);
     bar.classList.toggle('mini-title', mode === 'bar-title');
     document.body.classList.toggle('has-player', isBar);
-    const vm = document.getElementById('pb-view-mode');
-    if (vm) {
-      vm.textContent = mode === 'bar-title' ? '波形' : '纯标题';
-      vm.title = mode === 'bar-title' ? '切换到波形图模式' : '切换到简约纯标题模式';
-    }
   }
   async function setWave(path) {
     curWave = '';
+    curWavePath = '';
     waveBase.removeAttribute('src');
     waveHi.removeAttribute('src');
     setPct(0);
@@ -297,8 +299,9 @@ const Player = (() => {
     // WebDAV 不请求波形（也不画占位），进度条用时间/range
     if (isDav) { paintRows(); return; }
     const url = await Wave.get(path);
-    if (!url || cur !== path) return;
+    if (!url || pathKey(cur) !== pathKey(path)) return;
     curWave = url;
+    curWavePath = path;
     waveBase.src = url;
     waveHi.src = url;
     setPct(pct());
@@ -306,12 +309,18 @@ const Player = (() => {
   }
   // 列表视图：给正在播放的行铺虚化波形背景（每次重渲染后要重画）
   function paintRows() {
+    const active = pathKey(cur);
     document.querySelectorAll('.row-wave').forEach(n => n.remove());
-    document.querySelectorAll('.item.file.playing').forEach(n => n.classList.remove('playing'));
+    document.querySelectorAll('.item.file.playing,.lib-row.playing').forEach(n => n.classList.remove('playing'));
+    document.querySelectorAll('.lib-row[data-path]').forEach(n => {
+      n.classList.toggle('on', !!active && pathKey(n.dataset.path) === active);
+    });
     paintButtons(cur);
-    if (!cur || !curWave) return;
-    document.querySelectorAll('.item.file[data-path]').forEach(row => {
-      if (row.dataset.path !== cur) return;
+    if (!cur || !curWave || !curWavePath || pathKey(curWavePath) !== active) return;
+    /* 文件管理列表与曲库列表共用同一套播放行波形：正在播放的行铺虚化波形，
+       已播放段由 setPct() 统一裁剪同一个 .rw-hi。 */
+    document.querySelectorAll('.item.file[data-path], .lib-row[data-path]').forEach(row => {
+      if (pathKey(row.dataset.path) !== active) return;
       const box = document.createElement('div');
       box.className = 'row-wave';
       box.innerHTML = '<img class="rw-base" alt=""><img class="rw-hi" alt="">';
@@ -334,6 +343,7 @@ const Player = (() => {
     try { audio.load(); } catch (_) {}
     cur = '';
     curWave = '';
+    curWavePath = '';
     waveBase.removeAttribute('src');
     waveHi.removeAttribute('src');
     setPct(0);
@@ -353,6 +363,9 @@ const Player = (() => {
     const ratio = Math.max(0, Math.min(0.999, Number(startRatio) || 0));
     cur = path;
     hifiEndedPath = '';
+    /* 先立即清掉上一首的 .on/.playing/波形，别等原生 open 返回；
+       否则切歌悬停瞬间会看到两首同时高亮。 */
+    try { paintRows(); } catch (_) {}
     try { if (typeof Spectrum !== 'undefined') Spectrum.onTrackChange(); } catch (_) {}
     // 切歌前先停掉 WebView 那一路，避免 HiFi 与网页播放同时出声（爆音/叠音）
     try { audio.pause(); } catch (_) {}
@@ -658,12 +671,6 @@ const Player = (() => {
   btnToggle.addEventListener('click', toggle);
   document.getElementById('pb-ext').addEventListener('click', external);
   document.getElementById('pb-close').addEventListener('click', close);
-  const pbViewMode = document.getElementById('pb-view-mode');
-  if (pbViewMode) pbViewMode.addEventListener('click', () => {
-    const curMode = playViewMode();
-    const next = curMode === 'bar-title' ? 'bar-wave' : 'bar-title';
-    try { if (typeof App !== 'undefined' && App.setPlayViewMode) App.setPlayViewMode(next); } catch (_) {}
-  });
   const pbExpand = document.getElementById('pb-expand');
   if (pbExpand) pbExpand.addEventListener('click', () => {
     // 展开窗口组件：回到工作台 inner 的播放管理浮窗
@@ -671,14 +678,30 @@ const Player = (() => {
   });
 
   /* 底部播放条左右滑动切歌：只响应非波形区域，波形/进度条仍负责拖动进度。
-     左滑下一首，右滑上一首；横向位移超过阈值才接管指针，避免影响按钮点击与纵向滑动。 */
-  let barSwipe = null, barSwipeSuppressUntil = 0;
+     左滑下一首，右滑上一首。横向手势锁定后先预计算左右两个目标（App.swipeTarget），
+     拖动期间当前内容随手势位移、目标曲目从反方向滑入；松手只提交预计算结果。 */
+  let barSwipe = null, barSwipeSuppressUntil = 0, barSwipeBusy = false, barSwipeTimer = 0;
   const BAR_SWIPE_MIN = 48;
+  function barPeekHtml(dir, target) {
+    const arrow = dir === 'next' ? '下一首 ›' : '‹ 上一首';
+    let name = '';
+    if (target && target.path) {
+      name = Utils.basename(String(target.path).replace(/^local:/, ''));
+    } else {
+      name = dir === 'next' ? '已是最后一首' : '已是第一首';
+    }
+    return '<b>' + arrow + '</b><span class="pb-swipe-name">' + Utils.escapeHtml(name || '') + '</span>';
+  }
+  function resetBarSwipe() {
+    bar.classList.remove('pb-dragging');
+    if (barMain) { barMain.style.transform = ''; barMain.style.opacity = ''; }
+    if (barPeek) { barPeek.style.transform = ''; barPeek.style.opacity = ''; }
+  }
   bar.addEventListener('pointerdown', e => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (bar.classList.contains('hidden')) return;
+    if (barSwipeBusy || bar.classList.contains('hidden')) return;
     if (e.target.closest('.pb-wave, input, textarea, select')) return;
-    barSwipe = {id: e.pointerId, x: e.clientX, y: e.clientY, axis: ''};
+    barSwipe = {id: e.pointerId, x: e.clientX, y: e.clientY, axis: '', dir: '', targets: null};
   }, {passive: true});
   bar.addEventListener('pointermove', e => {
     if (!barSwipe || barSwipe.id !== e.pointerId) return;
@@ -686,28 +709,66 @@ const Player = (() => {
     if (!barSwipe.axis) {
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
       barSwipe.axis = (Math.abs(dx) > Math.abs(dy) * 1.25) ? 'x' : 'y';
-      if (barSwipe.axis === 'x') { try { bar.setPointerCapture(e.pointerId); } catch (_) {} }
+      if (barSwipe.axis === 'x') {
+        try { bar.setPointerCapture(e.pointerId); } catch (_) {}
+        bar.classList.add('pb-dragging');
+        /* 提前算好左滑/右滑将切到哪一首，松手时不再重新决策（随机模式也不会变卦） */
+        let t = null;
+        try { if (typeof App !== 'undefined' && App.swipeTarget) t = {next: App.swipeTarget(1), prev: App.swipeTarget(-1)}; } catch (_) {}
+        barSwipe.targets = t || {next: null, prev: null};
+      }
     }
-    if (barSwipe.axis === 'x' && e.cancelable) e.preventDefault();
+    if (barSwipe.axis !== 'x') return;
+    if (e.cancelable) e.preventDefault();
+    const dir = dx < 0 ? 'next' : 'prev';
+    const target = barSwipe.targets ? (dir === 'next' ? barSwipe.targets.next : barSwipe.targets.prev) : null;
+    if (barSwipe.dir !== dir) {
+      barSwipe.dir = dir;
+      if (barPeek) barPeek.innerHTML = barPeekHtml(dir, target);
+    }
+    const w = (barMainWrap && barMainWrap.clientWidth) || 220;
+    const clamped = Math.max(-w * 0.72, Math.min(w * 0.72, dx));
+    const prog = Math.min(1, Math.abs(dx) / 96);
+    if (barMain) {
+      barMain.style.transform = 'translateX(' + (clamped * 0.62).toFixed(1) + 'px)';
+      barMain.style.opacity = Math.max(0.28, 1 - prog * 0.55).toFixed(3);
+    }
+    if (barPeek) {
+      barPeek.style.transform = 'translateX(' + ((dir === 'next' ? 1 : -1) * (1 - prog) * 48).toFixed(1) + 'px)';
+      barPeek.style.opacity = prog.toFixed(3);
+    }
   }, {passive: false});
   const endBarSwipe = (e, cancelled) => {
     if (!barSwipe || barSwipe.id !== e.pointerId) return;
     const s = barSwipe;
     barSwipe = null;
-    if (cancelled || s.axis !== 'x') return;
+    if (cancelled || s.axis !== 'x') { resetBarSwipe(); return; }
     const dx = e.clientX - s.x, dy = e.clientY - s.y;
-    if (Math.abs(dx) < BAR_SWIPE_MIN || Math.abs(dx) <= Math.abs(dy) * 1.25) return;
-    barSwipeSuppressUntil = Date.now() + 450;
-    try {
-      if (dx < 0) {
-        if (typeof App !== 'undefined' && App.playNext) App.playNext(false, {quiet: true});
-      } else {
-        if (typeof App !== 'undefined' && App.playPrev) App.playPrev({quiet: true});
-      }
-    } catch (_) {}
+    if (Math.abs(dx) > 16) barSwipeSuppressUntil = Date.now() + 450;
+    const dir = dx < 0 ? 'next' : 'prev';
+    const far = Math.abs(dx) >= BAR_SWIPE_MIN && Math.abs(dx) > Math.abs(dy) * 1.25;
+    if (!far) { resetBarSwipe(); return; }
+    const target = s.targets ? (dir === 'next' ? s.targets.next : s.targets.prev) : null;
+    if (!target || !target.path) {
+      resetBarSwipe();
+      try { Utils.toast(dir === 'next' ? '已是最后一首' : '已是第一首', 'warn'); } catch (_) {}
+      return;
+    }
+    barSwipeBusy = true;
+    const w = (barMainWrap && barMainWrap.clientWidth) || 240;
+    if (barMain) {
+      barMain.style.transform = 'translateX(' + (dir === 'next' ? -w * 0.72 : w * 0.72).toFixed(1) + 'px)';
+      barMain.style.opacity = '0.12';
+    }
+    if (barPeek) { barPeek.style.transform = 'translateX(0px)'; barPeek.style.opacity = '1'; }
+    clearTimeout(barSwipeTimer);
+    barSwipeTimer = setTimeout(() => {
+      try { if (typeof App !== 'undefined' && App.swipePlay) App.swipePlay(target.path); } catch (_) {}
+      setTimeout(() => { resetBarSwipe(); barSwipeBusy = false; }, 80);
+    }, 150);
   };
   bar.addEventListener('pointerup', e => endBarSwipe(e, false));
-  bar.addEventListener('pointercancel', e => endBarSwipe(e, true));
+  bar.addEventListener('pointercancel', e => { endBarSwipe(e, true); resetBarSwipe(); });
   bar.addEventListener('click', e => {
     if (Date.now() < barSwipeSuppressUntil) { e.preventDefault(); e.stopPropagation(); }
   }, true);
@@ -729,6 +790,7 @@ const Player = (() => {
   }, 10000);
 
   return {open, toggle, pause, close, external, syncBar, paintRows, pct, seekRatio, onMeta, hydrateNative,
+          samePath: (a, b) => pathKey(a) === pathKey(b), pathKey,
           refreshRemoteQueue, playQueueIndex,
           pausePolling: stopHifiPoll,
           resumePolling: () => { if (hifi) startHifiPoll(); },

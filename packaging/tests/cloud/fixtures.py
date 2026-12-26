@@ -137,6 +137,35 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
     shutil.copy2(track1, ui / "Trash" / "Delete Me.flac")
     shutil.copy2(track1, ui / "Convert In" / "Track To Convert.flac")
 
+    # 曲库文件夹层级/多选移动专用目录树（与 Album A 隔离，避免影响播放管理目录用例）
+    lib_tree = ui / "Lib Tree"
+    lib_parent = lib_tree / "Parent"
+    lib_child = lib_parent / "Child"
+    lib_child.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(track1, lib_parent / "Direct One.flac")
+    shutil.copy2(track2, lib_parent / "Direct Two.wav")
+    shutil.copy2(long_covered, lib_parent / "Direct Long.flac")
+    shutil.copy2(track1, lib_child / "Nested Three.flac")
+    # 超长元数据（曲名/艺术家/专辑）专用目录：验证曲库低频走马灯与码率/格式展示，
+    # 不放进 Parent/Child，避免改变既有层级用例的曲目计数。
+    lib_long = lib_tree / "Long Meta"
+    lib_long.mkdir(parents=True, exist_ok=True)
+    long_meta = lib_long / "Long Metadata.flac"
+    _tone(ffmpeg, long_meta, 330, 1.0, {
+        "title": ("Marquee Song — 这是一首名字特别长特别长需要横向滚动才能完整显示的超长曲目，"
+                  "第一段中文与 Second Segment English Words 一起测试两行以上截断后的低频走马灯，"
+                  "第三段继续补充足够多的超长文字 Third Part More Words To Guarantee Overflow Beyond Two Lines，"
+                  "最后再来一段收尾文字确保曲名一定超过两行而不是刚好两行 A Very Long Song Title For Library Overflow"),
+        "artist": ("Long Artist Name — 超长艺术家名称用来测试元数据单行省略与低频横向滚动展示效果，"
+                   "第二个长段落继续增加长度 Second Long Artist Segment，"
+                   "第三个长段落确保在宽窗口下也一定超过单行可见宽度 Third Long Artist Segment"),
+        "album": ("Long Album Name — 超长专辑名称同样需要走马灯而不是直接截断看不见后半段，"
+                  "Extended Remastered Deluxe Collector Edition With More Descriptive Words，"
+                  "再补充一段专辑说明文字确保横向滚动距离足够明显而不是只差几个像素"),
+        "track": "9", "date": "2019", "composer": "Long Composer",
+        "genre": "Test Genre",
+    })
+
     return {
         "root": str(root),
         "api_root": f"local:{api}",
@@ -164,4 +193,13 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "ui_out": f"local:{ui / 'out'}",
         "ui_delete_me": f"local:{ui / 'Trash' / 'Delete Me.flac'}",
         "ui_convert_track": f"local:{ui / 'Convert In' / 'Track To Convert.flac'}",
+        "ui_lib_tree": f"local:{lib_tree}",
+        "ui_lib_parent": f"local:{lib_parent}",
+        "ui_lib_child": f"local:{lib_child}",
+        "ui_lib_direct_one": f"local:{lib_parent / 'Direct One.flac'}",
+        "ui_lib_direct_two": f"local:{lib_parent / 'Direct Two.wav'}",
+        "ui_lib_direct_long": f"local:{lib_parent / 'Direct Long.flac'}",
+        "ui_lib_nested": f"local:{lib_child / 'Nested Three.flac'}",
+        "ui_lib_long_dir": f"local:{lib_long}",
+        "ui_lib_long_meta": f"local:{long_meta}",
     }

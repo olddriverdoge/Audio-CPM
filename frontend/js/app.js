@@ -737,6 +737,33 @@ const App = (() => {
     PlayMgr.play(pick.path, 0, opts);
     return true;
   }
+  /* 底部播放条拖动切歌的预计算结果：delta=1 下一首，-1 上一首。
+     在横向手势锁定后立即调用，把结果交给 Player 做预览与松手提交，
+     避免松手时重新计算（随机模式也不会出现预览与实际播放不一致）。 */
+  function swipeTrackTarget(delta) {
+    const d = Number(delta) < 0 ? -1 : 1;
+    const list = playbackList().filter(f => f && f.path);
+    if (!list.length) return null;
+    const cur = Player.current;
+    const mode = playMode();
+    if (mode === 'shuffle') {
+      if (list.length <= 1) return null;
+      let pick = null, n = 0;
+      do { pick = list[Math.floor(Math.random() * list.length)]; n++; }
+      while (pick.path === cur && n < 8);
+      return {path: pick.path, dir: d};
+    }
+    const i = list.findIndex(f => f.path === cur);
+    if (i < 0 || list.length <= 1) return null;
+    if (d < 0) return {path: list[i <= 0 ? list.length - 1 : i - 1].path, dir: d};
+    let next = list[i + 1];
+    if (!next && mode === 'all') next = list[0];
+    return next ? {path: next.path, dir: d} : null;
+  }
+  function swipePlay(path) {
+    if (!path) return Promise.resolve();
+    return PlayMgr.play(path, 0, {quiet: true});
+  }
   function autoplayNext() {
     const m = playMode();
     if (m === 'one') { Player.replay(); return true; }
@@ -1248,7 +1275,16 @@ const App = (() => {
     TaskRunner.init();
 
     MoveMgr.bind({
-      getSources: () => (bv ? bv.selected() : []),
+      getSources: () => {
+        // 文件管理与曲库共用目标目录移动/复制：两边选中的路径合并去重
+        const out = [], seen = new Set();
+        const add = list => (list || []).forEach(p => {
+          if (p && !seen.has(p)) { seen.add(p); out.push(p); }
+        });
+        if (bv) add(bv.selected());
+        if (fwLibrary && fwLibrary.selected) add(fwLibrary.selected());
+        return out;
+      },
       getTarget: () => (tree ? tree.selected : ''),
       afterMove: async (info) => {
         // 移动会把正在播放的文件从原路径拿走；必须停止，而不只是暂停。
@@ -1265,6 +1301,9 @@ const App = (() => {
         await browse(currentPath);
         if (bv) bv.clearSelection();
         updateSelInfo();
+        if (fwLibrary && fwLibrary.refreshAfterMove) {
+          try { await fwLibrary.refreshAfterMove(); } catch (_) {}
+        }
       }
     });
     if (typeof Spectrum !== 'undefined') Spectrum.init();
@@ -1358,6 +1397,7 @@ const App = (() => {
   return {
     init, browse, onPlayed, updateMoveBar: () => MoveMgr.update(), isGridView, refreshColumns,
     playNext, playPrev, autoplayNext, autoplayOn, applyPlayMode, playMode, cyclePlayMode, playNextFolder,
+    swipeTarget: swipeTrackTarget, swipePlay,
     freezeForFloat, thawAfterFloat, get floatHandoff() { return floatHandoff; },
     playPanel: () => playPanel,
     openModule, openModules, closeAllModules, openMod: openModule, openMeta,

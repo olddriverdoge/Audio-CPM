@@ -505,6 +505,11 @@ class UiRegression:
             album = row.locator(".lib-row-album").inner_text().strip()
             self.require(artist == "Test Artist", f"library artist line: {artist!r}")
             self.require(album == "Test Album", f"library album line: {album!r}")
+            # 元数据必须去掉年份，改为展示码率 + 格式。
+            side_txt = row.locator(".lib-row-side").inner_text().strip()
+            self.require("2026" not in side_txt, f"library row still shows year: {side_txt!r}")
+            self.require("kbps" in side_txt.lower(), f"library row missing bitrate: {side_txt!r}")
+            self.require("FLAC" in side_txt.upper(), f"library row missing format: {side_txt!r}")
             # 字段多选：流派按钮可打开/关闭。
             genre = self.page.locator('#lib-fields [data-field="genre"]')
             genre.click()
@@ -1252,6 +1257,318 @@ class UiRegression:
             return "gain slider controls playback volume"
         self.check("audio output gain controls volume", gain_panel)
 
+    def test_library_folder_wave_selection(self):
+        # 曲库按文件夹浏览：先配成专用的 Lib Tree 目录树（Parent/Child），
+        # 后续用例不依赖曲库配置，因此这里可以独立验证目录层级、波形 seek 与多选移动。
+        self.page.evaluate("""async (dirs) => {
+          await fetch('/api/library/config', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({dirs})
+          });
+          await fetch('/api/library/scan', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({force: true})
+          });
+        }""", [self.fx["ui_lib_tree"]])
+        self.page.evaluate("(p) => App.browse(p)", self.fx["ui_lib_tree"])
+        clean = False
+        for _ in range(80):
+            st = self.page.evaluate("() => fetch('/api/library/state').then(r => r.json())")
+            if st.get("configured") and not st.get("scanning") and st.get("lastScan") and (st.get("count") or 0) >= 4:
+                clean = True
+                break
+            self.page.wait_for_timeout(200)
+        self.require(clean, f"library force scan did not finish: {st}")
+        self.page.evaluate("() => App.openModule('library')")
+        self.page.locator("#fw-library").wait_for(state="visible", timeout=5000)
+        self.page.locator("#lib-setup").wait_for(state="hidden", timeout=6000)
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('#lib-list .lib-row').length >= 4", timeout=8000)
+        self.page.locator('#lib-browse [data-group="folder"]').click()
+        self.page.wait_for_function(
+            "() => document.querySelectorAll('#lib-list .lib-folder-row').length >= 1", timeout=8000)
+
+        def folder_hierarchy():
+            parent = self.page.locator(
+                f'#lib-list .lib-folder-row[data-dir-path="{self.fx["ui_lib_parent"]}"]')
+            parent.wait_for(state="visible", timeout=6000)
+            root_crumb = self.page.locator("#lib-crumb .lib-crumb-seg").first.inner_text().strip()
+            self.require(root_crumb == "Lib Tree", f"root crumb: {root_crumb!r}")
+            parent.click()
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            child = self.page.locator(
+                f'#lib-list .lib-folder-row[data-dir-path="{self.fx["ui_lib_child"]}"]')
+            child.wait_for(state="visible", timeout=6000)
+            self.require(self.page.locator("#lib-list .lib-row[data-path]").count() == 3,
+                         "Parent should show its 3 direct tracks only (child tracks stay nested)")
+            crumbs = [x.strip() for x in self.page.locator("#lib-crumb .lib-crumb-seg").all_inner_texts()]
+            self.require(crumbs == ["Lib Tree", "Parent"], f"parent crumbs: {crumbs}")
+            child.click()
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_nested"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            crumbs = [x.strip() for x in self.page.locator("#lib-crumb .lib-crumb-seg").all_inner_texts()]
+            self.require(crumbs == ["Lib Tree", "Parent", "Child"], f"child crumbs: {crumbs}")
+            self.require(self.page.locator('#lib-list .lib-row[data-path]').count() == 1,
+                         "Child should show only its own nested track")
+            # 上级目录行返回 Parent，面包屑根段再返回 Lib Tree
+            self.page.locator("#lib-list .lib-up-row").click()
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            self.page.locator("#lib-crumb .lib-crumb-seg").first.click()
+            parent.wait_for(state="visible", timeout=6000)
+            self.require(self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').count() == 0,
+                "root crumb did not leave Parent")
+            parent.click()
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            return "Lib Tree > Parent > Child; up row + clickable breadcrumb navigate back"
+        self.check("library folder browser follows directory hierarchy", folder_hierarchy, "library-folders")
+
+        def scroll_memory_across_folder_playback():
+            # 父目录先滚到中间；进入子目录播放一首，再用“上级目录”/返回回到父目录，
+            # 必须恢复进入前的滚动位置，而不是回到顶部重新滑动。
+            self.page.evaluate("""() => {
+              const l = document.querySelector('#lib-list');
+              l.style.flex = '0 0 140px';
+              l.style.height = '140px';
+              l.style.maxHeight = '140px';
+              l.scrollTop = Math.min(Math.max(0, l.scrollHeight - l.clientHeight), 90);
+            }""")
+            self.page.wait_for_timeout(480)   # 等 scroll 事件落盘，也等 marquee/layout 稳定
+            saved = self.page.evaluate("() => document.querySelector('#lib-list').scrollTop")
+            self.require(saved > 8, f"Parent list did not become scrollable in test: {saved}")
+            memo_key = 'lib:dir:' + self.fx["ui_lib_parent"]
+            memo_before = self.page.evaluate("(k) => Memo.scrollTop(k)", memo_key)
+            self.require(abs(memo_before - saved) <= 4,
+                         f"scroll position not saved before leaving Parent: memo={memo_before} live={saved}")
+            # 用 DOM click 避免 Playwright 自动滚动父列表，破坏入口位置采样
+            self.page.evaluate("""(p) => {
+              const r = document.querySelector('#lib-list .lib-folder-row[data-dir-path="' + p + '"]');
+              if (r) r.click();
+            }""", self.fx["ui_lib_child"])
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_nested"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            self.page.evaluate("""(p) => {
+              const r = document.querySelector('#lib-list .lib-row[data-path="' + p + '"]');
+              if (r) r.click();
+            }""", self.fx["ui_lib_nested"])
+            self.page.wait_for_function(
+                """(p) => !!(Player.current && String(Player.current).replace(/^local:/, '')
+                           === String(p).replace(/^local:/, ''))""",
+                arg=self.fx["ui_lib_nested"], timeout=6000)
+            # 点“上级目录”返回 Parent
+            self.page.evaluate("() => { const r = document.querySelector('#lib-list .lib-up-row'); if (r) r.click(); }")
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            self.page.wait_for_timeout(260)   # 让 restoreScroll 双帧修正落定
+            restored = self.page.evaluate("() => document.querySelector('#lib-list').scrollTop")
+            memo_after = self.page.evaluate("(k) => Memo.scrollTop(k)", memo_key)
+            self.require(abs(restored - saved) <= 4,
+                         f"returning to Parent lost scroll position: saved={saved} restored={restored} memo={memo_after}")
+            self.require(abs(memo_after - saved) <= 4,
+                         f"scroll Memo overwritten during folder load: saved={saved} memo={memo_after}")
+            # 清掉测试用矮列表，恢复 Parent 正常布局供后续用例使用
+            self.page.evaluate("""() => {
+              const l = document.querySelector('#lib-list');
+              l.style.flex = ''; l.style.height = ''; l.style.maxHeight = '';
+              l.scrollTop = 0;
+              try { Player.pause(); } catch (_) {}
+            }""")
+            self.page.wait_for_timeout(120)
+            return f"Parent scroll {saved}px saved and restored after Child playback + back"
+        self.check("library remembers scroll position across folder playback and back",
+                   scroll_memory_across_folder_playback, "library-scroll-memory")
+
+        def long_metadata_and_marquee():
+            # 回到 Lib Tree 根，进入 Long Meta：验证超长曲名/艺术家/专辑使用低频走马灯，
+            # 且侧栏显示码率 + 格式而非年份。
+            self.page.locator("#lib-crumb .lib-crumb-seg").first.click()
+            long_dir = self.page.locator(
+                f'#lib-list .lib-folder-row[data-dir-path="{self.fx["ui_lib_long_dir"]}"]')
+            long_dir.wait_for(state="visible", timeout=6000)
+            long_dir.click()
+            row_sel = f'#lib-list .lib-row[data-path="{self.fx["ui_lib_long_meta"]}"]'
+            self.page.locator(row_sel).wait_for(state="visible", timeout=6000)
+            self.page.wait_for_timeout(180)
+            row = self.page.locator(row_sel)
+            side_txt = row.locator(".lib-row-side").inner_text().strip()
+            self.require("2019" not in side_txt, f"long metadata row still shows year: {side_txt!r}")
+            self.require("kbps" in side_txt.lower(), f"long metadata row missing bitrate: {side_txt!r}")
+            self.require("FLAC" in side_txt.upper(), f"long metadata row missing format: {side_txt!r}")
+            mq = self.page.evaluate("""(p) => {
+              const row = document.querySelector('#lib-list .lib-row[data-path="' + p + '"]');
+              if (!row) return null;
+              const info = {};
+              for (const k of ['title', 'artist', 'album']) {
+                const el = row.querySelector('.lib-row-' + k);
+                if (!el) { info[k] = null; continue; }
+                const inner = el.querySelector(':scope > .cell-in');
+                const cs = inner ? getComputedStyle(inner) : null;
+                info[k] = {
+                  mq: el.classList.contains('mq'),
+                  shift: el.style.getPropertyValue('--mq-shift'),
+                  dur: el.style.getPropertyValue('--mq-dur'),
+                  anim: cs ? cs.animationName : '',
+                  animDur: cs ? parseFloat(cs.animationDuration) : 0,
+                  animDelay: cs ? parseFloat(cs.animationDelay) : 0,
+                  white: getComputedStyle(el).whiteSpace,
+                };
+              }
+              return info;
+            }""", self.fx["ui_lib_long_meta"])
+            self.require(bool(mq), "long metadata row missing")
+            for field in ("title", "artist", "album"):
+                info = mq.get(field) or {}
+                self.require(info.get("mq") is True,
+                             f"long {field} was not marked for marquee: {info}")
+                self.require(info.get("anim") == "mqLibScroll",
+                             f"long {field} marquee animation missing: {info}")
+                self.require(float(info.get("animDur") or 0) >= 13.5,
+                             f"long {field} marquee too fast (not low-frequency): {info}")
+                self.require(float(info.get("animDelay") or 0) >= 1.0,
+                             f"long {field} marquee starts without calm delay: {info}")
+                self.require(str(info.get("shift") or "").strip().startswith("-"),
+                             f"long {field} marquee shift missing: {info}")
+            # 返回 Parent 给后面的波形/多选用例使用
+            self.page.locator("#lib-crumb .lib-crumb-seg").first.click()
+            parent = self.page.locator(
+                f'#lib-list .lib-folder-row[data-dir-path="{self.fx["ui_lib_parent"]}"]')
+            parent.wait_for(state="visible", timeout=6000)
+            parent.click()
+            self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]').wait_for(
+                    state="visible", timeout=6000)
+            return "long title/artist/album use slow delayed marquee; side shows bitrate + format, no year"
+        self.check("library long metadata marquee and bitrate/format side",
+                   long_metadata_and_marquee, "library-marquee")
+
+        def waveform_seek_and_replay():
+            row_sel = f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_long"]}"]'
+            row = self.page.locator(row_sel)
+            row.wait_for(state="visible", timeout=5000)
+            box = row.bounding_box()
+            self.require(bool(box), "library row has no box")
+            # 点非封面区域起播：按横向位置 seek 到约 60%
+            self.page.mouse.click(box["x"] + box["width"] * 0.62, box["y"] + box["height"] / 2)
+            self.page.wait_for_function(
+                "(p) => Player.current === p", arg=self.fx["ui_lib_direct_long"], timeout=6000)
+            self.page.wait_for_function(
+                """() => {
+                  const r = document.querySelector('#lib-list .lib-row.playing');
+                  return !!(r && r.querySelector('.row-wave .rw-hi'));
+                }""", timeout=8000)
+            self.page.wait_for_function("() => Player.pct() > 30", timeout=4000)
+            self.require(self.page.locator(row_sel + " .row-wave .rw-hi").count() == 1,
+                         "playing library row missing waveform highlight layer")
+            on_paths = self.page.evaluate(
+                "() => [...document.querySelectorAll('#lib-list .lib-row.on')].map(r => r.dataset.path)")
+            self.require(on_paths == [self.fx["ui_lib_direct_long"]],
+                         f"playing row should be the only highlighted row: {on_paths}")
+            clip = self.page.evaluate(
+                "() => getComputedStyle(document.querySelector('#lib-list .lib-row.playing .row-wave .rw-hi')).clipPath")
+            # 当前曲目点非封面 25% 位置：一键 seek 到对应位置
+            box = row.bounding_box()
+            self.page.mouse.click(box["x"] + box["width"] * 0.25, box["y"] + box["height"] / 2)
+            self.page.wait_for_function("() => Math.abs(Player.pct() - 25) < 14", timeout=3000)
+            # 点封面例外：从头开始播放
+            row.locator(".lib-row-ico").click()
+            self.page.wait_for_function("() => Player.pct() < 8", timeout=3000)
+            self.require("inset" in clip, f"clip-path not applied: {clip}")
+            # 点击切歌到另一首：点击后必须立刻只有新曲目高亮，不能新旧两首同时高亮
+            row_one = self.page.locator(
+                f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_one"]}"]')
+            box1 = row_one.bounding_box()
+            self.require(bool(box1), "second library row has no box")
+            self.page.mouse.click(box1["x"] + box1["width"] * 0.42, box1["y"] + box1["height"] / 2)
+            on_now = self.page.evaluate(
+                "() => [...document.querySelectorAll('#lib-list .lib-row.on')].map(r => r.dataset.path)")
+            self.require(on_now == [self.fx["ui_lib_direct_one"]],
+                         f"switch left stale/dual highlight immediately after click: {on_now}")
+            self.page.wait_for_function(
+                """(p) => !!(Player.current && String(Player.current).replace(/^local:/, '')
+                           === String(p).replace(/^local:/, ''))""",
+                arg=self.fx["ui_lib_direct_one"], timeout=6000)
+            self.page.wait_for_timeout(380)
+            on_after = self.page.evaluate(
+                "() => [...document.querySelectorAll('#lib-list .lib-row.on')].map(r => r.dataset.path)")
+            self.require(on_after == [self.fx["ui_lib_direct_one"]],
+                         f"switch settled with dual/stale highlight: {on_after}")
+            self.require(self.page.locator('#lib-list .lib-row.playing').count() == 1,
+                         "more than one library row marked playing after switch")
+            return "playing row shows waveform; click seeks, cover replays from 0; switching highlights only current"
+        self.check("library playing row waveform and seek/replay", waveform_seek_and_replay, "library-wave")
+
+        def selection_and_move():
+            self.page.evaluate("() => { try { Player.pause(); } catch (_) {} }")
+            r1 = self.page.locator(f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_one"]}"]')
+            r2 = self.page.locator(f'#lib-list .lib-row[data-path="{self.fx["ui_lib_direct_two"]}"]')
+            r1.wait_for(state="visible", timeout=5000)
+            # 长按进入多选
+            r1.click(position={"x": 80, "y": 16}, delay=650)
+            self.page.locator("#lib-sel-tools").wait_for(state="visible", timeout=3000)
+            self.require("1" in self.page.locator("#lib-sel-info").inner_text(),
+                         f"long press selection count: {self.page.locator('#lib-sel-info').inner_text()}")
+            self.require("1 项" in self.page.locator("#mv-count").inner_text(),
+                         f"MoveMgr did not receive library selection: {self.page.locator('#mv-count').inner_text()}")
+            self.page.wait_for_timeout(650)   # 等长按后的 click 抑制窗口
+            # 选择态点另一首 → 累加；再点一次 → 取消
+            r2.click(position={"x": 80, "y": 16})
+            self.page.wait_for_timeout(300)
+            self.require("2" in self.page.locator("#lib-sel-info").inner_text() and
+                         "2 项" in self.page.locator("#mv-count").inner_text(),
+                         "click in sel-mode did not add second library track")
+            r2.click(position={"x": 80, "y": 16})
+            self.page.wait_for_timeout(300)
+            self.require("1" in self.page.locator("#lib-sel-info").inner_text(),
+                         "second click did not deselect library track")
+            # 取消到 0 自动退出多选
+            r1.click(position={"x": 80, "y": 16})
+            self.page.wait_for_timeout(350)
+            self.require(self.page.evaluate("() => document.querySelector('#lib-list').classList.contains('sel-mode')") is False,
+                         "library stayed in sel-mode at 0 selected")
+            self.require(not self.page.locator("#lib-sel-tools").is_visible(), "lib sel tools visible at 0")
+            self.require("0 项" in self.page.locator("#mv-count").inner_text(),
+                         f"MoveMgr count not cleared: {self.page.locator('#mv-count').inner_text()}")
+            # 重新长按选中两首，联动目标目录移动
+            r1.click(position={"x": 80, "y": 16}, delay=650)
+            self.page.wait_for_timeout(650)
+            r2.click(position={"x": 80, "y": 16})
+            self.page.wait_for_timeout(350)
+            self.require("2 项" in self.page.locator("#mv-count").inner_text(),
+                         "library selection not reflected in MoveMgr before move")
+            self.page.evaluate("() => App.openModule('tree')")
+            self.page.locator("#fw-tree").wait_for(state="visible", timeout=4000)
+            root_node = self.page.locator("#tree .tree-node").first
+            root_node.wait_for(state="visible", timeout=5000)
+            target_root = root_node.get_attribute("data-path")
+            self.require(target_root != self.fx["ui_lib_parent"], "target root equals source parent")
+            root_node.locator(".tree-row").first.click()
+            self.page.wait_for_function("() => !document.querySelector('#mv-btn').disabled", timeout=3000)
+            self.page.locator("#mv-btn").click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#lib-sel-tools').classList.contains('hidden')",
+                timeout=10000)
+            self.page.wait_for_function(
+                """([a, b]) => !document.querySelector('#lib-list .lib-row[data-path="' + a + '"]') &&
+                                !document.querySelector('#lib-list .lib-row[data-path="' + b + '"]')""",
+                arg=[self.fx["ui_lib_direct_one"], self.fx["ui_lib_direct_two"]], timeout=15000)
+            names = self.page.evaluate("""async (p) => {
+              const r = await fetch('/api/browse?path=' + encodeURIComponent(p)).then(x => x.json());
+              return (r.files || []).map(f => f.name);
+            }""", target_root)
+            self.require("Direct One.flac" in names and "Direct Two.wav" in names,
+                         f"moved library files missing in target: {names}")
+            return "long-press multi-select, 0 exits sel-mode, MoveMgr moves library tracks to target"
+        self.check("library multi-select and MoveMgr target move", selection_and_move, "library-move")
+
     def test_selection_and_delete(self):
         self.click_scene("builtin-organize")
         self.page.locator("#fw-browse").wait_for(state="visible", timeout=5000)
@@ -1362,15 +1679,40 @@ class UiRegression:
             self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-title')"), "body class missing")
             self.require(self.page.locator("#player-bar .pb-wave").is_visible() is False, "wave visible in title mode")
             self.require(bool(self.page.locator("#pb-title").inner_text().strip()), "title empty")
-            return "title bar only"
+            self.require(self.page.locator("#pb-view-mode").count() == 0, "old 纯标题 toggle button still present")
+            self.require(self.page.locator("#player-bar #pb-cover").is_visible(), "bar cover hidden in title mode")
+            visual = self.page.evaluate("""() => {
+              const t = document.querySelector('#pb-toggle');
+              const cs = getComputedStyle(t);
+              const btn = t.getBoundingClientRect();
+              const svg = t.querySelector('svg');
+              const sb = svg ? svg.getBoundingClientRect() : null;
+              return {bg: cs.backgroundColor, opacity: Number(cs.opacity),
+                svg: sb ? {w: sb.width, h: sb.height,
+                  cx: Math.abs((sb.left + sb.width / 2) - (btn.left + btn.width / 2)),
+                  cy: Math.abs((sb.top + sb.height / 2) - (btn.top + btn.height / 2))} : null};
+            }""")
+            self.require(visual["bg"].startswith("rgba("), f"toggle not translucent: {visual}")
+            self.require(visual["opacity"] < 0.95, f"toggle opacity not reduced: {visual}")
+            exp = self.page.evaluate("""() => {
+              const b = document.querySelector('#pb-expand').getBoundingClientRect();
+              const s = document.querySelector('#pb-expand svg').getBoundingClientRect();
+              return {w: s.width, h: s.height,
+                cx: Math.abs((s.left + s.width / 2) - (b.left + b.width / 2)),
+                cy: Math.abs((s.top + s.height / 2) - (b.top + b.height / 2))};
+            }""")
+            self.require(exp["w"] >= 18 and exp["h"] >= 18, f"expand icon too small: {exp}")
+            self.require(exp["cx"] <= 1.5 and exp["cy"] <= 1.5, f"expand icon not centered: {exp}")
+            return "title bar with cover, translucent toggle, centered large expand icon, no text toggle"
         self.check("view mode: bottom simple title bar", bar_title)
 
         def bar_wave():
-            self.page.locator("#pb-view-mode").click()
+            self.page.evaluate("() => App.setPlayViewMode('bar-wave')")
             self.page.wait_for_timeout(350)
             self.require(self.page.evaluate("document.body.classList.contains('play-view-bar-wave')"), "wave body class missing")
             self.require(self.page.locator("#player-bar .pb-wave").is_visible(), "wave not visible in wave mode")
             self.require(self.page.locator("#player-bar").is_visible(), "bar hidden in wave mode")
+            self.require(self.page.locator("#player-bar #pb-cover").is_visible(), "bar cover hidden in wave mode")
             # 底部波形必须全局置顶：z-index 高于全部浮窗与模块坞，且底边命中元素属于播放条
             layering = self.page.evaluate("""() => {
               const bar = document.querySelector('#player-bar');
@@ -1397,26 +1739,43 @@ class UiRegression:
         self.check("bottom wave: song click does not auto-open window", bar_wave_no_auto_window)
 
         def bar_swipe_track_change():
-            def drag_x(selector, dx):
+            def drag_x(selector, dx, expected):
                 box = self.page.locator(selector).bounding_box()
                 self.require(bool(box), f"missing drag target {selector}")
                 x = box["x"] + min(box["width"] / 2, 60)
                 y = box["y"] + box["height"] / 2
                 self.page.mouse.move(x, y)
                 self.page.mouse.down()
-                self.page.mouse.move(x + dx, y, steps=8)
+                self.page.mouse.move(x + dx * 0.55, y, steps=5)
+                self.page.wait_for_timeout(60)
+                # 拖动中：当前内容跟手位移，目标曲目预览层已显示预计算结果
+                mid = self.page.evaluate("""() => {
+                  const m = document.querySelector('#pb-main'), k = document.querySelector('#pb-swipe-peek');
+                  const mb = m.getBoundingClientRect();
+                  return {transform: getComputedStyle(m).transform, opacity: Number(getComputedStyle(k).opacity),
+                    text: k.textContent, mainLeft: mb.left};
+                }""")
+                self.require(mid["transform"] not in ("none", ""), f"drag did not move content: {mid}")
+                self.require(mid["opacity"] > 0.08, f"swipe preview not shown during drag: {mid}")
+                self.require(expected in mid["text"], f"preview missing target name: expected={expected} got={mid['text']}")
+                self.page.mouse.move(x + dx, y, steps=5)
+                self.page.wait_for_timeout(60)
                 self.page.mouse.up()
-                self.page.wait_for_timeout(900)
-            # 非波形区域左滑 → 下一首
-            drag_x("#pb-title", -130)
+                self.page.wait_for_timeout(950)
+            # 非波形区域左滑 → 下一首；先取预计算结果，松手后必须与预览一致
+            exp_next = self.page.evaluate("() => App.swipeTarget(1) && App.swipeTarget(1).path")
+            self.require(exp_next == self.fx["ui_track2"], f"precomputed next target: {exp_next}")
+            drag_x("#pb-title", -130, "Track Two")
             after_next = self.page.evaluate("Player.current")
-            self.require(after_next == self.fx["ui_track2"], f"left swipe did not go next: {after_next}")
+            self.require(after_next == exp_next, f"left swipe did not go precomputed next: {after_next}")
             # 非波形区域右滑 → 上一首
-            drag_x("#pb-title", 130)
+            exp_prev = self.page.evaluate("() => App.swipeTarget(-1) && App.swipeTarget(-1).path")
+            self.require(exp_prev == self.fx["ui_track1"], f"precomputed prev target: {exp_prev}")
+            drag_x("#pb-title", 130, "Track One")
             after_prev = self.page.evaluate("Player.current")
-            self.require(after_prev == self.fx["ui_track1"], f"right swipe did not go prev: {after_prev}")
+            self.require(after_prev == exp_prev, f"right swipe did not go precomputed prev: {after_prev}")
             self.require(not self.page.locator("#play-float").is_visible(), "swipe opened play window")
-            return "left->next, right->prev on non-wave area"
+            return "drag-follow preview + left->next, right->prev use precomputed targets"
         self.check("bottom bar: drag non-wave area to switch tracks", bar_swipe_track_change)
 
         def expand_window():
@@ -1475,8 +1834,36 @@ class UiRegression:
             return self.page.locator("#fmt-select").input_value()
         self.check("convert task setup", setup)
 
+        out = Path(self.fx["ui_out"][6:]) / "Track To Convert.flac"
+
+        def confirm_gate():
+            # 每次点“开始执行”都必须先弹全局置顶确认；取消不能启动任务。
+            self.page.locator("#start-btn").click()
+            self.page.locator("#batch-confirm").wait_for(state="visible", timeout=3000)
+            info = self.page.evaluate("""() => {
+              const b = document.querySelector('#batch-confirm');
+              const cs = getComputedStyle(b);
+              const txt = document.querySelector('#batch-confirm-body').textContent;
+              const others = [...document.querySelectorAll('.fw-win,.play-float,.audio-float,.meta-float,.spectrum-float,.log-float,#module-fab,#module-menu,#player-bar')]
+                .map(el => Number(getComputedStyle(el).zIndex) || 0);
+              return {z: Number(cs.zIndex) || 0, maxOther: Math.max(0, ...others), text: txt};
+            }""")
+            self.require(info["z"] > info["maxOther"], f"confirm not topmost: {info}")
+            for kw in ("转换格式", "FLAC", "输出目录", "整个当前目录"):
+                self.require(kw in info["text"], f"confirm missing {kw}: {info['text']}")
+            self.page.locator("#batch-confirm-cancel").click()
+            self.page.wait_for_timeout(350)
+            self.require(not self.page.locator("#batch-confirm").is_visible(), "cancel did not close confirm")
+            self.require(not out.exists(), "task ran despite cancelling confirm")
+            self.require("完成" not in self.page.locator("#progress-status").inner_text(),
+                         "cancelled task changed progress status")
+            return f"z={info['z']} > {info['maxOther']}, cancel leaves task idle"
+        self.check("batch confirm dialog is topmost and cancel does not run", confirm_gate)
+
         def start():
             self.page.locator("#start-btn").click()
+            self.page.locator("#batch-confirm").wait_for(state="visible", timeout=3000)
+            self.page.locator("#batch-confirm-ok").click()
             # Wait for the actual SSE-driven finish, not a fixed sleep.
             self.page.wait_for_function(
                 "(() => { const t = document.querySelector('#progress-status'); "
@@ -1485,12 +1872,11 @@ class UiRegression:
             )
             status = self.page.locator("#progress-status").inner_text()
             self.require("完成" in status, f"task did not finish: {status}")
-            out = Path(self.fx["ui_out"][6:]) / "Track To Convert.flac"
             self.require(out.is_file(), f"converted file missing: {out}")
             self.require(self.page.locator("#task-status").inner_text().strip() in ("✔", "✓"), "task-status not success")
             self.shot("convert-result")
             return out.name
-        self.check("convert task via UI completes", start, "convert-result")
+        self.check("convert task via UI completes after confirm", start, "convert-result")
 
     def test_audio_panel(self):
         def open_panel():
@@ -1943,6 +2329,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_library_multiple_dirs()
                 self.fresh_page()
                 self.test_play_manager_navigation()
+                self.fresh_page()
+                self.test_library_folder_wave_selection()
                 self.fresh_page()
                 self.test_selection_and_delete()
                 self.fresh_page()
