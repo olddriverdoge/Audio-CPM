@@ -890,10 +890,18 @@ class ApiRegression:
             self.require(int(mm.get("embedding_dim") or 0) == 128 and
                          int(mm.get("embedding_dim_max") or 0) == 128,
                          f"v3 embedding should be 128-dim: {mm}")
-            self.require(64 <= int(mm.get("model_in_dim") or 0) <= 128 and
+            self.require(64 <= int(mm.get("model_in_dim") or 0) <= 200 and
                          16 <= int(mm.get("hidden_dim") or 0) <= 64,
                          f"adaptive model dims invalid: {mm}")
-            return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')}"
+            self.require(mm.get("semantic_version") == "yamnet-tflite-1" and
+                         int(mm.get("concept_dim") or 0) >= 15,
+                         f"v4 semantic concept bottleneck missing: {mm}")
+            self.require(int(mm.get("model_in_dim") or 0) ==
+                         int(mm.get("acoustic_dim") or 0) + int(mm.get("concept_dim") or 0),
+                         f"model input dims mismatch: {mm}")
+            self.require(int((st.get("counts") or {}).get("semanticEmbedded") or 0) >= 4,
+                         f"YAMNet semantic cache not populated: {st.get('counts')}")
+            return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')} + yamnet"
 
         self.check("local neural training produces plain-language understanding", train_and_report)
 
@@ -924,6 +932,8 @@ class ApiRegression:
             self.require(scores == sorted(scores, reverse=True), f"liked not sorted desc: {scores}")
             self.require(all(x.get("bucket") == "liked" for x in liked), "liked bucket mismatch")
             self.require(all(x.get("bucket") == "disliked" for x in disliked), "disliked bucket mismatch")
+            self.require(all(x.get("topConcepts") for x in (liked + disliked)),
+                         "semantic topConcepts missing from analysis rows")
             cache = self.jget("/api/preference/analysis_cache", params={
                 "dir": fx["pref_dir"], "includeSubdirs": "1"})
             self.require(cache.get("hit") is True and (cache.get("state") or {}).get("cached") is True,

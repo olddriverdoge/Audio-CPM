@@ -26,6 +26,13 @@ Audio-CPM 源代码采用 MIT License。Android APK/AAB 中还包含或运行以
 
 分发 FFmpeg 二进制时请保留其许可证文本与源码获取方式；如后续启用 GPL 组件，需要重新评估整个分发物的许可证义务。
 
+## YAMNet / TensorFlow Lite 说明
+
+- **YAMNet**：Google TensorFlow Models 中的预训练音频事件分类模型（MobileNetV1，AudioSet 521 类），代码与模型以 Apache-2.0 发布；随 APK `assets/yamnet.tflite` 分发（约 4.0MB，sha256 `10c95ea3eb9a7bb4cb8bddf6feb023250381008177ac162ce169694d05c317de`）。
+  - 模型来源：TensorFlow Hub `yamnet/classification/tflite/1` 的 TFLite 版本（镜像下载地址 `https://huggingface.co/thelou1s/yamnet`）；类别表来源 `https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/yamnet_class_map.csv`。
+  - AudioSet 本体/类别信息由 Google AudioSet 提供（AudioSet 数据与本体遵循 CC BY 4.0 / 相关使用条款），此处仅做归属说明，不重新分发 AudioSet 音频数据。
+- **TensorFlow Lite Android**：`org.tensorflow:tensorflow-lite:2.16.1`，Apache-2.0；仅用于本机离线 YAMNet 推理，不联网、不上传音频。
+
 ## Chaquopy 说明
 
 Chaquopy 12.0.1 起为免费开源版本，许可证为 MIT：

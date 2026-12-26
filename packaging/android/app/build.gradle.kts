@@ -37,8 +37,8 @@ android {
         applicationId = "com.github.olddriverdoge.audiocpm$packageSuffix"
         minSdk = 24
         targetSdk = 35
-        versionCode = 189
-        versionName = "0.8.18"
+        versionCode = 190
+        versionName = "0.8.19"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -147,6 +147,8 @@ dependencies {
     // HiFi 播放：ExoPlayer + MediaSession（通知栏 / 锁屏 / 后台播放）
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
+    // 本地 YAMNet 音乐语义推理（离线 TFLite，不联网）
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 }
 
 /* APK 输出名与项目一致：Audio-CPM-debug.apk / Audio-CPM-release.apk */

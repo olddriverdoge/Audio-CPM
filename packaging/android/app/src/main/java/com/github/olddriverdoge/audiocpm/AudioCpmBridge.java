@@ -60,6 +60,16 @@ public class AudioCpmBridge {
         return "audio/*";
     }
 
+    /** YAMNet 本地语义分析是否可用（模型随 assets 打包）。 */
+    public static boolean semanticAvailable() {
+        return AudioCpmSemantic.available();
+    }
+
+    /** 用本地 YAMNet TFLite 分析 16kHz WAV，scores 写到 outPath，返回状态 JSON。 */
+    public static String semanticAnalyze(String wavPath, String outPath) {
+        return AudioCpmSemantic.analyze(wavPath, outPath);
+    }
+
     /** 给 AudioFx 用的转义（保持错误信息可回传又不破坏 JSON） */
     public static String escPublic(String s) { return esc(s); }
 

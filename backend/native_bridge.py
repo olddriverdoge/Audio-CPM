@@ -15,6 +15,8 @@ logger = logging.getLogger('ac2.native')
 _open_external = None
 _has_all = None
 _playback = None
+_semantic = None
+_semantic_available = False
 
 
 def available() -> bool:
@@ -45,7 +47,7 @@ def register() -> bool:
     Bridge, _impl = _bridge_class()
     if Bridge is None:
         return False
-    global _open_external, _has_all, _playback
+    global _open_external, _has_all, _playback, _semantic, _semantic_available
     try:
         _open_external = lambda path, pkg, act: json.loads(Bridge.open(path, pkg or '', act or ''))
     except Exception:
@@ -54,6 +56,12 @@ def register() -> bool:
         _has_all = lambda: bool(Bridge.hasAllFiles())
     except Exception:
         _has_all = None
+    try:
+        _semantic_available = bool(Bridge.semanticAvailable())
+        _semantic = lambda wav, out: json.loads(Bridge.semanticAnalyze(str(wav), str(out)))
+    except Exception:
+        _semantic = None
+        _semantic_available = False
     try:
         def _call(method, *args):
             return json.loads(getattr(Bridge, method)(*args))
@@ -109,6 +117,19 @@ def has_all_files():
         return _has_all()
     except Exception:
         return None
+
+
+def semantic_available() -> bool:
+    return bool(_semantic_available and _semantic is not None)
+
+
+def semantic_analyze_wav(wav_path, out_path):
+    if _semantic is None:
+        return {'ok': False, 'error': 'semantic_not_supported'}
+    try:
+        return _semantic(wav_path, out_path)
+    except Exception as e:
+        return {'ok': False, 'error': str(e)[:300]}
 
 
 def playback_open(path, start_ms=0, sample_rate=0, bit_depth=0, channels=0):

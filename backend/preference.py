@@ -5,8 +5,10 @@
 共享删除生命周期：
   - feedback_events : 只追加的显式评价事件（打星 / 不喜欢 / 清除）
   - dislike_archive : 点过“不喜欢”的记录永久封存，只增不删
-  - embeddings      : 按曲目指纹保存音频表征，原文件删除后仍可用于训练
-  - models          : 本地训练出的轻量网络与自然语言理解文本
+  - embeddings      : 按曲目指纹保存声学表征（v3），原文件删除后仍可用于训练
+  - semantic_embeddings : 按曲目指纹缓存 YAMNet 语义画像（乐器/人声/曲风/概念）
+  - semantic_models : 预训练语义模型版本登记
+  - models          : 本地训练出的声学+语义融合网络与自然语言理解文本
   - analysis_cache  : 文件夹分析结果缓存（按目录 + 范围 + 模型）
 
 当前运行环境（PC / Termux / Android Chaquopy）没有 numpy/torch，因此音频
@@ -33,9 +35,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from .config import DATA_DIR, DEFAULT_ROOT, MEDIA_EXTS, PUBLIC_PREFIXES
 from .storage import local_uri, parse_ref
 from . import ffbin
+from . import semantic as semantic_lib
 
 PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
+# 声学 embedding 编码器版本：v3 已在用户设备上缓存，v4 复用而不强制重算声学向量。
 ENCODER_VERSION = "local-music-v3"
+# 偏好模型特征/网络版本：v4 = 声学 v3 + YAMNet 概念瓶颈。旧 v3 模型不兼容，
+# 但仅作废偏好模型与文件夹分析缓存，不删除 acoustic embeddings / 评价 / 封存记录。
+MODEL_VERSION = "local-music-v4-yamnet"
 EMB_DIM_MAX = 128
 EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
 HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
@@ -86,6 +93,29 @@ CREATE TABLE IF NOT EXISTS embeddings (
     profile TEXT DEFAULT '{}',
     created_at REAL NOT NULL,
     PRIMARY KEY (fingerprint, encoder)
+);
+CREATE TABLE IF NOT EXISTS semantic_embeddings (
+    fingerprint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    tag_count INTEGER NOT NULL DEFAULT 521,
+    scores TEXT NOT NULL DEFAULT '[]',
+    max_scores TEXT NOT NULL DEFAULT '[]',
+    concepts TEXT NOT NULL DEFAULT '{}',
+    frames INTEGER NOT NULL DEFAULT 0,
+    windows INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (fingerprint, model, version)
+);
+CREATE TABLE IF NOT EXISTS semantic_models (
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    tag_count INTEGER NOT NULL,
+    concept_count INTEGER NOT NULL,
+    license TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (model, version)
 );
 CREATE TABLE IF NOT EXISTS models (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -865,10 +895,11 @@ def _unpack_vec(b: bytes) -> List[float]:
 
 
 def _adaptive_model_dims(n_samples: int) -> Tuple[int, int]:
-    """按已标注样本量自适应决定模型输入维度与隐藏层宽度。
+    """按已标注样本量自适应决定声学输入维度与隐藏层宽度。
 
-    存储的 embedding 始终为 128 维（上限）；样本少时只启用前 64/96 维和
+    存储的声学 embedding 始终为 128 维（上限）；样本少时只启用前 64/96 维和
     较小隐藏层，降低过拟合；样本变多后自动放宽到 128 维、最多 64 隐藏单元。
+    返回 (acoustic_dim, hidden_dim)。
     """
     n = max(0, int(n_samples))
     if n < 24:
@@ -883,21 +914,28 @@ def _adaptive_model_dims(n_samples: int) -> Tuple[int, int]:
 
 
 def _init_weights(seed: int, n_in: Optional[int] = None,
-                  n_hidden: Optional[int] = None) -> Dict[str, Any]:
+                  n_hidden: Optional[int] = None,
+                  concept_dim: int = 0) -> Dict[str, Any]:
     n_in = int(n_in or EMB_DIM_MAX)
     n_hidden = int(n_hidden or HIDDEN_DIM)
+    k = max(0, int(concept_dim or 0))
     rng = random.Random(seed)
     scale1 = math.sqrt(2.0 / (n_in + n_hidden))
     return {
-        "n_in": n_in, "n_hidden": n_hidden, "n_hidden_max": HIDDEN_DIM_MAX,
+        "n_in": n_in, "n_hidden": n_hidden,
+        "acoustic_dim": max(0, n_in - k), "concept_dim": k,
+        "n_hidden_max": HIDDEN_DIM_MAX,
         "W1": [[rng.uniform(-scale1, scale1) for _ in range(n_in)] for _ in range(n_hidden)],
         "b1": [0.0] * n_hidden,
         "W2": [[rng.uniform(-0.25, 0.25) for _ in range(n_hidden)] for _ in range(2)],
         "b2": [0.0, 0.0],
+        # 概念瓶颈 skip：模型对每个音乐概念的喜好/排斥权重，报告直接读取。
+        "skip_l": [0.0] * k, "skip_d": [0.0] * k,
     }
 
 
-def _forward(weights: Dict[str, Any], x: List[float]) -> Tuple[List[float], List[float]]:
+def _forward(weights: Dict[str, Any], x: List[float],
+             concepts: Optional[List[float]] = None) -> Tuple[List[float], List[float]]:
     W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
     h = []
     for j in range(len(W1)):
@@ -913,12 +951,32 @@ def _forward(weights: Dict[str, Any], x: List[float]) -> Tuple[List[float], List
         for a, b in zip(row, h):
             s += a * b
         z.append(s)
+    if concepts:
+        sl = weights.get("skip_l") or []
+        sd = weights.get("skip_d") or []
+        if sl:
+            for j in range(min(len(concepts), len(sl))):
+                z[0] += sl[j] * concepts[j]
+        if sd:
+            for j in range(min(len(concepts), len(sd))):
+                z[1] += sd[j] * concepts[j]
     return h, z
 
 
-def _predict(weights: Dict[str, Any], x: List[float]) -> Tuple[float, float]:
-    _, z = _forward(weights, x)
+def _predict(weights: Dict[str, Any], x: List[float],
+             concepts: Optional[List[float]] = None) -> Tuple[float, float]:
+    _, z = _forward(weights, x, concepts)
     return _sigmoid(z[0]), _sigmoid(z[1])
+
+
+def _prepare_feature_vec(sample: Dict[str, Any], acoustic_dim: int, concept_dim: int) -> Tuple[List[float], List[float]]:
+    av = list(sample.get("vec") or [])[:acoustic_dim]
+    if len(av) < acoustic_dim:
+        av.extend([0.0] * (acoustic_dim - len(av)))
+    cv = list(sample.get("concepts") or [])[:concept_dim]
+    if len(cv) < concept_dim:
+        cv.extend([0.0] * (concept_dim - len(cv)))
+    return av + cv, cv
 
 
 def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -926,14 +984,19 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
     neg = [s for s in samples if s["kind"] == "dislike"]
     n_pos, n_neg = len(pos), len(neg)
     n_total = max(1, n_pos + n_neg)
-    n_in, n_hidden = _adaptive_model_dims(n_total)
-    weights = _init_weights(12345, n_in, n_hidden)
+    acoustic_dim, n_hidden = _adaptive_model_dims(n_total)
+    concept_dim = semantic_lib.concept_dim()
+    n_in = acoustic_dim + concept_dim
+    weights = _init_weights(12345, n_in, n_hidden, concept_dim)
     W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
 
-    def fit_vec(x: List[float]) -> List[float]:
-        if len(x) >= n_in:
-            return x[:n_in]
-        return x + [0.0] * (n_in - len(x))
+    prepared = []
+    for s in samples:
+        x, cv = _prepare_feature_vec(s, acoustic_dim, concept_dim)
+        prepared.append((s, x, cv))
+    if not prepared:
+        meta = {"encoder": MODEL_VERSION, "has_pos": False, "has_neg": False, "n_pos": 0, "n_neg": 0}
+        return weights, meta
 
     w_pos = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_pos))))) if n_pos else 0.0
     w_neg = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_neg))))) if n_neg else 0.0
@@ -945,11 +1008,12 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
         gb1 = [0.0] * n_hidden
         gW2 = [[0.0] * n_hidden for _ in range(2)]
         gb2 = [0.0, 0.0]
+        gskip_l = [0.0] * concept_dim
+        gskip_d = [0.0] * concept_dim
         cache = []
         loss = 0.0
-        for s in samples:
-            x = fit_vec(s["vec"])
-            h, z = _forward(weights, x)
+        for s, x, cv in prepared:
+            h, z = _forward(weights, x, cv)
             zl, zd = z[0], z[1]
             pl, pd = _sigmoid(zl), _sigmoid(zd)
             dzl = dzd = 0.0
@@ -963,7 +1027,7 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
             dzl += wt * (pl - target_l) * 2.0
             dzd += wt * (pd - target_d) * 2.0
             loss += wt * ((pl - target_l) ** 2 + (pd - target_d) ** 2)
-            cache.append([s, x, h, zl, dzl, dzd])
+            cache.append([s, x, cv, h, zl, dzl, dzd])
         # 成对排序：已喜欢应当排在不喜欢的之前。这里只对喜好输出加 margin 约束。
         if pos and neg:
             pair_grad = [0.0] * len(cache)
@@ -973,7 +1037,7 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                 for j, cj in enumerate(cache):
                     if cj[0]["kind"] != "dislike":
                         continue
-                    viol = 0.75 - (ci[3] - cj[3])
+                    viol = 0.75 - (ci[4] - cj[4])
                     if viol > 0:
                         g = 0.28 * viol / max(1, n_pos)
                         # dL/dz_pos = -g, dL/dz_neg = +g
@@ -981,14 +1045,17 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                         pair_grad[j] += g
                         loss += 0.04 * viol * viol / max(1, n_pos)
             for idx in range(len(cache)):
-                cache[idx][4] += pair_grad[idx]
-        for s, x, h, zl, dzl, dzd in cache:
+                cache[idx][5] += pair_grad[idx]
+        for s, x, cv, h, zl, dzl, dzd in cache:
             dout = [dzl, dzd]
             for k in range(2):
                 gb2[k] += dout[k]
                 g = dout[k]
                 for j in range(n_hidden):
                     gW2[k][j] += g * h[j]
+            for j in range(concept_dim):
+                gskip_l[j] += dzl * cv[j]
+                gskip_d[j] += dzd * cv[j]
             dh = [0.0] * n_hidden
             for j in range(n_hidden):
                 ssum = 0.0
@@ -1010,14 +1077,24 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
             for j in range(n_hidden):
                 W2[k][j] -= lr * (gW2[k][j] + 1e-4 * W2[k][j])
             b2[k] -= lr * gb2[k]
+        skip_l, skip_d = weights["skip_l"], weights["skip_d"]
+        for j in range(concept_dim):
+            skip_l[j] -= lr * (gskip_l[j] + 1e-3 * skip_l[j])
+            skip_d[j] -= lr * (gskip_d[j] + 1e-3 * skip_d[j])
         if epoch > 25 and loss / max(1, n_total) < 2e-4:
             break
     meta = {
-        "encoder": ENCODER_VERSION,
+        "encoder": MODEL_VERSION,
+        "acoustic_encoder": ENCODER_VERSION,
+        "semantic_model": semantic_lib.SEMANTIC_MODEL,
+        "semantic_version": semantic_lib.SEMANTIC_VERSION,
         "has_pos": bool(pos), "has_neg": bool(neg),
         "n_pos": n_pos, "n_neg": n_neg,
-        "embedding_dim": len(samples[0]["vec"]) if samples else EMB_DIM_MAX,
+        "embedding_dim": len(prepared[0][0].get("vec") or []) if prepared else EMB_DIM_MAX,
         "embedding_dim_max": EMB_DIM_MAX,
+        "acoustic_dim": acoustic_dim,
+        "concept_dim": concept_dim,
+        "concept_keys": semantic_lib.concept_keys(),
         "model_in_dim": n_in,
         "hidden_dim": n_hidden,
         "hidden_dim_max": HIDDEN_DIM_MAX,
@@ -1179,6 +1256,82 @@ class PreferenceStore:
             if own:
                 c.close()
 
+    # ---------- semantic (YAMNet) cache ----------
+    def _get_semantic(self, conn: sqlite3.Connection, fp: str) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            "SELECT scores,max_scores,concepts,frames,windows,mode,created_at FROM semantic_embeddings "
+            "WHERE fingerprint=? AND model=? AND version=?",
+            (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            scores = json.loads(row["scores"] or "[]")
+            max_scores = json.loads(row["max_scores"] or "[]")
+            concepts = json.loads(row["concepts"] or "{}")
+        except Exception:
+            return None
+        if not isinstance(scores, list) or len(scores) < semantic_lib.TAG_COUNT:
+            return None
+        return {
+            "model": semantic_lib.SEMANTIC_MODEL, "version": semantic_lib.SEMANTIC_VERSION,
+            "scores": scores, "max_scores": max_scores,
+            "concepts": concepts if isinstance(concepts, dict) else {},
+            "frames": int(row["frames"] or 0), "windows": int(row["windows"] or 0),
+            "mode": row["mode"] or "", "createdAt": row["created_at"],
+        }
+
+    def _save_semantic(self, conn: sqlite3.Connection, fp: str, profile: Dict[str, Any]) -> None:
+        now = time.time()
+        scores = profile.get("scores") or []
+        max_scores = profile.get("max_scores") or scores
+        concepts = profile.get("concepts") or semantic_lib._scores_to_concepts(scores, max_scores)
+        conn.execute(
+            "INSERT INTO semantic_models(model,version,tag_count,concept_count,license,created_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(model,version) DO UPDATE SET "
+            "tag_count=excluded.tag_count,concept_count=excluded.concept_count,license=excluded.license",
+            (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION,
+             semantic_lib.TAG_COUNT, semantic_lib.concept_dim(),
+             semantic_lib.SEMANTIC_LICENSE, now),
+        )
+        conn.execute(
+            "INSERT INTO semantic_embeddings(fingerprint,model,version,tag_count,scores,max_scores,"
+            "concepts,frames,windows,mode,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(fingerprint,model,version) DO UPDATE SET scores=excluded.scores, "
+            "max_scores=excluded.max_scores, concepts=excluded.concepts, frames=excluded.frames, "
+            "windows=excluded.windows, mode=excluded.mode, created_at=excluded.created_at",
+            (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION,
+             len(scores), json.dumps(scores, ensure_ascii=False, separators=(",", ":")),
+             json.dumps(max_scores, ensure_ascii=False, separators=(",", ":")),
+             json.dumps(concepts, ensure_ascii=False, separators=(",", ":")),
+             int(profile.get("frames") or 0), int(profile.get("windows") or 0),
+             str(profile.get("mode") or ""), now),
+        )
+
+    def ensure_semantic(self, path: str, conn: Optional[sqlite3.Connection] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        p = _norm_local_file(path)
+        if not p or not os.path.isfile(p):
+            return None, "文件不存在"
+        fp = stable_fingerprint(p)
+        own = conn is None
+        c = _conn() if own else conn
+        try:
+            got = self._get_semantic(c, fp)
+            if got:
+                return got, None
+            prof = semantic_lib.analyze_file(p)
+            if not prof:
+                return None, "语义模型不可用或分析失败"
+            self._save_semantic(c, fp, prof)
+            if own:
+                c.commit()
+            return prof, None
+        except Exception as e:
+            return None, str(e)[:160]
+        finally:
+            if own:
+                c.close()
+
     # ---------- models ----------
     def active_model(self) -> Optional[Dict[str, Any]]:
         mid = self._meta_get("active_model_id", 0) or 0
@@ -1187,11 +1340,11 @@ class PreferenceStore:
                 row = None
                 if mid:
                     row = c.execute(
-                        "SELECT * FROM models WHERE id=? AND encoder=?", (int(mid), ENCODER_VERSION)
+                        "SELECT * FROM models WHERE id=? AND encoder=?", (int(mid), MODEL_VERSION)
                     ).fetchone()
                 if row is None:
                     row = c.execute(
-                        "SELECT * FROM models WHERE encoder=? ORDER BY id DESC LIMIT 1", (ENCODER_VERSION,)
+                        "SELECT * FROM models WHERE encoder=? ORDER BY id DESC LIMIT 1", (MODEL_VERSION,)
                     ).fetchone()
                 if row is None:
                     return None
@@ -1239,16 +1392,17 @@ class PreferenceStore:
             labels = self._active_label_rows()
             samples: List[Dict[str, Any]] = []
             unavailable = 0
+            semantic_missing = 0
             # 不在整段特征提取期间持有写事务，避免阻塞用户正在进行的打星/不喜欢保存。
             for idx, lab in enumerate(labels):
                 self._train_state.update({"phase": "embedding", "done": idx,
                                           "total": len(labels),
-                                          "message": "分析音频特征 %d/%d" % (idx + 1, len(labels))})
+                                          "message": "分析音频与语义特征 %d/%d" % (idx + 1, len(labels))})
                 fp = lab["fingerprint"]
                 with _conn() as c:
                     got = self._get_embedding(c, fp)
+                p = _norm_local_file(lab["path"])
                 if got is None:
-                    p = _norm_local_file(lab["path"])
                     if p and os.path.isfile(p):
                         try:
                             vec, prof = extract_embedding(p)
@@ -1265,13 +1419,31 @@ class PreferenceStore:
                     unavailable += 1
                     continue
                 vec, prof = got
-                samples.append(dict(lab, vec=vec, profile=prof))
+                # 预训练语义画像：按 fingerprint 缓存；老设备升级后每首只分析一次。
+                with _conn() as c:
+                    sem = self._get_semantic(c, fp)
+                if sem is None and p and os.path.isfile(p):
+                    if semantic_lib.available():
+                        try:
+                            sem_new = semantic_lib.analyze_file(p)
+                            if sem_new:
+                                with _conn() as c:
+                                    self._save_semantic(c, fp, sem_new)
+                                    c.commit()
+                                sem = sem_new
+                        except Exception as e:
+                            _log("semantic failed %s: %s" % (os.path.basename(p), e))
+                if sem is None:
+                    semantic_missing += 1
+                concepts = semantic_lib.concepts_from_profile(sem)
+                samples.append(dict(lab, vec=vec, profile=prof, semantic=sem, concepts=concepts))
             if len(samples) < MIN_TRAIN_SAMPLES:
                 raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
             self._train_state.update({"phase": "train", "message": "训练本地模型…",
                                       "done": len(labels), "total": len(labels)})
             weights, meta = _train_weights(samples)
             meta["unavailable"] = unavailable
+            meta["semanticMissing"] = semantic_missing
             meta["source"] = source
             # 生成自然语言理解文本（只做推理 / 代表曲目归纳，不改网络头）
             summary = self._build_summary(weights, meta, samples)
@@ -1279,7 +1451,7 @@ class PreferenceStore:
             with _conn() as c:
                 cur = c.execute(
                     "INSERT INTO models(version,encoder,weights,meta,summary_text,created_at) VALUES(?,?,?,?,?,?)",
-                    (version, ENCODER_VERSION, json.dumps(weights, ensure_ascii=False),
+                    (version, MODEL_VERSION, json.dumps(weights, ensure_ascii=False),
                      json.dumps(meta, ensure_ascii=False), summary, started),
                 )
                 model_id = int(cur.lastrowid)
@@ -1472,7 +1644,86 @@ class PreferenceStore:
         if n_pos: counts.append("%d 首喜欢" % n_pos)
         if n_neg: counts.append("%d 首不喜欢" % n_neg)
         if counts:
-            lines.append("这次学习了 " + "、".join(counts) + " 的曲目，下面只按音乐语言归纳，不列具体曲目。")
+            lines.append("这次学习了 " + "、".join(counts) + " 的曲目，下面从预训练音乐语义和声学特征两个层面归纳，不列具体曲目。")
+
+        # ---- 预训练 YAMNet 语义 + 概念瓶颈权重：乐器 / 人声 / 曲风 / 节奏类型 ----
+        sem_samples = [s for s in samples if s.get("semantic")]
+        if sem_samples:
+            kdim = semantic_lib.concept_dim()
+            labels_c = semantic_lib.concept_labels()
+
+            def mean_concept(items):
+                out = [0.0] * kdim
+                if not items:
+                    return out
+                for s in items:
+                    c = semantic_lib.concepts_from_profile(s.get("semantic"))
+                    for i in range(min(kdim, len(c))):
+                        out[i] += float(c[i] or 0.0)
+                return [v / max(1, len(items)) for v in out]
+
+            pos_c = mean_concept(pos)
+            neg_c = mean_concept(neg)
+
+            def presence(cvec, topn=4, th=0.06):
+                arr = [(cvec[i], labels_c[i] if i < len(labels_c) else "")
+                       for i in range(kdim)]
+                arr = [(v, lab) for v, lab in arr if v >= th and lab]
+                arr.sort(reverse=True)
+                return "、".join("%s（约%d%%）" % (lab, int(round(v * 100))) for v, lab in arr[:topn])
+
+            p_pres = presence(pos_c)
+            n_pres = presence(neg_c)
+            if p_pres or n_pres:
+                lines.append("预训练 YAMNet 音乐语义识别：")
+                if p_pres:
+                    lines.append("你喜欢组里较常见的音乐元素：" + p_pres + "。")
+                if n_pres:
+                    lines.append("你不喜欢组里较常见的音乐元素：" + n_pres + "。")
+                if pos and neg:
+                    diffs = []
+                    for i in range(kdim):
+                        d = pos_c[i] - neg_c[i]
+                        if max(pos_c[i], neg_c[i]) >= 0.05 and abs(d) >= 0.04:
+                            diffs.append((abs(d), d, labels_c[i]))
+                    diffs.sort(reverse=True)
+                    pos_d = [lab for _, d, lab in diffs if d > 0][:3]
+                    neg_d = [lab for _, d, lab in diffs if d < 0][:3]
+                    if pos_d or neg_d:
+                        parts = []
+                        if pos_d:
+                            parts.append("喜欢组更偏" + "、".join(pos_d))
+                        if neg_d:
+                            parts.append("不喜欢组更偏" + "、".join(neg_d))
+                        lines.append("两组语义差异最明显：" + "；".join(parts) + "。")
+            # 概念瓶颈 skip 权重：模型真正学到的偏好/排斥方向，而非仅人工对比均值。
+            sl = weights.get("skip_l") or []
+            sd = weights.get("skip_d") or []
+            if len(sl) >= kdim and len(sd) >= kdim:
+                favor = []
+                reject_w = []
+                for i in range(kdim):
+                    w = float(sl[i]) - float(sd[i])
+                    # 只有概念在样本中有可见信号时才写入报告，避免对全零概念过度解读
+                    if max(pos_c[i], neg_c[i]) < 0.04:
+                        continue
+                    if w >= 0.025:
+                        favor.append((w, labels_c[i]))
+                    elif w <= -0.025:
+                        reject_w.append((w, labels_c[i]))
+                favor.sort(reverse=True)
+                reject_w.sort()
+                if favor:
+                    lines.append("模型学到的正向偏好概念：" + "、".join(lab for _, lab in favor[:4]) + "。")
+                if reject_w:
+                    lines.append("模型学到的负向排斥概念：" + "、".join(lab for _, lab in reject_w[:4]) + "。")
+                if not favor and not reject_w and not (p_pres or n_pres):
+                    lines.append("预训练语义模型目前识别到的乐器/人声/风格信号较弱，或两组语义还比较接近；继续标记后会逐渐清晰。")
+            else:
+                lines.append("当前语义概念差异还不足以形成稳定的乐器/风格方向，继续标记后会逐渐清晰。")
+        else:
+            lines.append("本次训练没有可用的预训练语义画像，只能按声学特征归纳。")
+
         pos_prof = mean_profile(pos) if pos else {}
         neg_prof = mean_profile(neg) if neg else {}
         if pos:
@@ -1512,6 +1763,8 @@ class PreferenceStore:
             lines.append("目前喜欢的样本还不多，我还不太了解你会被什么吸引。")
         if meta.get("unavailable"):
             lines.append("有 %d 条评价因为原文件已被删除且没有提前分析音频，暂时无法参与学习，但记录仍然保留。" % int(meta["unavailable"]))
+        if meta.get("semanticMissing"):
+            lines.append("有 %d 首缺少预训练语义画像（文件已删除或语义模型暂不可用），本次仅按声学特征参与。" % int(meta["semanticMissing"]))
         return "\n".join(lines)
 
     def rollback_model(self) -> Dict[str, Any]:
@@ -1523,7 +1776,7 @@ class PreferenceStore:
             with _conn() as c:
                 row = c.execute(
                     "SELECT id FROM models WHERE id<? AND encoder=? ORDER BY id DESC LIMIT 1",
-                    (int(active["id"]), ENCODER_VERSION),
+                    (int(active["id"]), MODEL_VERSION),
                 ).fetchone()
                 if row is None:
                     return {"ok": False, "error": "没有更早的模型版本"}
@@ -1566,7 +1819,11 @@ class PreferenceStore:
             last_train_event = int(self._meta_get("last_train_event_id", 0) or 0)
             new_since = sum(1 for l in labels if int(l["event_id"]) > last_train_event) if active else len(labels)
             model_count = int(c.execute(
-                "SELECT COUNT(*) FROM models WHERE encoder=?", (ENCODER_VERSION,)
+                "SELECT COUNT(*) FROM models WHERE encoder=?", (MODEL_VERSION,)
+            ).fetchone()[0])
+            semantic_embedded = int(c.execute(
+                "SELECT COUNT(*) FROM semantic_embeddings WHERE model=? AND version=?",
+                (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
             ).fetchone()[0])
         auto_enabled = bool(self._meta_get("auto_train", True))
         threshold = int(self._meta_get("auto_threshold", 8) or 8)
@@ -1586,6 +1843,7 @@ class PreferenceStore:
                 "liked": like_count, "disliked": dislike_count,
                 "embedded": embedded, "pendingEmbedding": pending,
                 "unavailable": unavailable, "archiveCount": archive_count,
+                "semanticEmbedded": semantic_embedded,
                 "newSinceTrain": new_since,
             },
             "labels": labels_by_path,
@@ -1593,7 +1851,14 @@ class PreferenceStore:
             "auto": {"enabled": auto_enabled, "charging": charging,
                      "threshold": threshold, "canAuto": bool(charging and auto_enabled)},
             "modelCount": model_count,
-            "encoder": ENCODER_VERSION,
+            "encoder": MODEL_VERSION,
+            "acousticEncoder": ENCODER_VERSION,
+            "semantic": {
+                "model": semantic_lib.SEMANTIC_MODEL,
+                "version": semantic_lib.SEMANTIC_VERSION,
+                "available": semantic_lib.available(),
+                "conceptDim": semantic_lib.concept_dim(),
+            },
         }
 
     def update_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1701,7 +1966,21 @@ class PreferenceStore:
                             job["errors"] += 1
                             continue
                     vec, prof = got
-                    lp, dp = _predict(weights, vec)
+                    sem = self._get_semantic(conn, fp)
+                    if sem is None and semantic_lib.available():
+                        try:
+                            sem_new = semantic_lib.analyze_file(path)
+                            if sem_new:
+                                self._save_semantic(conn, fp, sem_new)
+                                conn.commit()
+                                sem = sem_new
+                        except Exception as e:
+                            _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
+                    concepts = semantic_lib.concepts_from_profile(sem)
+                    a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or len(vec))
+                    k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or semantic_lib.concept_dim())
+                    model_x, model_c = _prepare_feature_vec({"vec": vec, "concepts": concepts}, a_dim, k_dim)
+                    lp, dp = _predict(weights, model_x, model_c)
                     pred_rating = round(5.0 * lp, 2)
                     bucket = "uncertain"
                     if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
@@ -1716,6 +1995,7 @@ class PreferenceStore:
                         "dislikeScore": round(dp * 100.0, 1),
                         "confidence": round(max(lp, dp) * 100.0, 1),
                         "bucket": bucket,
+                        "topConcepts": semantic_lib.top_concepts(sem, 3),
                     })
                     job["items"].append(row)
                 except Exception as e:
