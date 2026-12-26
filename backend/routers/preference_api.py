@@ -93,6 +93,11 @@ async def pref_analysis_state(request: Request):
     return _json(out, 200 if out.get("ok") else 404)
 
 
+async def pref_semantic_debug(request: Request):
+    out = await run_in_threadpool(preference.semantic_debug)
+    return _json(out)
+
+
 async def pref_analysis_cache(request: Request):
     inc_raw = qs(request, "includeSubdirs", "1")
     include = str(inc_raw).lower() not in ("0", "false", "no")
@@ -112,4 +117,5 @@ routes = [
     Route('/api/preference/analyze', pref_analyze, methods=['POST']),
     Route('/api/preference/analysis_state', pref_analysis_state, methods=['GET']),
     Route('/api/preference/analysis_cache', pref_analysis_cache, methods=['GET']),
+    Route('/api/preference/semantic_debug', pref_semantic_debug, methods=['GET']),
 ]

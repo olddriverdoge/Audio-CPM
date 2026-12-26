@@ -85,6 +85,7 @@ const Api = (() => {
     librarySearch: (q, fields) => jfetch('/api/library/search?q=' + enc(q || '') +
       '&fields=' + enc((fields || []).join(',')) + '&limit=200'),
     prefState: () => jfetch('/api/preference/state'),
+    prefSemanticDebug: () => jfetch('/api/preference/semantic_debug'),
     prefFeedback: (path, action, rating, source) => jpost('/api/preference/feedback', {path, action, rating: Number(rating) || 0, source: source || ''}),
     prefBatch: (paths, action, rating, source) => jpost('/api/preference/feedback', {paths: paths || [], action, rating: Number(rating) || 0, source: source || 'batch'}),
     prefSettings: data => jpost('/api/preference/settings', data || {}),

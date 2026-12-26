@@ -1045,7 +1045,7 @@ const App = (() => {
         defW: Math.min(520, window.innerWidth - 24),
         defH: Math.min(560, window.innerHeight - 190),
         minW: 300, minH: 260,
-        onOpen: () => { try { PrefUI.refresh(); } catch (_) {} }
+        onOpen: () => { try { PrefUI.refresh(); PrefUI.loadSemanticDebug(); } catch (_) {} }
       });
     }
     MODULE_REGISTRY.browse = {win: 'fw-browse', fw: fwBrowse};

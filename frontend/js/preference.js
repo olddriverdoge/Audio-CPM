@@ -333,6 +333,18 @@ const PrefUI = (() => {
     }
   }
 
+  async function loadSemanticDebug() {
+    const box = document.getElementById('pref-semantic-debug');
+    if (!box) return;
+    box.textContent = '正在读取语义诊断…';
+    try {
+      const r = await Api.prefSemanticDebug();
+      box.textContent = (r && r.ok && r.text) ? r.text : ('语义诊断失败：' + ((r && r.error) || '无返回'));
+    } catch (e) {
+      box.textContent = '读取语义诊断失败：' + (e.message || e);
+    }
+  }
+
   function stopTrainingPoll() {
     if (trainingTimer) { clearTimeout(trainingTimer); trainingTimer = 0; }
   }
@@ -349,6 +361,7 @@ const PrefUI = (() => {
           trainingTimer = setTimeout(tick, 700);
         } else {
           await refresh();
+          loadSemanticDebug();
           if (t.phase === 'done') Utils.toast('训练完成，已更新“AI 对我的理解”');
           else if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
         }
@@ -681,6 +694,8 @@ const PrefUI = (() => {
     if (btn) btn.addEventListener('click', startTraining);
     const rb = document.getElementById('pref-rollback-btn');
     if (rb) rb.addEventListener('click', rollbackModel);
+    const dbg = document.getElementById('pref-debug-btn');
+    if (dbg) dbg.addEventListener('click', loadSemanticDebug);
     const auto = document.getElementById('pref-auto-train');
     if (auto) auto.addEventListener('change', async () => {
       try {
@@ -770,6 +785,7 @@ const PrefUI = (() => {
     bindAnalysisGlobal();
     observeBadges();
     refresh();
+    loadSemanticDebug();
     // 原生队列/浮窗切歌时同步一次播放页控件
     setInterval(paintPlayer, 900);
   }
@@ -777,7 +793,7 @@ const PrefUI = (() => {
   return {
     init, refresh, applyState, openBatch, openRateSheet, openFolderAnalysis,
     closeAnalysis, initAnalysisWindow, analysisFloat: () => fwAnalysis,
-    restoreLastAnalysis, badgeHtml, paintBadges, labelOf,
+    restoreLastAnalysis, badgeHtml, paintBadges, labelOf, loadSemanticDebug,
     get state() { return state; }
   };
 })();

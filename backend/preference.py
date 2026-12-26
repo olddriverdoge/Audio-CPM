@@ -42,7 +42,7 @@ PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
 ENCODER_VERSION = "local-music-v3"
 # 偏好模型特征/网络版本：v4 = 声学 v3 + YAMNet 概念瓶颈。旧 v3 模型不兼容，
 # 但仅作废偏好模型与文件夹分析缓存，不删除 acoustic embeddings / 评价 / 封存记录。
-MODEL_VERSION = "local-music-v4-yamnet"
+MODEL_VERSION = "local-music-v4.1-yamnet"
 EMB_DIM_MAX = 128
 EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
 HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
@@ -1094,6 +1094,7 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
         "embedding_dim_max": EMB_DIM_MAX,
         "acoustic_dim": acoustic_dim,
         "concept_dim": concept_dim,
+        "concept_scale": semantic_lib.MODEL_CONCEPT_SCALE,
         "concept_keys": semantic_lib.concept_keys(),
         "model_in_dim": n_in,
         "hidden_dim": n_hidden,
@@ -1435,7 +1436,7 @@ class PreferenceStore:
                             _log("semantic failed %s: %s" % (os.path.basename(p), e))
                 if sem is None:
                     semantic_missing += 1
-                concepts = semantic_lib.concepts_from_profile(sem)
+                concepts = semantic_lib.model_concepts_from_profile(sem)
                 samples.append(dict(lab, vec=vec, profile=prof, semantic=sem, concepts=concepts))
             if len(samples) < MIN_TRAIN_SAMPLES:
                 raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
@@ -1674,6 +1675,16 @@ class PreferenceStore:
 
             p_pres = presence(pos_c)
             n_pres = presence(neg_c)
+            if not p_pres and not n_pres:
+                # 原始概率门槛较高时，至少展示两组相对最高的概念（明确标注低置信度）。
+                def top_rel(cvec, n=3):
+                    arr = sorted([(cvec[i], labels_c[i]) for i in range(kdim)], reverse=True)
+                    arr = [(v, lab) for v, lab in arr if v > 0.0005]
+                    return "、".join("%s（约%d%%）" % (lab, int(round(v * 100))) for v, lab in arr[:n])
+                pp, nn = top_rel(pos_c), top_rel(neg_c)
+                if pp or nn:
+                    lines.append("预训练 YAMNet 语义置信度偏低；相对最高的概念——喜欢组：%s；不喜欢组：%s。原始标签与置信度可看下方“语义诊断”。" %
+                                 (pp or "无", nn or "无"))
             if p_pres or n_pres:
                 lines.append("预训练 YAMNet 音乐语义识别：")
                 if p_pres:
@@ -1705,11 +1716,11 @@ class PreferenceStore:
                 for i in range(kdim):
                     w = float(sl[i]) - float(sd[i])
                     # 只有概念在样本中有可见信号时才写入报告，避免对全零概念过度解读
-                    if max(pos_c[i], neg_c[i]) < 0.04:
+                    if max(pos_c[i], neg_c[i]) < 0.012:
                         continue
-                    if w >= 0.025:
+                    if w >= 0.02:
                         favor.append((w, labels_c[i]))
-                    elif w <= -0.025:
+                    elif w <= -0.02:
                         reject_w.append((w, labels_c[i]))
                 favor.sort(reverse=True)
                 reject_w.sort()
@@ -1766,6 +1777,157 @@ class PreferenceStore:
         if meta.get("semanticMissing"):
             lines.append("有 %d 首缺少预训练语义画像（文件已删除或语义模型暂不可用），本次仅按声学特征参与。" % int(meta["semanticMissing"]))
         return "\n".join(lines)
+
+    def semantic_debug(self) -> Dict[str, Any]:
+        """语义模型生效情况诊断（只读缓存，不触发重算，不改变任何状态）。"""
+        labels = self._active_label_rows()
+        groups = {"like": [l for l in labels if l["kind"] == "like"],
+                  "dislike": [l for l in labels if l["kind"] == "dislike"]}
+        kdim = semantic_lib.concept_dim()
+        labels_c = semantic_lib.concept_labels()
+        tag_names = semantic_lib.load_labels()
+        tag_n = semantic_lib.TAG_COUNT
+        sums = {"like": [0.0] * tag_n, "dislike": [0.0] * tag_n}
+        counts = {"like": 0, "dislike": 0}
+        csums = {"like": [0.0] * kdim, "dislike": [0.0] * kdim}
+        modes: Dict[str, int] = {}
+        missing: List[str] = []
+        frames: List[int] = []
+        all_zero = 0
+        nonzero_n: List[int] = []
+        max_scores: List[float] = []
+        parsed: List[Dict[str, Any]] = []
+        with _conn() as c:
+            semantic_rows = int(c.execute(
+                "SELECT COUNT(*) FROM semantic_embeddings WHERE model=? AND version=?",
+                (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
+            ).fetchone()[0])
+            for lab in labels:
+                sem = self._get_semantic(c, lab["fingerprint"])
+                if not sem:
+                    missing.append(lab.get("title") or os.path.basename(lab.get("path") or "") or lab["fingerprint"][:8])
+                    continue
+                scores = [float(x or 0.0) for x in (sem.get("scores") or [])]
+                if len(scores) < tag_n:
+                    scores.extend([0.0] * (tag_n - len(scores)))
+                scores = scores[:tag_n]
+                mx = max(scores) if scores else 0.0
+                nz = sum(1 for x in scores if x > 0.001)
+                if mx <= 0.0001:
+                    all_zero += 1
+                nonzero_n.append(nz)
+                max_scores.append(mx)
+                frames.append(int(sem.get("frames") or 0))
+                modes[str(sem.get("mode") or "unknown")] = modes.get(str(sem.get("mode") or "unknown"), 0) + 1
+                kind = lab["kind"]
+                if kind in sums:
+                    counts[kind] += 1
+                    for i in range(tag_n):
+                        sums[kind][i] += scores[i]
+                    cv = semantic_lib.concepts_from_profile(sem)
+                    for i in range(kdim):
+                        csums[kind][i] += float(cv[i] if i < len(cv) else 0.0)
+                parsed.append({"kind": kind, "scores": scores, "sem": sem})
+
+        def top_tags(kind: str, topn: int = 10) -> List[Dict[str, Any]]:
+            n = counts.get(kind, 0)
+            if not n:
+                return []
+            vals = [(sums[kind][i] / n, tag_names[i] if i < len(tag_names) else ("#%d" % i))
+                    for i in range(tag_n)]
+            vals.sort(reverse=True)
+            return [{"label": lab, "score": round(v, 5)} for v, lab in vals[:topn]]
+
+        pos_top = top_tags("like")
+        neg_top = top_tags("dislike")
+        active = self.active_model()
+        weights = active.get("weights") if active else {}
+        meta = active.get("meta") if active else {}
+        skip_l = list((weights or {}).get("skip_l") or [])
+        skip_d = list((weights or {}).get("skip_d") or [])
+        concept_rows = []
+        for i in range(kdim):
+            pm = (csums["like"][i] / counts["like"]) if counts["like"] else 0.0
+            nm = (csums["dislike"][i] / counts["dislike"]) if counts["dislike"] else 0.0
+            concept_rows.append({
+                "key": semantic_lib.CONCEPTS[i].get("key", ""),
+                "label": labels_c[i] if i < len(labels_c) else ("#%d" % i),
+                "likeMean": round(pm, 5), "dislikeMean": round(nm, 5),
+                "diff": round(pm - nm, 5),
+                "skipLike": round(float(skip_l[i]), 5) if i < len(skip_l) else None,
+                "skipDislike": round(float(skip_d[i]), 5) if i < len(skip_d) else None,
+                "netWeight": round((float(skip_l[i]) - float(skip_d[i])), 5)
+                if i < len(skip_l) and i < len(skip_d) else None,
+                "maxAbs": round(max(pm, nm), 5),
+            })
+        concept_rows.sort(key=lambda x: x["maxAbs"], reverse=True)
+
+        logs: List[str] = []
+        try:
+            lp = os.path.join(DATA_DIR, "ac2.log")
+            if os.path.isfile(lp):
+                with open(lp, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()[-160:]
+                for ln in lines:
+                    low = ln.lower()
+                    if "semantic" in low or "训练" in ln or "pref:" in low:
+                        logs.append(ln.strip()[:220])
+                logs = logs[-18:]
+        except Exception:
+            logs = []
+
+        info = semantic_lib.info()
+        lines = []
+        lines.append("语义模型: %s (%s)  available=%s" % (info.get("model"), info.get("version"), info.get("available")))
+        lines.append("语义缓存: %d 行；已标注曲目有语义 %d/%d，缺失 %d" %
+                     (semantic_rows, len(parsed), len(labels), len(missing)))
+        lines.append("推理模式: %s；帧数均值 %.1f；全零曲目 %d；平均非零类别 %.1f/%d；单曲最高标签均值 %.4f" % (
+            ", ".join("%s=%d" % (k, v) for k, v in sorted(modes.items())) or "无",
+            (sum(frames) / len(frames)) if frames else 0.0, all_zero,
+            (sum(nonzero_n) / len(nonzero_n)) if nonzero_n else 0.0, tag_n,
+            (sum(max_scores) / len(max_scores)) if max_scores else 0.0))
+        if active:
+            lines.append("当前模型: %s · acoustic %s + concepts %s = %s → hidden %s · semanticMissing=%s · conceptScale=%s" % (
+                active.get("version"), meta.get("acoustic_dim"), meta.get("concept_dim"),
+                meta.get("model_in_dim"), meta.get("hidden_dim"), meta.get("semanticMissing"),
+                meta.get("concept_scale")))
+        else:
+            lines.append("当前模型: 无 v4 模型")
+        if missing:
+            lines.append("缺失语义的曲目(前10): " + "、".join(missing[:10]))
+        lines.append("")
+        lines.append("喜欢组 YAMNet 原始高分标签 (n=%d):" % counts.get("like", 0))
+        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_top) or "无"))
+        lines.append("不喜欢组 YAMNet 原始高分标签 (n=%d):" % counts.get("dislike", 0))
+        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_top) or "无"))
+        lines.append("")
+        lines.append("音乐概念（原始概念均值 | 模型概念瓶颈权重）:")
+        lines.append("  %-14s %8s %8s %8s %9s %9s" % ("概念", "喜欢", "不喜欢", "差值", "偏好权重", "排斥权重"))
+        for row in concept_rows[:12]:
+            sl = "%.4f" % row["skipLike"] if row["skipLike"] is not None else "-"
+            sd = "%.4f" % row["skipDislike"] if row["skipDislike"] is not None else "-"
+            lines.append("  %-14s %8.4f %8.4f %+8.4f %9s %9s" % (
+                row["label"][:14], row["likeMean"], row["dislikeMean"], row["diff"], sl, sd))
+        if not parsed:
+            lines.append("  （还没有任何缓存的语义画像；先点一次“开始训练”或对文件夹点“喜好分析”）")
+        if logs:
+            lines.append("")
+            lines.append("最近日志(节选):")
+            lines.extend("  " + x for x in logs[-6:])
+        text = "\n".join(lines)
+        return {
+            "ok": True, "text": text,
+            "semantic": info,
+            "counts": {"labeled": len(labels), "withSemantic": len(parsed),
+                       "missingSemantic": len(missing), "semanticRows": semantic_rows,
+                       "allZeroTracks": all_zero, "modes": modes},
+            "model": {"version": active.get("version") if active else "",
+                      "meta": meta} if active else None,
+            "topTags": {"like": pos_top, "dislike": neg_top},
+            "concepts": concept_rows,
+            "missing": missing[:30],
+            "logs": logs,
+        }
 
     def rollback_model(self) -> Dict[str, Any]:
         """回滚到上一个模型版本（不删除较新的模型记录）。"""
@@ -1976,7 +2138,7 @@ class PreferenceStore:
                                 sem = sem_new
                         except Exception as e:
                             _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
-                    concepts = semantic_lib.concepts_from_profile(sem)
+                    concepts = semantic_lib.model_concepts_from_profile(sem)
                     a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or len(vec))
                     k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or semantic_lib.concept_dim())
                     model_x, model_c = _prepare_feature_vec({"vec": vec, "concepts": concepts}, a_dim, k_dim)

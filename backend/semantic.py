@@ -35,6 +35,9 @@ TAG_COUNT = 521
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 15600  # 0.975s @ 16kHz
 MAX_FRAMES = 120       # 最多约 117 秒语义帧，覆盖全曲高密度抽样窗口
+# YAMNet 的具体乐器/人声/曲风类别概率普遍偏低（0.01~0.15），直接送进小网络会被 L2 压到
+# 几乎无贡献；模型输入侧统一放大 4 倍（上限 1），报告和诊断仍展示原始概率。
+MODEL_CONCEPT_SCALE = 4.0
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _MODEL_CANDIDATES = [
@@ -233,6 +236,12 @@ def concepts_from_profile(profile: Optional[Dict[str, Any]]) -> List[float]:
         return [float(stored.get(c["key"], 0.0) or 0.0) for c in CONCEPTS]
     return [float(_scores_to_concepts(profile.get("scores") or []).get(c["key"], 0.0))
             for c in CONCEPTS]
+
+
+def model_concepts_from_profile(profile: Optional[Dict[str, Any]]) -> List[float]:
+    """送进个性化网络的语义概念：把偏低的 YAMNet 概率放大到可用范围。"""
+    raw = concepts_from_profile(profile)
+    return [max(0.0, min(1.0, float(v) * MODEL_CONCEPT_SCALE)) for v in raw]
 
 
 def top_concepts(profile: Optional[Dict[str, Any]], k: int = 5) -> List[Dict[str, Any]]:

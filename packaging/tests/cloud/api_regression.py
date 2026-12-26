@@ -905,6 +905,22 @@ class ApiRegression:
 
         self.check("local neural training produces plain-language understanding", train_and_report)
 
+        def semantic_debug():
+            d = self.jget("/api/preference/semantic_debug")
+            self.require(d.get("ok") is True, f"semantic debug failed: {d}")
+            c = d.get("counts") or {}
+            self.require(int(c.get("withSemantic") or 0) >= 4, f"diagnostic semantic count: {c}")
+            self.require(d.get("topTags") and (d.get("topTags") or {}).get("like") and
+                         (d.get("topTags") or {}).get("dislike"),
+                         f"diagnostic top tags missing: {d.get('topTags')}")
+            self.require(len(d.get("concepts") or []) >= 15 and "语义模型" in (d.get("text") or ""),
+                         f"diagnostic concept table missing: {str(d.get('text'))[:200]}")
+            self.require(int(c.get("allZeroTracks") or 0) == 0,
+                         f"semantic inference returned all-zero tracks: {c}")
+            return f"debug: sem={c.get('withSemantic')}/{c.get('labeled')} modes={c.get('modes')}"
+
+        self.check("semantic diagnostic endpoint reports cache and concepts", semantic_debug)
+
         def analyze_folder():
             d = self.jpost("/api/preference/analyze", {
                 "dir": fx["pref_dir"], "includeSubdirs": True})

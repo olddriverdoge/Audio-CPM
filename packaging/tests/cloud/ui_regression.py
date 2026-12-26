@@ -2426,6 +2426,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.evaluate("App.openModule('pref')")
             page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
             page.wait_for_timeout(500)
+            page.wait_for_function("() => (document.getElementById('pref-semantic-debug').textContent || '').indexOf('语义模型') >= 0", timeout=8000)
             counts = page.inner_text("#pref-counts")
             self.require("喜欢" in counts and "不喜欢" in counts and "封存记录" in counts, f"counts missing: {counts}")
             report = page.inner_text("#pref-report")
@@ -2440,7 +2441,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             for bad in ("AUC", "损失值", "准确率"):
                 self.require(bad not in report, f"technical metric leaked: {bad}")
             self.require(page.locator("#pref-rollback-btn").is_visible(), "rollback should appear after second model")
-            return "module counts + manual train + plain-language report"
+            dbg = page.inner_text("#pref-semantic-debug")
+            self.require("语义缓存" in dbg and "音乐概念" in dbg, f"semantic debug text missing: {dbg[:120]}")
+            return "module counts + manual train + plain-language report + semantic debug"
 
         self.check("preference: standalone training module", training_module)
 
