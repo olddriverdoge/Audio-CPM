@@ -16,7 +16,12 @@ const PrefUI = (() => {
   let analysisTimer = 0;
   let analysisJob = '';
   let analysisSeq = 0;
+  let analysisDir = '';
+  let analysisInclude = true;
+  let fwAnalysis = null;
+  let pendingAnalysisOpen = false;
   let badgeRaf = 0;
+  const LAST_ANALYSIS_KEY = 'ac3_pref_analysis_last';
 
   function labelOf(path) {
     return labels.get(keyOf(path)) || {rating: 0, disliked: false};
@@ -444,8 +449,11 @@ const PrefUI = (() => {
       } else if (data.status === 'error') {
         prog.textContent = '分析失败：' + (data.error || '未知错误');
         prog.classList.remove('hidden');
+      } else if (data.cached) {
+        prog.textContent = '已恢复上次分析结果；点右上角「刷新」可重新分析。';
+        prog.classList.remove('hidden');
       } else {
-        prog.textContent = data.total ? '分析完成，可点击曲目直接播放；返回后原列表不会改变。' : '这个文件夹里没有可分析的音频。';
+        prog.textContent = data.total ? '分析完成，可点击曲目直接播放；窗口可拖动/缩放，不影响其他操作。' : '这个文件夹里没有可分析的音频。';
         prog.classList.remove('hidden');
       }
     }
@@ -465,25 +473,93 @@ const PrefUI = (() => {
       running ? '正在分析中…' : '没有不确定的曲目');
   }
 
-  function closeAnalysis() {
-    stopAnalysisPoll();
-    analysisJob = '';
-    analysisSeq++;
-    const ov = document.getElementById('pref-analysis');
-    if (ov) ov.classList.add('hidden');
+  function openAnalysisWindow() {
+    if (!fwAnalysis) initAnalysisWindow();
+    if (!fwAnalysis) return false;
+    if (fwAnalysis.isOpen()) { try { fwAnalysis.raise(); } catch (_) {} return true; }
+    pendingAnalysisOpen = true;
+    fwAnalysis.open();
+    return true;
   }
 
-  async function openFolderAnalysis(dir, entry) {
-    const plainDir = plain(dir || '');
-    if (!plainDir) { Utils.toast('先进入一个本地文件夹', 'warn'); return; }
-    const ov = document.getElementById('pref-analysis');
-    if (!ov) return;
+  function closeAnalysis() {
     stopAnalysisPoll();
     analysisSeq++;
-    const seq = analysisSeq;
+    if (fwAnalysis) fwAnalysis.close();
+    else {
+      const box = document.getElementById('pref-analysis');
+      if (box) box.classList.add('hidden');
+    }
+  }
+
+  function showAnalysisEmpty(text) {
+    const meta = document.getElementById('pref-analysis-meta');
+    const prog = document.getElementById('pref-analysis-progress');
+    const dirEl = document.getElementById('pref-analysis-dir');
+    if (dirEl) dirEl.textContent = '尚未选择文件夹';
+    if (meta) meta.textContent = '';
+    if (prog) { prog.classList.remove('hidden'); prog.textContent = text || '在曲库或文件管理进入文件夹后点「喜好分析」。'; }
+    ['pref-liked-list', 'pref-disliked-list', 'pref-uncertain-list'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = '<div class="pref-result-empty">暂无分析结果</div>';
+    });
+    ['pref-liked-count', 'pref-disliked-count', 'pref-uncertain-count'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = '0 首';
+    });
+  }
+
+  function restoreLastAnalysis() {
+    let last = null;
+    try { last = Store.get(LAST_ANALYSIS_KEY, null); } catch (_) {}
+    if (last && last.dir) {
+      openFolderAnalysis(last.dir, 'restore', {restore: true});
+      return;
+    }
+    showAnalysisEmpty('在曲库或文件管理进入文件夹后点「喜好分析」；结果会按文件夹保存，下次可直接打开。');
+  }
+
+  async function openFolderAnalysis(dir, entry, opts) {
+    const plainDir = plain(dir || '');
+    if (!plainDir) { Utils.toast('先进入一个本地文件夹', 'warn'); return; }
+    if (!openAnalysisWindow()) return;
+    const force = !!(opts && opts.force);
+    const include = true;
+    const same = analysisDir === plainDir && analysisInclude === include;
+    const refreshBtn = document.getElementById('pref-analysis-refresh');
+    if (refreshBtn) refreshBtn.disabled = false;
+
+    // 同一目录的后台分析仍在跑：收起后再打开直接接着轮询，不重新起任务。
+    if (same && analysisJob && !force) {
+      const dirEl0 = document.getElementById('pref-analysis-dir');
+      if (dirEl0) dirEl0.textContent = plainDir;
+      stopAnalysisPoll();
+      const seq0 = ++analysisSeq;
+      pollAnalysis(seq0);
+      return;
+    }
+
+    stopAnalysisPoll();
+    const seq = ++analysisSeq;
+    analysisDir = plainDir;
+    analysisInclude = include;
     analysisJob = '';
+    try { Store.set(LAST_ANALYSIS_KEY, {dir: plainDir, includeSubdirs: include}); } catch (_) {}
     const dirEl = document.getElementById('pref-analysis-dir');
     if (dirEl) dirEl.textContent = plainDir;
+
+    if (!force) {
+      // 先恢复该文件夹上次保存的分析结果，直接打开；需要刷新时再点右上角“刷新”。
+      try {
+        const cached = await Api.prefAnalysisCache(plainDir, include);
+        if (seq !== analysisSeq) return;
+        if (cached && cached.ok && cached.hit && cached.state) {
+          paintAnalysis(cached.state);
+          return;
+        }
+      } catch (_) {}
+    }
+    if (seq !== analysisSeq) return;
     const meta = document.getElementById('pref-analysis-meta');
     const prog = document.getElementById('pref-analysis-progress');
     if (meta) meta.textContent = '范围：包含子目录 · 正在准备模型…';
@@ -497,9 +573,8 @@ const PrefUI = (() => {
       const el = document.getElementById(id);
       if (el) el.textContent = '0 首';
     });
-    ov.classList.remove('hidden');
     try {
-      const r = await Api.prefAnalyze(dir, true);
+      const r = await Api.prefAnalyze(plainDir, include);
       if (seq !== analysisSeq) return;
       if (!r || !r.ok) throw new Error((r && r.error) || '无法开始分析');
       analysisJob = r.job;
@@ -525,7 +600,17 @@ const PrefUI = (() => {
       try {
         const d = await Api.prefAnalysisState(analysisJob);
         if (seq !== analysisSeq) return;
-        if (!d || !d.ok) throw new Error((d && d.error) || '分析任务丢失');
+        if (!d || !d.ok) {
+          // 后台任务丢失（例如服务重启）时回退到该目录的缓存结果。
+          const cached = await Api.prefAnalysisCache(analysisDir, analysisInclude).catch(() => null);
+          if (seq !== analysisSeq) return;
+          if (cached && cached.ok && cached.hit && cached.state) {
+            analysisJob = '';
+            paintAnalysis(cached.state);
+            return;
+          }
+          throw new Error((d && d.error) || '分析任务丢失');
+        }
         paintAnalysis(d);
         if (d.running) analysisTimer = setTimeout(tick, 550);
         else analysisJob = '';
@@ -608,35 +693,59 @@ const PrefUI = (() => {
     });
   }
 
-  function bindAnalysis() {
-    const ov = document.getElementById('pref-analysis');
-    if (!ov) return;
-    ov.addEventListener('click', e => {
-      if (e.target === ov) { closeAnalysis(); return; }
+  function initAnalysisWindow() {
+    if (fwAnalysis) return fwAnalysis;
+    const win = document.getElementById('pref-analysis');
+    if (!win) return null;
+    fwAnalysis = createFloatWin({
+      winId: 'pref-analysis', headId: 'pref-analysis-head',
+      resizeId: 'pref-analysis-resize', minId: 'pref-analysis-close',
+      storeKey: 'ac3_win_pref_analysis',
+      defW: Math.min(760, Math.max(360, window.innerWidth - 60)),
+      defH: Math.min(560, Math.max(300, window.innerHeight - 170)),
+      minW: 320, minH: 240,
+      onOpen: () => {
+        if (pendingAnalysisOpen) { pendingAnalysisOpen = false; return; }
+        restoreLastAnalysis();
+      }
+    });
+    fwAnalysis.onToggle(open => {
+      if (!open) { stopAnalysisPoll(); analysisSeq++; }
+    });
+    const refresh = document.getElementById('pref-analysis-refresh');
+    if (refresh) refresh.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      if (!analysisDir) { Utils.toast('先进入一个本地文件夹再分析', 'warn'); return; }
+      openFolderAnalysis(analysisDir, 'refresh', {force: true});
+    });
+    win.addEventListener('click', e => {
       const row = e.target.closest('[data-pref-result-path]');
       if (row) {
         try { PlayMgr.play(row.dataset.prefResultPath); } catch (_) {}
       }
     });
-    const close = document.getElementById('pref-analysis-close');
-    if (close) close.addEventListener('click', closeAnalysis);
-    document.addEventListener('keydown', e => {
-      if (e.key !== 'Escape') return;
-      if (!ov.classList.contains('hidden')) closeAnalysis();
-      const rate = document.getElementById('pref-rate-overlay');
-      if (rate && !rate.classList.contains('hidden')) closeRateSheet();
-      const batch = document.getElementById('pref-batch-overlay');
-      if (batch && !batch.classList.contains('hidden')) closeBatch();
-    });
     if (typeof NavHub !== 'undefined') {
       NavHub.register({
-        name: 'pref-analysis', el: ov, priority: 90, title: '喜好分析',
-        exitLabel: '关闭喜好分析', label: '关闭分析结果',
+        name: 'pref-analysis', el: win, priority: 90, title: '喜好分析',
+        exitLabel: '收起喜好分析', label: '收起分析浮窗',
         canBack: () => false,
         back: () => false,
         exit: () => closeAnalysis()
       });
     }
+    return fwAnalysis;
+  }
+
+  function bindAnalysisGlobal() {
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      const win = document.getElementById('pref-analysis');
+      if (win && !win.classList.contains('hidden')) closeAnalysis();
+      const rate = document.getElementById('pref-rate-overlay');
+      if (rate && !rate.classList.contains('hidden')) closeRateSheet();
+      const batch = document.getElementById('pref-batch-overlay');
+      if (batch && !batch.classList.contains('hidden')) closeBatch();
+    });
   }
 
   function observeBadges() {
@@ -657,7 +766,8 @@ const PrefUI = (() => {
     bindRatingOverlay();
     bindBatchOverlay();
     bindTraining();
-    bindAnalysis();
+    if (!fwAnalysis) initAnalysisWindow();
+    bindAnalysisGlobal();
     observeBadges();
     refresh();
     // 原生队列/浮窗切歌时同步一次播放页控件
@@ -666,7 +776,8 @@ const PrefUI = (() => {
 
   return {
     init, refresh, applyState, openBatch, openRateSheet, openFolderAnalysis,
-    closeAnalysis, badgeHtml, paintBadges, labelOf,
+    closeAnalysis, initAnalysisWindow, analysisFloat: () => fwAnalysis,
+    restoreLastAnalysis, badgeHtml, paintBadges, labelOf,
     get state() { return state; }
   };
 })();

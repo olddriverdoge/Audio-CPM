@@ -35,9 +35,10 @@ from .storage import local_uri, parse_ref
 from . import ffbin
 
 PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
-ENCODER_VERSION = "local-acoustic-mlp-v1"
-EMB_DIM = 24
-HIDDEN_DIM = 10
+ENCODER_VERSION = "local-music-v2"
+EMB_DIM = 64
+HIDDEN_DIM = 16
+ENCODER_IN_DIM = 67
 MIN_TRAIN_SAMPLES = 2
 MAX_ANALYZE_FILES = 3000
 
@@ -354,9 +355,38 @@ def _wav_pcm_python(path: str, out_rate: int = 8000, max_sec: int = 24) -> List[
         return []
 
 
+def _audio_duration_sec(path: str) -> float:
+    try:
+        from .meta import probe_file_detail
+        d = probe_file_detail(path)
+        return float((d.get("audio") or {}).get("duration") or
+                     (d.get("format") or {}).get("duration") or 0.0)
+    except Exception:
+        return 0.0
+
+
 def _decode_pcm(path: str) -> Tuple[List[int], str]:
+    """最多取 3 个 8 秒窗口（开头/中间/结尾），避免只看前 24 秒误判长曲。"""
+    dur = _audio_duration_sec(path)
     try:
         if ffbin.available():
+            if dur > 26.0:
+                chunks: List[int] = []
+                starts = (0.0, max(0.0, dur / 2.0 - 4.0), max(0.0, dur - 8.0))
+                for st in starts:
+                    cmd = ffbin.cmd(
+                        "-v", "error", "-nostdin", "-ss", "%.2f" % st,
+                        "-i", path, "-vn", "-ac", "1", "-ar", "8000",
+                        "-t", "8", "-f", "wav", "-",
+                    )
+                    try:
+                        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           timeout=45, env=ffbin.ENV)
+                        chunks.extend(_read_wav_pcm(p.stdout or b"", max_sec=8))
+                    except Exception:
+                        continue
+                if chunks:
+                    return chunks, "ffmpeg-3seg"
             cmd = ffbin.cmd(
                 "-v", "error", "-nostdin", "-i", path, "-vn",
                 "-ac", "1", "-ar", "8000", "-t", "24", "-f", "wav", "-",
@@ -375,6 +405,76 @@ def _decode_pcm(path: str) -> Tuple[List[int], str]:
     return [], ""
 
 
+_MEL_FB_CACHE: Optional[List[List[float]]] = None
+
+
+def _mel_fb(n_mels: int = 24, n_fft: int = 512, sr: int = 8000) -> List[List[float]]:
+    global _MEL_FB_CACHE
+    if _MEL_FB_CACHE is not None and len(_MEL_FB_CACHE) == n_mels:
+        return _MEL_FB_CACHE
+    def hz2mel(f):
+        return 2595.0 * math.log10(1.0 + f / 700.0)
+    def mel2hz(m):
+        return 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+    lo, hi = hz2mel(50.0), hz2mel(sr / 2.0)
+    pts = [mel2hz(lo + (hi - lo) * i / (n_mels + 1)) for i in range(n_mels + 2)]
+    bins = [int(round(p * n_fft / sr)) for p in pts]
+    fb = []
+    for i in range(n_mels):
+        f = [0.0] * (n_fft // 2 + 1)
+        left, center, right = bins[i], bins[i + 1], bins[i + 2]
+        if right <= left:
+            right = left + 1
+        for k in range(max(0, left), min(len(f), right + 1)):
+            if k <= center:
+                f[k] = (k - left) / float(max(1, center - left))
+            else:
+                f[k] = (right - k) / float(max(1, right - center))
+        fb.append(f)
+    _MEL_FB_CACHE = fb
+    return fb
+
+
+def _dct13(log_mel: List[float], out_n: int = 13) -> List[float]:
+    n = len(log_mel)
+    out = []
+    for k in range(out_n):
+        v = 0.0
+        for i, x in enumerate(log_mel):
+            v += x * math.cos(math.pi * k * (i + 0.5) / n)
+        out.append(v)
+    return out
+
+
+_KR_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KR_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+
+def _corr(a: List[float], b: List[float]) -> float:
+    n = max(1, min(len(a), len(b)))
+    ma = sum(a[:n]) / n
+    mb = sum(b[:n]) / n
+    num = sum((a[i] - ma) * (b[i] - mb) for i in range(n))
+    da = math.sqrt(sum((a[i] - ma) ** 2 for i in range(n))) or 1e-9
+    db = math.sqrt(sum((b[i] - mb) ** 2 for i in range(n))) or 1e-9
+    return num / (da * db)
+
+
+def _estimate_key(chroma: List[float]) -> Tuple[str, float, float]:
+    if not chroma or sum(chroma) <= 1e-9:
+        return "major", 0.0, 0.5
+    best_major = -1.0
+    best_minor = -1.0
+    for root in range(12):
+        maj = [_KR_MAJOR[(i - root) % 12] for i in range(12)]
+        mnr = [_KR_MINOR[(i - root) % 12] for i in range(12)]
+        best_major = max(best_major, _corr(chroma, maj))
+        best_minor = max(best_minor, _corr(chroma, mnr))
+    if best_major >= best_minor:
+        return "major", max(0.0, min(1.0, best_major)), max(0.0, min(1.0, (best_major - best_minor) * 2.5 + 0.5))
+    return "minor", max(0.0, min(1.0, best_minor)), max(0.0, min(1.0, 0.5 + (best_minor - best_major) * 2.5))
+
+
 def _fallback_embedding(path: str) -> Optional[Tuple[List[float], Dict[str, Any]]]:
     """极少数解码失败场景：用已有波形峰值兜底，至少保证流程可继续。"""
     try:
@@ -391,28 +491,42 @@ def _fallback_embedding(path: str) -> Optional[Tuple[List[float], Dict[str, Any]
     p90 = ordered[min(n - 1, int(n * 0.9))]
     energy = max(0.0, min(1.0, mean))
     dynamics = max(0.0, min(1.0, p90 - p20))
-    # 峰值曲线的过零/起伏次数近似节奏活跃度
     changes = sum(1 for i in range(1, n) if abs(peaks[i] - peaks[i - 1]) > 0.04)
     rhythm = max(0.0, min(1.0, changes / max(1, n * 0.35)))
     profile = {
         "energy": energy, "brightness": 0.5, "bass": 0.35, "mids": 0.35,
-        "highs": 0.2, "rhythm": rhythm, "dynamics": dynamics,
-        "flux": 0.0, "zcr": 0.0, "bands": [0.2] * 8,
+        "highs": 0.30, "rhythm": rhythm, "dynamics": dynamics, "flux": 0.0,
+        "zcr": 0.0, "flatness": 0.45, "harmonicity": 0.55, "percussive": rhythm * 0.4,
+        "speech_mod": 0.0, "tempo": 0.0, "tempo_norm": 0.35, "beat": 0.0,
+        "key_strength": 0.0, "key_mode": "major", "mode_major": 0.5, "contrast": 0.5,
+        "mfcc": [0.0] * 13, "mel": [0.5] * 24, "chroma": [1.0 / 12.0] * 12,
+        "decode_mode": "peaks",
     }
     return _encode_vector(_features_to_input(profile)), profile
 
 
 def _features_to_input(p: Dict[str, Any]) -> List[float]:
-    bands = list(p.get("bands") or [0.0] * 8)
-    while len(bands) < 8:
-        bands.append(0.0)
-    return [
+    def pad_list(key, n, default=0.0):
+        arr = list(p.get(key) or [])
+        arr = [float(x) for x in arr[:n]]
+        while len(arr) < n:
+            arr.append(default)
+        return arr
+    scalars = [
         float(p.get("energy", 0)), float(p.get("brightness", 0)),
-        float(p.get("bass", 0)), float(p.get("mids", 0)),
-        float(p.get("highs", 0)), float(p.get("rhythm", 0)),
-        float(p.get("dynamics", 0)), float(p.get("flux", 0)),
-        float(p.get("zcr", 0)),
-    ] + [float(x) for x in bands[:8]]
+        float(p.get("bass", 0)), float(p.get("mids", 0)), float(p.get("highs", 0)),
+        float(p.get("dynamics", 0)), float(p.get("rhythm", 0)), float(p.get("flux", 0)),
+        float(p.get("zcr", 0)), float(p.get("flatness", 0.5)),
+        float(p.get("harmonicity", 0.5)), float(p.get("percussive", 0)),
+        float(p.get("speech_mod", 0)), float(p.get("tempo_norm", 0.35)),
+        float(p.get("beat", 0)), float(p.get("key_strength", 0)),
+        float(p.get("mode_major", 0.5)), float(p.get("contrast", 0.5)),
+    ]
+    vec = pad_list("mfcc", 13, 0.0) + pad_list("mel", 24, 0.5) + pad_list("chroma", 12, 1.0 / 12.0) + scalars
+    # 固定长度 67，保证 encoder 版本内向量空间一致。
+    while len(vec) < ENCODER_IN_DIM:
+        vec.append(0.0)
+    return vec[:ENCODER_IN_DIM]
 
 
 _ENC_W: Optional[List[List[float]]] = None
@@ -421,9 +535,8 @@ _ENC_W: Optional[List[List[float]]] = None
 def _enc_weights() -> List[List[float]]:
     global _ENC_W
     if _ENC_W is None:
-        rng = random.Random(20261226)
-        n_in = 17
-        _ENC_W = [[rng.uniform(-0.42, 0.42) for _ in range(n_in)] for _ in range(EMB_DIM)]
+        rng = random.Random(20261227)
+        _ENC_W = [[rng.uniform(-0.17, 0.17) for _ in range(ENCODER_IN_DIM)] for _ in range(EMB_DIM)]
     return _ENC_W
 
 
@@ -447,16 +560,24 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
         raise RuntimeError("无法读取音频内容")
     sr = 8000.0
     frame = 512
-    hop = 2048
+    hop = 512
     w = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / (frame - 1)) for i in range(frame)]
-    rms_list, centroid_list, zcr_list, flux_list = [], [], [], []
-    band_acc = [0.0] * 8
-    total_mag = 0.0
-    prev_mag = [0.0] * (frame // 2)
-    onsets = 0
+    mel_fb = _mel_fb(24, frame, 8000)
+    rms_list: List[float] = []
+    centroid_list: List[float] = []
+    zcr_list: List[float] = []
+    flux_list: List[float] = []
+    flat_list: List[float] = []
+    contrast_list: List[float] = []
+    onset_env: List[float] = []
+    mel_acc = [0.0] * 24
+    chroma_acc = [0.0] * 12
+    band_low = band_mid = band_high = 0.0
+    prev_mag = [0.0] * (frame // 2 + 1)
     prev_energy = 0.0
-    band_edges = [1, 8, 16, 32, 64, 96, 128, 192, 257]
+    onsets = 0
     frames = 0
+    inv_bin_hz = sr / frame
     for start in range(0, max(0, len(pcm) - frame), hop):
         seg = pcm[start:start + frame]
         if len(seg) < frame:
@@ -466,47 +587,77 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
         e = 0.0
         zc = 0
         prev_s = seg[0]
-        for i, s in enumerate(seg):
-            v = s / 32768.0
+        for i, sv in enumerate(seg):
+            v = sv / 32768.0
             re[i] = v * w[i]
             e += v * v
-            if (s >= 0) != (prev_s >= 0):
+            if (sv >= 0) != (prev_s >= 0):
                 zc += 1
-            prev_s = s
+            prev_s = sv
         rms = math.sqrt(e / frame)
-        if frames and rms > prev_energy * 1.28 + 0.008:
+        if frames and rms > prev_energy * 1.25 + 0.006:
             onsets += 1
         prev_energy = rms
         _fft(re, im)
-        mags = []
-        num = 0.0
-        den = 0.0
-        flux = 0.0
-        for k in range(1, frame // 2):
-            m = math.sqrt(re[k] * re[k] + im[k] * im[k])
-            mags.append(m)
-            num += k * m
-            den += m
-            flux += abs(m - prev_mag[k - 1])
-            for bi in range(8):
-                if band_edges[bi] <= k < band_edges[bi + 1]:
-                    band_acc[bi] += m * m
-                    break
-        total_mag += sum(mags)
-        prev_mag = mags
-        centroid = (num / den) * (sr / frame) if den > 1e-9 else 0.0
+        power = [0.0] * (frame // 2 + 1)
+        mag = [0.0] * (frame // 2 + 1)
+        for k in range(frame // 2 + 1):
+            pw = re[k] * re[k] + im[k] * im[k]
+            power[k] = pw
+            mag[k] = math.sqrt(pw)
+        sum_mag = sum(mag[1:]) + 1e-9
+        centroid = sum(k * mag[k] for k in range(1, frame // 2 + 1)) / sum_mag * inv_bin_hz
+        flux_pos = 0.0
+        flux_all = 0.0
+        for k in range(1, frame // 2 + 1):
+            d = mag[k] - prev_mag[k]
+            flux_all += abs(d)
+            if d > 0:
+                flux_pos += d
+            freq = k * inv_bin_hz
+            if 55.0 <= freq <= 3000.0:
+                midi = 69.0 + 12.0 * math.log2(freq / 440.0)
+                chroma_acc[int(round(midi)) % 12] += power[k]
+            if freq < 200.0:
+                band_low += power[k]
+            elif freq < 2500.0:
+                band_mid += power[k]
+            else:
+                band_high += power[k]
+        prev_mag = mag
+        # 24 维对数梅尔频带能量
+        for mi, filt in enumerate(mel_fb):
+            me = 0.0
+            for k in range(1, frame // 2 + 1):
+                if filt[k]:
+                    me += power[k] * filt[k]
+            mel_acc[mi] += math.log(me + 1e-10)
+        # 谱平坦度 / 音调集中度
+        p_slice = power[1:]
+        am = sum(p_slice) / max(1, len(p_slice))
+        gm = math.exp(sum(math.log(x + 1e-12) for x in p_slice) / max(1, len(p_slice)))
+        flat = gm / (am + 1e-12)
+        top = sum(sorted(p_slice, reverse=True)[:8])
+        contrast = top / (sum(p_slice) + 1e-12)
         rms_list.append(rms)
         centroid_list.append(centroid)
         zcr_list.append(zc / frame)
-        flux_list.append(flux / (sum(mags) + 1e-6))
+        flux_list.append(flux_all / sum_mag)
+        flat_list.append(flat)
+        contrast_list.append(contrast)
+        onset_env.append(flux_pos / sum_mag)
+        if frames:
+            pass
         frames += 1
     if frames == 0:
         fb = _fallback_embedding(path)
         if fb is not None:
             return fb
         raise RuntimeError("音频时长过短")
+
     def mean(xs):
         return sum(xs) / len(xs) if xs else 0.0
+
     mean_rms = mean(rms_list)
     ordered = sorted(rms_list)
     p20 = ordered[int(len(ordered) * 0.2)]
@@ -514,19 +665,84 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
     energy = max(0.0, min(1.0, mean_rms / 0.24))
     dynamics = max(0.0, min(1.0, (p90 - p20) / 0.22))
     brightness = max(0.0, min(1.0, mean(centroid_list) / 3000.0))
-    total_band = sum(band_acc) or 1.0
-    bands = [max(0.0, min(1.0, x / total_band)) for x in band_acc]
-    bass = max(0.0, min(1.0, bands[0] + bands[1] + bands[2]))
-    mids = max(0.0, min(1.0, bands[3] + bands[4] + bands[5]))
-    highs = max(0.0, min(1.0, bands[6] + bands[7]))
+    total_band = band_low + band_mid + band_high or 1.0
+    bass = max(0.0, min(1.0, band_low / total_band))
+    mids = max(0.0, min(1.0, band_mid / total_band))
+    highs = max(0.0, min(1.0, band_high / total_band))
     rhythm = max(0.0, min(1.0, onsets / max(1.0, frames * 0.55)))
+    mean_flux = mean(flux_list)
+    flatness = max(0.0, min(1.0, mean(flat_list) * 4.0))
+    harmonicity = 1.0 - flatness
+    percussive = max(0.0, min(1.0, mean(onset_env) * 4.5))
+
+    # 3-8Hz 语音/说唱式包络调制占比
+    vals = rms_list
+    n_vals = len(vals)
+    speech_mod = 0.0
+    if n_vals >= 16:
+        mu = sum(vals) / n_vals
+        env = [v - mu for v in vals]
+        env_rms = math.sqrt(sum(v * v for v in env) / n_vals)
+        cv = env_rms / (abs(mu) + 1e-9)
+        # 近似恒定的纯音/持续长音不应被当成“口语化节奏”；调制深度足够才计入。
+        if cv >= 0.045:
+            total_pow = sum(v * v for v in env) * n_vals / 2.0 + 1e-12
+            mod_pow = 0.0
+            fr = sr / hop
+            for f in (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0):
+                re_s = sum(env[i] * math.cos(2.0 * math.pi * f * i / fr) for i in range(n_vals))
+                im_s = sum(env[i] * math.sin(2.0 * math.pi * f * i / fr) for i in range(n_vals))
+                mod_pow += re_s * re_s + im_s * im_s
+            speech_mod = max(0.0, min(1.0, mod_pow / total_pow * 1.6 * min(1.0, cv * 4.0)))
+
+    # 速度/节拍强度：对 onset 包络做自相关（约 47-187 BPM）
+    tempo = 0.0
+    beat = 0.0
+    if len(onset_env) >= 24:
+        mu = sum(onset_env) / len(onset_env)
+        oe = [max(0.0, v - mu) for v in onset_env]
+        norm0 = sum(v * v for v in oe) + 1e-12
+        best_corr, best_lag = 0.0, 0
+        for lag in range(6, 21):
+            if lag >= len(oe) - 2:
+                break
+            corr = sum(oe[i] * oe[i + lag] for i in range(len(oe) - lag)) / norm0
+            if corr > best_corr:
+                best_corr, best_lag = corr, lag
+        beat = max(0.0, min(1.0, best_corr))
+        if best_lag:
+            tempo = 60.0 * (sr / hop) / best_lag
+    tempo_norm = max(0.0, min(1.0, (tempo - 50.0) / 130.0)) if tempo else 0.35
+
+    # 24 个对数梅尔能量中心化后转 MFCC 13 维
+    mean_mels = [x / max(1, frames) for x in mel_acc]
+    mel_mean = sum(mean_mels) / len(mean_mels)
+    mel_centered = [x - mel_mean for x in mean_mels]
+    mfcc_raw = _dct13(mel_centered, 13)
+    mfcc = [max(-1.0, min(1.0, (v / 8.0))) for v in mfcc_raw]
+    # mel 形状映射到 [0,1]，保留相对音色包络而不是绝对响度
+    mel_norm = [max(0.0, min(1.0, (v + 4.0) / 8.0)) for v in mel_centered]
+
+    chroma_total = sum(chroma_acc) or 1.0
+    chroma = [max(0.0, min(1.0, v / chroma_total)) for v in chroma_acc]
+    key_mode, key_strength, mode_major = _estimate_key(chroma)
+    contrast = max(0.0, min(1.0, mean(contrast_list) * 2.0))
+
     profile = {
         "energy": round(energy, 5), "brightness": round(brightness, 5),
         "bass": round(bass, 5), "mids": round(mids, 5), "highs": round(highs, 5),
-        "rhythm": round(rhythm, 5), "dynamics": round(dynamics, 5),
-        "flux": round(mean(flux_list), 5), "zcr": round(mean(zcr_list), 5),
-        "bands": [round(x, 5) for x in bands],
-        "mode": mode,
+        "dynamics": round(dynamics, 5), "rhythm": round(rhythm, 5),
+        "flux": round(mean_flux, 5), "zcr": round(mean(zcr_list), 5),
+        "flatness": round(flatness, 5), "harmonicity": round(harmonicity, 5),
+        "percussive": round(percussive, 5), "speech_mod": round(speech_mod, 5),
+        "tempo": round(tempo, 1), "tempo_norm": round(tempo_norm, 5),
+        "beat": round(beat, 5), "key_strength": round(key_strength, 5),
+        "key_mode": key_mode, "mode_major": round(mode_major, 5),
+        "contrast": round(contrast, 5),
+        "mfcc": [round(v, 5) for v in mfcc],
+        "mel": [round(v, 5) for v in mel_norm],
+        "chroma": [round(v, 5) for v in chroma],
+        "decode_mode": mode,
     }
     return _encode_vector(_features_to_input(profile)), profile
 
@@ -842,9 +1058,13 @@ class PreferenceStore:
             with _conn() as c:
                 row = None
                 if mid:
-                    row = c.execute("SELECT * FROM models WHERE id=?", (int(mid),)).fetchone()
+                    row = c.execute(
+                        "SELECT * FROM models WHERE id=? AND encoder=?", (int(mid), ENCODER_VERSION)
+                    ).fetchone()
                 if row is None:
-                    row = c.execute("SELECT * FROM models ORDER BY id DESC LIMIT 1").fetchone()
+                    row = c.execute(
+                        "SELECT * FROM models WHERE encoder=? ORDER BY id DESC LIMIT 1", (ENCODER_VERSION,)
+                    ).fetchone()
                 if row is None:
                     return None
                 return {
@@ -957,100 +1177,209 @@ class PreferenceStore:
 
     def _build_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],
                        samples: List[Dict[str, Any]]) -> str:
+        """把训练结果归纳成音乐语言（不列曲目名，不展示技术准确率指标）。
+
+        只在有足够音频特征证据时使用“管弦/器乐”“说唱/人声律动”等风格表述；
+        否则退回到可验证的音色、节奏、调性、动态描述，避免过度断言。
+        """
         pos = [s for s in samples if s["kind"] == "like"]
         neg = [s for s in samples if s["kind"] == "dislike"]
         n_pos, n_neg = len(pos), len(neg)
-        lines = ["我目前对你的理解："]
-        counts = []
-        if n_pos:
-            counts.append("%d 首喜欢" % n_pos)
-        if n_neg:
-            counts.append("%d 首不喜欢" % n_neg)
-        if counts:
-            lines.append("这次我学习了 " + "、".join(counts) + " 的曲目。")
+        keys = ("energy", "brightness", "bass", "mids", "highs", "dynamics", "rhythm",
+                "flux", "flatness", "harmonicity", "percussive", "speech_mod",
+                "beat", "key_strength", "mode_major", "contrast", "tempo", "tempo_norm")
 
-        def title(s):
-            return "《" + str(s.get("title") or os.path.basename(s.get("path") or "")) + "》"
+        def clamp(v, a=0.0, b=1.0):
+            return max(a, min(b, float(v or 0.0)))
 
         def mean_profile(items):
-            keys = ("energy", "brightness", "bass", "mids", "highs", "rhythm", "dynamics")
             out = {}
             for k in keys:
-                vals = [float((x.get("profile") or {}).get(k, 0.0)) for x in items]
+                vals = [float((x.get("profile") or {}).get(k, 0.0) or 0.0) for x in items]
                 out[k] = sum(vals) / len(vals) if vals else 0.0
             return out
 
-        def describe(p, other=None):
-            labels = []
-            def diff(key):
-                return abs(p.get(key, 0.0) - other.get(key, 0.0)) if other else 0.0
-            pairs = [
-                ("energy", 0.10, "声音能量更足", "声音更安静、克制"),
-                ("brightness", 0.07, "音色更明亮", "音色更偏暗"),
-                ("bass", 0.10, "低频更突出", "低频更少"),
-                ("rhythm", 0.10, "节奏更密集", "节奏更舒缓"),
-                ("dynamics", 0.10, "强弱起伏更明显", "动态更平缓"),
-                ("highs", 0.08, "高频细节更丰富", "高频细节更少"),
-            ]
-            for key, th, high, low in pairs:
-                val = p.get(key, 0.0)
-                if other is not None:
-                    if diff(key) < th:
-                        continue
-                    labels.append(high if val > other.get(key, 0.0) else low)
-                else:
-                    if key == "energy":
-                        if val > 0.50: labels.append(high)
-                        elif val < 0.32: labels.append(low)
-                    elif key == "brightness":
-                        if val > 0.45: labels.append(high)
-                        elif val < 0.28: labels.append(low)
-                    elif key == "bass":
-                        if val > 0.48: labels.append(high)
-                    elif key == "rhythm":
-                        if val > 0.36: labels.append(high)
-                        elif val < 0.16: labels.append(low)
-                    elif key == "dynamics" and val > 0.42:
-                        labels.append(high)
-            return labels[:3]
+        def orch_score(p):
+            return clamp(0.30 * p.get("harmonicity", 0) + 0.24 * (1.0 - p.get("percussive", 0)) +
+                         0.14 * (1.0 - min(1.0, p.get("rhythm", 0))) +
+                         0.15 * p.get("dynamics", 0) + 0.10 * p.get("contrast", 0) +
+                         0.07 * (1.0 - p.get("speech_mod", 0)))
 
+        def rap_score(p):
+            return clamp(0.30 * p.get("percussive", 0) + 0.24 * p.get("rhythm", 0) +
+                         0.22 * p.get("speech_mod", 0) + 0.12 * p.get("mids", 0) +
+                         0.07 * p.get("beat", 0) + 0.05 * (1.0 - p.get("harmonicity", 0)))
+
+        def style_phrase(p, other):
+            o, r = orch_score(p), rap_score(p)
+            if other is not None:
+                oo, ro = orch_score(other), rap_score(other)
+                do, dr = o - oo, r - ro
+                if dr >= 0.07 and dr >= do:
+                    return ("更接近说唱/人声律动型音乐：鼓点与节奏脉冲更突出，中频的口语化节奏更密，"
+                            "持续和声铺底相对较少")
+                if do >= 0.07:
+                    return ("更接近管弦/原声器乐质感：持续音与和声铺底更多，打击乐占比相对较低，"
+                            "声音更连贯、动态更舒展")
+                # 明显弱于另一组时，也给出方向性描述
+                if ro - r >= 0.07 and do <= -0.04:
+                    return "管弦/原声器乐质感相对较弱，音乐更依赖节拍与短促的节奏推进"
+                if oo - o >= 0.07 and dr <= -0.04:
+                    return "节奏脉冲和口语化人声律动相对较弱，更偏向持续音与和声铺底"
+                if p.get("harmonicity", 0) - other.get("harmonicity", 0) >= 0.08:
+                    return "持续音与有调性的和声成分更多，器乐感更强"
+                if p.get("percussive", 0) - other.get("percussive", 0) >= 0.08:
+                    return "鼓点和短促脉冲更突出，节奏驱动感更强"
+                return ""
+            if r >= 0.58 and r > o + 0.03:
+                return "较接近说唱/人声律动型音乐：鼓点与节奏脉冲突出，口语化节奏较密，持续和声较少"
+            if o >= 0.60 and o >= r:
+                return "较接近管弦/原声器乐质感：持续音、和声铺底和较宽的动态更明显，打击乐比例较低"
+            if p.get("percussive", 0) >= 0.45:
+                return "节奏脉冲和打击乐成分较突出"
+            return "以持续音和声与器乐色彩为主" if p.get("harmonicity", 0) >= 0.55 else ""
+
+        def timbre_phrase(p, other):
+            out = []
+            def diff(k):
+                return p.get(k, 0) - other.get(k, 0) if other is not None else 0.0
+            b = p.get("brightness", 0)
+            if other is not None:
+                if diff("brightness") >= 0.045:
+                    out.append("音色更明亮、高频更突出")
+                elif diff("brightness") <= -0.045:
+                    out.append("音色更偏暗、高频更收敛")
+                if diff("bass") >= 0.055:
+                    out.append("低频更厚实")
+                elif diff("bass") <= -0.055:
+                    out.append("低频更轻、更干净")
+                if diff("flatness") >= 0.055:
+                    out.append("质感更粗粝、颗粒感更强")
+                elif diff("flatness") <= -0.055:
+                    out.append("质感更平滑、音色更圆润")
+                if diff("contrast") >= 0.05:
+                    out.append("音色轮廓更锐利、层次更分明")
+                elif diff("contrast") <= -0.05:
+                    out.append("音色更融合、层次更柔")
+            else:
+                if b >= 0.48: out.append("音色偏明亮")
+                elif b <= 0.28: out.append("音色偏暗、偏暖")
+                if p.get("bass", 0) >= 0.52: out.append("低频较厚实")
+                if p.get("flatness", 0) >= 0.55: out.append("音色颗粒感较明显")
+                elif p.get("flatness", 0) <= 0.25: out.append("音色平滑圆润")
+            return "，".join(out[:3])
+
+        def rhythm_phrase(p, other):
+            out = []
+            def diff(k):
+                return p.get(k, 0) - other.get(k, 0) if other is not None else 0.0
+            beat = p.get("beat", 0)
+            tempo = p.get("tempo", 0)
+            if beat >= 0.18 and tempo > 0:
+                out.append("拍速约 %d BPM，节拍脉冲较清楚" % int(round(tempo)))
+            elif other is not None and diff("beat") >= 0.07:
+                out.append("节拍脉冲更明显")
+            elif other is None or diff("beat") <= -0.07:
+                out.append("节拍脉冲不明显、节奏较自由舒缓")
+            if other is not None:
+                if diff("rhythm") >= 0.07:
+                    out.append("节奏密度更高")
+                elif diff("rhythm") <= -0.07:
+                    out.append("节奏密度更低")
+                if diff("percussive") >= 0.07:
+                    out.append("打击乐/鼓点比例更高")
+                elif diff("percussive") <= -0.07:
+                    out.append("打击乐/鼓点比例更低")
+                if diff("speech_mod") >= 0.06:
+                    out.append("中频口语化节奏更突出")
+                elif diff("speech_mod") <= -0.06:
+                    out.append("口语化/短音节节奏更少")
+            else:
+                if p.get("rhythm", 0) >= 0.34: out.append("节奏密度偏高")
+                elif p.get("rhythm", 0) <= 0.12: out.append("节奏密度偏低")
+                if p.get("percussive", 0) >= 0.36: out.append("打击乐比例较高")
+                elif p.get("percussive", 0) <= 0.14: out.append("打击乐比例较低")
+            return "，".join(out[:3])
+
+        def tonal_phrase(p, other):
+            out = []
+            ks = p.get("key_strength", 0)
+            mm = p.get("mode_major", 0.5)
+            if ks >= 0.42:
+                out.append("调性中心较明确")
+            elif ks <= 0.22:
+                out.append("调性较游离、半音化或噪音化成分较多")
+            if ks >= 0.28:
+                if mm >= 0.58: out.append("偏大调色彩")
+                elif mm <= 0.42: out.append("偏小调/暗色调")
+            if other is not None and abs(p.get("harmonicity", 0) - other.get("harmonicity", 0)) >= 0.06:
+                out.append("和声持续感更强" if p.get("harmonicity", 0) > other.get("harmonicity", 0) else "和声持续感较弱")
+            elif other is None and p.get("harmonicity", 0) >= 0.58:
+                out.append("和声与持续音成分较多")
+            return "，".join(out[:3])
+
+        def dynamic_phrase(p, other):
+            d = p.get("dynamics", 0)
+            if other is not None:
+                if d - other.get("dynamics", 0) >= 0.06:
+                    return "动态起伏更明显、强弱对比更大"
+                if d - other.get("dynamics", 0) <= -0.06:
+                    return "动态更平缓、整体更克制"
+                return ""
+            if d >= 0.46: return "动态起伏明显、强弱对比大"
+            if d <= 0.24: return "动态较平缓、整体更克制"
+            return ""
+
+        def describe_group(p, other):
+            chunks = []
+            st = style_phrase(p, other)
+            if st: chunks.append(st)
+            times = [timbre_phrase(p, other), rhythm_phrase(p, other),
+                     tonal_phrase(p, other), dynamic_phrase(p, other)]
+            chunks.extend([x for x in times if x])
+            return "；".join(chunks[:4])
+
+        lines = ["我目前对你的理解："]
+        counts = []
+        if n_pos: counts.append("%d 首喜欢" % n_pos)
+        if n_neg: counts.append("%d 首不喜欢" % n_neg)
+        if counts:
+            lines.append("这次学习了 " + "、".join(counts) + " 的曲目，下面只按音乐语言归纳，不列具体曲目。")
         pos_prof = mean_profile(pos) if pos else {}
         neg_prof = mean_profile(neg) if neg else {}
         if pos:
-            scored = []
-            for s in pos:
-                pl, pd = _predict(weights, s["vec"])
-                scored.append((int(s.get("rating") or 0), pl, s))
-            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            ex = [title(x[2]) for x in scored[:3]]
-            traits = describe(pos_prof, neg_prof if neg else None)
-            if traits:
-                lines.append("你喜欢的曲目整体上" + "、".join(traits) + "，代表曲目有" + "、".join(ex) + "。")
-            else:
-                lines.append("从目前的音频特征看，你喜欢的曲目比较接近" + "、".join(ex) + "这一类声音。")
+            desc = describe_group(pos_prof, neg_prof if neg else None)
+            lines.append("你喜欢的方向：" + (desc or "目前还没有形成足够清晰的声音特征倾向") + "。")
         if neg:
-            scored = []
-            for s in neg:
-                pl, pd = _predict(weights, s["vec"])
-                scored.append((pd, s))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            ex = [title(x[1]) for x in scored[:3]]
-            traits = describe(neg_prof, pos_prof if pos else None)
-            if traits:
-                lines.append("你明确不喜欢的曲目整体上" + "、".join(traits) + "，代表曲目有" + "、".join(ex) + "。")
-            else:
-                lines.append("你明确不喜欢的方向比较接近" + "、".join(ex) + "这一类声音。")
+            desc = describe_group(neg_prof, pos_prof if pos else None)
+            lines.append("你不喜欢的方向：" + (desc or "目前还没有形成足够清晰的声音特征倾向") + "。")
         if pos and neg:
-            delta = sum(abs(pos_prof.get(k, 0) - neg_prof.get(k, 0))
-                        for k in ("energy", "brightness", "bass", "mids", "highs", "rhythm", "dynamics"))
-            if delta >= 0.42:
-                lines.append("喜欢和不喜欢这两组曲目在声音特征上的区分比较明显。")
+            dims = [
+                ("brightness", "音色明暗"), ("bass", "低频厚度"), ("flatness", "音色粗粝度"),
+                ("harmonicity", "持续和声与器乐感"), ("percussive", "打击乐/节奏脉冲"),
+                ("rhythm", "节奏密度"), ("speech_mod", "口语化人声节奏"),
+                ("dynamics", "动态对比"), ("key_strength", "调性清晰度"),
+                ("contrast", "音色层次", 0.5),
+            ]
+            ds = [x for x in dims if isinstance(x, tuple)]
+            scored = []
+            for item in ds:
+                k, label = item[0], item[1]
+                delta = abs(pos_prof.get(k, 0) - neg_prof.get(k, 0))
+                scored.append((delta, label))
+            scored.sort(reverse=True)
+            top = [label for delta, label in scored[:3] if delta >= 0.045]
+            if top:
+                lines.append("两组最明显的区别在：" + "、".join(top) + "。")
+            total_delta = sum(d for d, _ in scored[:5])
+            if total_delta >= 0.55:
+                lines.append("当前喜欢与不喜欢两组在声音特征上的区分比较明显，模型给出的分类会相对稳定。")
             else:
-                lines.append("喜欢和不喜欢这两组曲目目前还有一些接近的地方，我会继续谨慎判断。")
+                lines.append("当前两组在声音特征上仍有较多重叠，边界附近的曲目会被放到“不确定”里。")
         if not neg:
-            lines.append("目前你还没有标记“不喜欢”的曲目，所以我现在只清楚你喜欢什么，还不了解你排斥什么。")
+            lines.append("目前你还没有标记“不喜欢”的曲目，所以现在只能归纳你喜欢的方向，还无法判断你排斥什么。")
         elif n_neg < 4:
-            lines.append("目前“不喜欢”的样本还比较少，这部分判断还不够稳定。")
+            lines.append("目前“不喜欢”的样本还比较少，这部分判断会偏保守。")
         if not pos:
             lines.append("目前喜欢的样本还不多，我还不太了解你会被什么吸引。")
         if meta.get("unavailable"):
@@ -1065,8 +1394,8 @@ class PreferenceStore:
         try:
             with _conn() as c:
                 row = c.execute(
-                    "SELECT id FROM models WHERE id<? ORDER BY id DESC LIMIT 1",
-                    (int(active["id"]),),
+                    "SELECT id FROM models WHERE id<? AND encoder=? ORDER BY id DESC LIMIT 1",
+                    (int(active["id"]), ENCODER_VERSION),
                 ).fetchone()
                 if row is None:
                     return {"ok": False, "error": "没有更早的模型版本"}
@@ -1107,8 +1436,10 @@ class PreferenceStore:
             dislike_count = sum(1 for l in labels if l["kind"] == "dislike")
             active = self.active_model()
             last_train_event = int(self._meta_get("last_train_event_id", 0) or 0)
-            new_since = sum(1 for l in labels if int(l["event_id"]) > last_train_event)
-            model_count = int(c.execute("SELECT COUNT(*) FROM models").fetchone()[0])
+            new_since = sum(1 for l in labels if int(l["event_id"]) > last_train_event) if active else len(labels)
+            model_count = int(c.execute(
+                "SELECT COUNT(*) FROM models WHERE encoder=?", (ENCODER_VERSION,)
+            ).fetchone()[0])
         auto_enabled = bool(self._meta_get("auto_train", True))
         threshold = int(self._meta_get("auto_threshold", 8) or 8)
         charging = bool(is_charging())
@@ -1263,12 +1594,10 @@ class PreferenceStore:
                     job["errors"] += 1
                     _log("analysis item failed %s: %s" % (os.path.basename(path), e))
             job["done"] = len(files)
-            job["status"] = "done"
             job["finishedAt"] = time.time()
-            result = self._analysis_payload(job)
-            key = hashlib.sha1((
-                job["dir"] + "|" + ("1" if job["includeSubdirs"] else "0") + "|" + str(model["id"])
-            ).encode("utf-8")).hexdigest()
+            # 先构建并落盘缓存，再把任务标为 done，避免前端刚看到完成就立即关闭重开时读不到缓存。
+            result = self._analysis_payload(dict(job, status="done"))
+            key = _analysis_cache_key(job["dir"], job["includeSubdirs"], model["id"])
             try:
                 with _conn() as c:
                     c.execute(
@@ -1280,6 +1609,7 @@ class PreferenceStore:
                     )
             except Exception:
                 pass
+            job["status"] = "done"
         except Exception as e:
             job["status"] = "error"
             job["error"] = str(e)[:240]
@@ -1315,6 +1645,42 @@ class PreferenceStore:
         if not job:
             return {"ok": False, "error": "分析任务不存在或已过期"}
         return self._analysis_payload(job)
+
+    def cached_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
+        """读取某目录最近的目录分析结果；用于重新打开视图时直接恢复，不自动重算。"""
+        p = _norm_local_dir(directory)
+        if not p:
+            return {"ok": True, "hit": False}
+        active = self.active_model()
+        if not active:
+            return {"ok": True, "hit": False}
+        key = _analysis_cache_key(local_uri(p), bool(include_subdirs), active["id"])
+        try:
+            with _conn() as c:
+                row = c.execute(
+                    "SELECT result, updated_at FROM analysis_cache WHERE cache_key=? AND model_id=?",
+                    (key, active["id"]),
+                ).fetchone()
+            if not row:
+                return {"ok": True, "hit": False}
+            data = json.loads(row["result"] or "{}")
+            if not isinstance(data, dict):
+                return {"ok": True, "hit": False}
+            data["ok"] = True
+            data["cached"] = True
+            data["running"] = False
+            data["status"] = "done"
+            data["updatedAt"] = row["updated_at"]
+            return {"ok": True, "hit": True, "state": data}
+        except Exception as e:
+            _log("cached analysis read failed: %s" % e)
+            return {"ok": True, "hit": False}
+
+
+def _analysis_cache_key(directory: str, include_subdirs: bool, model_id: int) -> str:
+    return hashlib.sha1((
+        str(directory or "") + "|" + ("1" if include_subdirs else "0") + "|" + str(int(model_id or 0))
+    ).encode("utf-8")).hexdigest()
 
 
 def _natural_key(s: str):

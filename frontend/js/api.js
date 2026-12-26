@@ -93,6 +93,8 @@ const Api = (() => {
     prefRollback: () => jpost('/api/preference/rollback', {}),
     prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
     prefAnalysisState: job => jfetch('/api/preference/analysis_state?job=' + enc(job || '')),
+    prefAnalysisCache: (dir, includeSubdirs) => jfetch('/api/preference/analysis_cache?dir=' + enc(dir || '') +
+      '&includeSubdirs=' + (includeSubdirs === false ? '0' : '1')),
     libraryAlbum: path => jfetch('/api/library/album?path=' + enc(path)),
     libraryGroups: (field, q) => jfetch('/api/library/groups?field=' + enc(field || 'folder') +
       '&q=' + enc(q || '') + '&limit=800'),

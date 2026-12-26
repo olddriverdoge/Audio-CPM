@@ -882,6 +882,10 @@ class ApiRegression:
                          f"natural-language summary missing: {summary[:160]}")
             for bad in ("AUC", "损失值", "准确率", "model comparison"):
                 self.require(bad not in summary, f"technical metric leaked into summary: {bad}")
+            for title in ("Like Low", "Like Mid", "Dislike High", "Dislike Very High"):
+                self.require(title not in summary, f"report should not list track titles: {title}")
+            self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
+                         f"music-language report missing: {summary[:200]}")
             return f"{m['version']} · {len(summary)} chars"
 
         self.check("local neural training produces plain-language understanding", train_and_report)
@@ -913,7 +917,13 @@ class ApiRegression:
             self.require(scores == sorted(scores, reverse=True), f"liked not sorted desc: {scores}")
             self.require(all(x.get("bucket") == "liked" for x in liked), "liked bucket mismatch")
             self.require(all(x.get("bucket") == "disliked" for x in disliked), "disliked bucket mismatch")
-            return f"liked={len(liked)} disliked={len(disliked)} uncertain={len(out.get('uncertain') or [])}"
+            cache = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["pref_dir"], "includeSubdirs": "1"})
+            self.require(cache.get("hit") is True and (cache.get("state") or {}).get("cached") is True,
+                         f"analysis cache should be restorable: {cache}")
+            self.require(len((cache["state"].get("liked") or [])) == len(liked),
+                         "cached analysis result count differs")
+            return f"liked={len(liked)} disliked={len(disliked)} uncertain={len(out.get('uncertain') or [])} + cache"
 
         self.check("folder analysis returns ranked liked + disliked", analyze_folder)
 

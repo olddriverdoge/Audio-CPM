@@ -2454,9 +2454,29 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             before_rows = page.locator("#view1 .item.file").count()
             page.click("#browse-pref-btn")
             page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+            layout = page.evaluate("""() => {
+              const w = document.getElementById('pref-analysis').getBoundingClientRect();
+              return {fw: document.getElementById('pref-analysis').classList.contains('fw-win'),
+                      w: w.width, h: w.height, vw: innerWidth, vh: innerHeight,
+                      resize: !!document.getElementById('pref-analysis-resize')};
+            }""")
+            self.require(layout["fw"] and layout["resize"], f"analysis should be a float window: {layout}")
+            self.require(layout["w"] < layout["vw"] - 4 and layout["h"] < layout["vh"] - 4,
+                         f"analysis window must not take full screen: {layout}")
+            page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_pref_one"]))
+            page.wait_for_timeout(650)
+            page.evaluate("App.setPlayViewMode('bar-wave')")
+            page.wait_for_timeout(350)
+            bar_hit = page.evaluate("""() => {
+              const hit = document.elementFromPoint(innerWidth / 2, innerHeight - 20);
+              return {visible: !document.getElementById('player-bar').classList.contains('hidden'),
+                      inBar: !!(hit && hit.closest('#player-bar'))};
+            }""")
+            self.require(bar_hit["visible"] and bar_hit["inBar"],
+                         f"float analysis blocked bottom playback bar: {bar_hit}")
             page.wait_for_function("""() => {
               const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('分析完成') >= 0;
+              return p.indexOf('分析完成') >= 0 || p.indexOf('已恢复上次分析结果') >= 0;
             }""", timeout=40000)
             info = page.evaluate("""() => {
               const num = id => parseInt(((document.getElementById(id) || {}).textContent || '0').replace(/[^0-9]/g, ''), 10) || 0;
@@ -2480,6 +2500,16 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.click("#pref-analysis-close")
             page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
             self.require(page.evaluate("() => App.path") == before_path, "path changed after closing analysis")
+            # 从模块坞重新打开：按该文件夹保存的结果直接恢复，不重跑分析。
+            page.evaluate("App.openModule('analysis')")
+            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function("""() => {
+              const p = document.getElementById('pref-analysis-progress').textContent || '';
+              return p.indexOf('已恢复上次分析结果') >= 0;
+            }""", timeout=6000)
+            self.require(page.locator("#pref-liked-list .pref-result-row").count() == liked,
+                         "reopened analysis window did not restore saved result")
+            page.click("#pref-analysis-close")
 
             # 2) 曲库入口：配置单个曲库目录后自动进入，再点“喜好分析”
             page.evaluate("""async (dir) => {
@@ -2503,8 +2533,11 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
             page.wait_for_function("""() => {
               const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('分析完成') >= 0;
+              return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
             }""", timeout=40000)
+            lib_prog = page.inner_text("#pref-analysis-progress")
+            self.require("已恢复上次分析结果" in lib_prog,
+                         f"library entry should restore saved folder analysis directly: {lib_prog}")
             self.require(page.locator("#pref-liked-list .pref-result-row").count() +
                          page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
                          "library analysis produced no result rows")

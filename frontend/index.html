@@ -896,19 +896,18 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
   </div>
 </div>
 
-<!-- 文件夹喜好分析：独立只读结果页，不改动底层曲库/文件管理列表 -->
-<div class="pref-analysis hidden" id="pref-analysis" role="dialog" aria-modal="true" aria-label="个人喜好分析">
-  <div class="pref-analysis-card">
-    <div class="pref-analysis-head">
-      <div class="pref-analysis-title">
-        <b>个人喜好分析</b>
-        <span id="pref-analysis-dir"></span>
-      </div>
-      <button type="button" class="small" id="pref-analysis-close">✕ 返回</button>
-    </div>
+<!-- 文件夹喜好分析：与其它模块一致的只读浮窗，不阻断播放进度等操作 -->
+<div class="fw-win pref-analysis-win hidden" id="pref-analysis">
+  <div class="mf-head" id="pref-analysis-head" title="拖动可移动">
+    <span class="mf-title">喜好分析</span>
+    <span class="mf-track" id="pref-analysis-dir">尚未选择文件夹</span>
+    <button type="button" class="sf-btn" id="pref-analysis-refresh" title="重新分析当前文件夹">刷新</button>
+    <button type="button" class="sf-btn" id="pref-analysis-close" title="收起">—</button>
+  </div>
+  <div class="fw-body pref-analysis-body" id="pref-analysis-body">
     <div class="pref-analysis-meta" id="pref-analysis-meta"></div>
     <div class="pref-analysis-progress" id="pref-analysis-progress"></div>
-    <div class="pref-analysis-body" id="pref-analysis-body">
+    <div class="pref-analysis-sections">
       <section class="pref-result-sec" id="pref-sec-liked">
         <div class="pref-result-head"><b>可能喜欢</b><span id="pref-liked-count">0 首</span></div>
         <div class="pref-result-list" id="pref-liked-list"><div class="pref-result-empty">等待分析…</div></div>
@@ -923,6 +922,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
       </details>
     </div>
   </div>
+  <b class="fw-resize" id="pref-analysis-resize" title="拖动调整大小"></b>
 </div>
 
 <script src="/js/keys.js"></script>

@@ -93,6 +93,15 @@ async def pref_analysis_state(request: Request):
     return _json(out, 200 if out.get("ok") else 404)
 
 
+async def pref_analysis_cache(request: Request):
+    inc_raw = qs(request, "includeSubdirs", "1")
+    include = str(inc_raw).lower() not in ("0", "false", "no")
+    out = await run_in_threadpool(
+        preference.cached_analysis, qs(request, "dir", "") or qs(request, "path", ""), include
+    )
+    return _json(out)
+
+
 routes = [
     Route('/api/preference/state', pref_state, methods=['GET']),
     Route('/api/preference/feedback', pref_feedback, methods=['POST']),
@@ -102,4 +111,5 @@ routes = [
     Route('/api/preference/train/state', pref_train_state, methods=['GET']),
     Route('/api/preference/analyze', pref_analyze, methods=['POST']),
     Route('/api/preference/analysis_state', pref_analysis_state, methods=['GET']),
+    Route('/api/preference/analysis_cache', pref_analysis_cache, methods=['GET']),
 ]

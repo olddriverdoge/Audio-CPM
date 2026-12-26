@@ -1053,6 +1053,12 @@ const App = (() => {
     MODULE_REGISTRY.tree = {win: 'fw-tree', fw: fwTree};
     MODULE_REGISTRY.library = {win: 'fw-library', fw: fwLibrary};
     if (fwPref) MODULE_REGISTRY.pref = {win: 'fw-pref', fw: fwPref};
+    if (typeof PrefUI !== 'undefined' && PrefUI.initAnalysisWindow) {
+      try {
+        const fa = PrefUI.initAnalysisWindow();
+        if (fa) MODULE_REGISTRY.analysis = {win: 'pref-analysis', fw: fa};
+      } catch (_) {}
+    }
     if (typeof createPlayPanel === 'function') playPanel = createPlayPanel();
     MODULE_REGISTRY.play = {win: 'play-float', fw: playPanel};
     if (typeof createAudioPanel === 'function') audioPanel = createAudioPanel();
@@ -1083,7 +1089,7 @@ const App = (() => {
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
-      audio: '音频输出', pref: '个人喜好', meta: '元数据', log: '日志'
+      audio: '音频输出', pref: '个人喜好', analysis: '喜好分析', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
