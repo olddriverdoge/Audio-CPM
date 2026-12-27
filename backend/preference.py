@@ -43,6 +43,8 @@ ENCODER_VERSION = "local-music-v3"
 # 偏好模型特征/网络版本：v4 = 声学 v3 + YAMNet 概念瓶颈。旧 v3 模型不兼容，
 # 但仅作废偏好模型与文件夹分析缓存，不删除 acoustic embeddings / 评价 / 封存记录。
 MODEL_VERSION = "local-music-v4.2-yamnet"
+# 理解报告文本口径版本：口径升级后旧模型首次读取会按新口径重算报告文字（不重训模型）
+SUMMARY_REPORT_VERSION = 2
 EMB_DIM_MAX = 128
 EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
 HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
@@ -404,6 +406,56 @@ def _tag_counts_for_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         for tag in _row_style_tags(row):
             counts[tag] = counts.get(tag, 0) + 1
     return [{"tag": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+_REPORT_CONCEPT_GROUP_CACHE: Optional[List[Dict[str, Any]]] = None
+
+
+def _report_concept_groups() -> List[Dict[str, Any]]:
+    """理解报告展示用的概念分组（仅展示层合并，不改模型的 23 维概念特征）。
+
+    YAMNet 概念里有些维度标签高度重叠，直接当成分构成会重复计算：
+    - 「强节奏打击感」的标签几乎是「鼓组/打击乐」的子集；
+    - 「古典」的标签是「管弦/古典配乐」的子集；
+    - 「合成器/电子音色」与「管风琴/风琴」共享 Electronic organ / Hammond organ。
+    展示时把它们各合并为一组（组内取最大值），其余概念各自成组。
+    """
+    global _REPORT_CONCEPT_GROUP_CACHE
+    if _REPORT_CONCEPT_GROUP_CACHE is not None:
+        return _REPORT_CONCEPT_GROUP_CACHE
+    try:
+        keys = semantic_lib.concept_keys()
+        labels = semantic_lib.concept_labels()
+    except Exception:
+        keys, labels = [], []
+    idx = {k: i for i, k in enumerate(keys)}
+    merged_defs = [
+        ("鼓组/打击乐", ["drums", "percussive"]),
+        ("管弦/古典配乐", ["orchestra", "classical"]),
+        ("合成器/键盘音色", ["synth", "organ"]),
+    ]
+    groups: List[Dict[str, Any]] = []
+    used = set()
+    for lab, members in merged_defs:
+        mi = [idx[m] for m in members if m in idx]
+        if mi:
+            used.update(mi)
+            groups.append({"key": "_".join(members), "label": lab, "members": mi})
+    for i, k in enumerate(keys):
+        if i in used:
+            continue
+        groups.append({"key": k, "label": labels[i] if i < len(labels) else k, "members": [i]})
+    _REPORT_CONCEPT_GROUP_CACHE = groups
+    return groups
+
+
+def _collapse_report_concepts(vec: List[float]) -> List[float]:
+    """把 23 维概念向量折叠成展示分组向量（组内取最大值）。"""
+    out: List[float] = []
+    for g in _report_concept_groups():
+        vals = [float(vec[i]) for i in g["members"] if i < len(vec)]
+        out.append(max(vals) if vals else 0.0)
+    return out
 
 
 def _track_snapshot(path: str) -> Dict[str, Any]:
@@ -1618,6 +1670,7 @@ class PreferenceStore:
             meta["unavailable"] = unavailable
             meta["semanticMissing"] = semantic_missing
             meta["source"] = source
+            meta["summaryVersion"] = SUMMARY_REPORT_VERSION
             # 生成自然语言理解文本（只做推理 / 代表曲目归纳，不改网络头）
             summary = self._build_summary(weights, meta, samples)
             version = "pref-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(started))
@@ -1867,54 +1920,73 @@ class PreferenceStore:
         sem_samples = [s for s in samples if s.get("semantic")]
         if sem_samples:
             kdim = semantic_lib.concept_dim()
-            labels_c = semantic_lib.concept_labels()
-
-            def mean_concept(items, relative=False):
-                out = [0.0] * kdim
-                items = [s for s in items if s.get("semantic")]
-                if not items:
-                    return out
-                for s in items:
-                    c = semantic_lib.concepts_from_profile(s.get("semantic"), relative=relative)
-                    for i in range(min(kdim, len(c))):
-                        out[i] += float(c[i] or 0.0)
-                return [v / max(1, len(items)) for v in out]
 
             def pct(v):
                 p = float(v) * 100.0
                 return ("约%d%%" % int(round(p))) if p >= 10.0 else ("约%.1f%%" % p)
 
-            # 原始概念均值（诊断/权重门控）；相对概念均值：除以 Music 主类概率，
-            # 把被父级泛标签 Music 吸收的概率质量还原为具体乐器/曲风占比。
-            pos_raw = mean_concept(pos, relative=False)
-            neg_raw = mean_concept(neg, relative=False)
-            pos_c = mean_concept(pos, relative=True)
-            neg_c = mean_concept(neg, relative=True)
+            groups = _report_concept_groups()
+            g_labels = [g["label"] for g in groups]
+            g_n = len(groups)
+
+            # 展示口径（和模型输入解耦）：
+            # 1) 每首曲的概念先除以该曲 Music 主类概率（还原被父级泛标签吸收的概率质量，
+            #    近似“在是音乐的前提下该概念有多强”）；
+            # 2) 把标签重叠的概念合并成展示分组（组内取最大），避免同一信号重复计；
+            # 3) 再对组内曲目求平均，最后除以 20 个展示分组的总强度 → 构成占比合计 100%。
+            # 原始 23 维概念仍原样送进模型，这里只是把数字换算成用户能直接比较的份额。
+            def mean_group(items, relative=True):
+                out = [0.0] * g_n
+                its = [s for s in items if s.get("semantic")]
+                if not its:
+                    return out
+                for s in its:
+                    gv = _collapse_report_concepts(
+                        semantic_lib.concepts_from_profile(s.get("semantic"), relative=relative))
+                    for i in range(min(g_n, len(gv))):
+                        out[i] += float(gv[i] or 0.0)
+                return [v / len(its) for v in out]
+
+            def shares(vec):
+                tot = sum(max(0.0, float(v)) for v in vec)
+                if tot <= 0:
+                    return [0.0] * len(vec)
+                return [max(0.0, float(v)) / tot for v in vec]
+
             pos_sem = [s for s in pos if s.get("semantic")]
             neg_sem = [s for s in neg if s.get("semantic")]
+            pos_g = mean_group(pos_sem, relative=True)
+            neg_g = mean_group(neg_sem, relative=True)
+            pos_sh = shares(pos_g)
+            neg_sh = shares(neg_g)
 
-            def presence(cvec, other=None, topn=4, th=0.008):
-                arr = [(cvec[i], labels_c[i] if i < len(labels_c) else "")
-                       for i in range(kdim)]
-                arr = [(v, lab) for i, (v, lab) in enumerate(arr) if v >= th and lab
-                       and (other is None or v > other[i] + 0.0005)]
+            def presence(shvec, other_sh=None, topn=4, min_share=0.02):
+                arr = []
+                for i in range(g_n):
+                    v = float(shvec[i])
+                    # 强度门槛：该元素在原始相对强度上也要有可见信号，避免极弱噪声被占比放大
+                    if v < min_share or max(pos_g[i], neg_g[i]) < 0.008:
+                        continue
+                    if other_sh is not None and v <= other_sh[i] + 0.004:
+                        continue
+                    arr.append((v, g_labels[i]))
                 arr.sort(reverse=True)
                 return "、".join("%s（%s）" % (lab, pct(v)) for v, lab in arr[:topn])
 
-            p_pres = presence(pos_c, neg_c if neg_sem else None)
-            n_pres = presence(neg_c, pos_c if pos_sem else None)
+            p_pres = presence(pos_sh, neg_sh if neg_sem else None)
+            n_pres = presence(neg_sh, pos_sh if pos_sem else None)
             if p_pres or n_pres:
-                lines.append("预训练 YAMNet 音乐语义（已按 Music 主类占比校正；Music、Silence 等通用标签已剔除并重新分配权重，原始概率见下方“语义诊断”）：")
+                lines.append("预训练 YAMNet 音乐语义（已剔除 Music、Silence 等通用标签；百分比为各音乐元素在全部已识别音乐概念中的构成占比，全部概念合计 100%，同一首曲可同时命中多个元素，不代表曲目比例；这里只列出较突出的几项）：")
                 if p_pres:
-                    lines.append("你喜欢组里较常见的音乐元素：" + p_pres + "。")
+                    lines.append("你喜欢组里相对更突出的音乐元素：" + p_pres + "。")
                 if n_pres:
-                    lines.append("你不喜欢组里较常见的音乐元素：" + n_pres + "。")
+                    lines.append("你不喜欢组里相对更突出的音乐元素：" + n_pres + "。")
                 if pos_sem and neg_sem:
                     diffs = []
-                    for i in range(kdim):
-                        d = pos_c[i] - neg_c[i]
-                        if max(pos_c[i], neg_c[i]) >= 0.008 and abs(d) >= 0.006:
-                            diffs.append((abs(d), d, labels_c[i] if i < len(labels_c) else ""))
+                    for i in range(g_n):
+                        d = pos_g[i] - neg_g[i]
+                        if max(pos_g[i], neg_g[i]) >= 0.008 and abs(d) >= 0.006:
+                            diffs.append((abs(d), d, g_labels[i]))
                     diffs.sort(reverse=True)
                     pos_d = [lab for _, d, lab in diffs if d > 0][:3]
                     neg_d = [lab for _, d, lab in diffs if d < 0][:3]
@@ -1928,20 +2000,23 @@ class PreferenceStore:
             else:
                 lines.append("预训练 YAMNet 目前没有识别到足够稳定的乐器/人声/风格概念；原始标签可看下方“语义诊断”。")
             # 概念瓶颈 skip 权重：模型真正学到的偏好/排斥方向，而非仅人工对比均值。
+            # 展示按同一分组合并（同组内权重相加，对应模型里重复概念维度的实际合计贡献）。
             sl = weights.get("skip_l") or []
             sd = weights.get("skip_d") or []
             if len(sl) >= kdim and len(sd) >= kdim:
                 favor = []
                 reject_w = []
-                for i in range(kdim):
-                    w = float(sl[i]) - float(sd[i])
-                    # 只有概念在样本中有可见信号时才写入报告，避免对全零概念过度解读
-                    if max(pos_c[i], neg_c[i]) < 0.008:
+                for gi, g in enumerate(groups):
+                    if max(pos_g[gi], neg_g[gi]) < 0.008:
                         continue
+                    w = 0.0
+                    for ci in g["members"]:
+                        if ci < len(sl) and ci < len(sd):
+                            w += float(sl[ci]) - float(sd[ci])
                     if w >= 0.02:
-                        favor.append((w, labels_c[i]))
+                        favor.append((w, g["label"]))
                     elif w <= -0.02:
-                        reject_w.append((w, labels_c[i]))
+                        reject_w.append((w, g["label"]))
                 favor.sort(reverse=True)
                 reject_w.sort()
                 if favor:
@@ -2034,6 +2109,71 @@ class PreferenceStore:
         if meta.get("semanticMissing"):
             lines.append("有 %d 首缺少预训练语义画像（文件已删除或语义模型暂不可用），本次仅按声学特征参与。" % int(meta["semanticMissing"]))
         return "\n".join(lines)
+
+    def _samples_from_cache(self, labels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """只用本地已缓存的声学 embedding 与语义画像重建训练样本（不解码音频、不改任何数据）。"""
+        out: List[Dict[str, Any]] = []
+        with _conn() as c:
+            for lab in labels:
+                fp = lab.get("fingerprint") or ""
+                got = self._get_embedding(c, fp)
+                if got is None:
+                    continue
+                vec, prof = got
+                sem = self._get_semantic(c, fp)
+                out.append(dict(lab, vec=vec, profile=prof, semantic=sem))
+        return out
+
+    def _summary_for_model(self, active: Dict[str, Any]) -> str:
+        """返回当前报告口径的理解文本；旧口径模型首次读取时用缓存特征重算并写回。
+
+        只重写报告文字 models.summary_text 与 meta.summaryVersion，不改模型权重与训练数据，
+        也不需要重新解码音频。新训练出的模型自带 SUMMARY_REPORT_VERSION，直接命中缓存。
+        """
+        mid = int(active.get("id") or 0)
+        stored = active.get("summary") or ""
+        meta = dict(active.get("meta") or {})
+        cur_ver = int(meta.get("summaryVersion") or 0)
+        cache = getattr(self, "_summary_cache", None)
+        if cache is None:
+            cache = {}
+            self._summary_cache = cache
+        if cur_ver >= SUMMARY_REPORT_VERSION and mid in cache:
+            return cache[mid]
+        try:
+            weights = active.get("weights") or {}
+            if not weights or not (meta.get("has_pos") or meta.get("has_neg")):
+                cache[mid] = stored
+                return stored
+            labels = self._active_label_rows()
+            last_ev = int(self._meta_get("last_train_event_id", 0) or 0)
+            if last_ev > 0:
+                labels = [l for l in labels if int(l.get("event_id") or 0) <= last_ev]
+            samples = self._samples_from_cache(labels)
+            if len(samples) < MIN_TRAIN_SAMPLES:
+                cache[mid] = stored
+                return stored
+            text = self._build_summary(weights, meta, samples)
+            cache.clear()
+            cache[mid] = text
+            if text and (text != stored or cur_ver < SUMMARY_REPORT_VERSION):
+                try:
+                    meta["summaryVersion"] = SUMMARY_REPORT_VERSION
+                    with _conn() as c:
+                        c.execute("UPDATE models SET summary_text=?, meta=? WHERE id=?",
+                                  (text, json.dumps(meta, ensure_ascii=False), mid))
+                        c.commit()
+                    try:
+                        active["meta"] = meta
+                    except Exception:
+                        pass
+                except Exception as e:
+                    _log("update model summary failed: %s" % e)
+            return text
+        except Exception as e:
+            _log("rebuild model summary failed: %s" % e)
+            cache[mid] = stored
+            return stored
 
     def semantic_debug(self) -> Dict[str, Any]:
         """语义模型生效情况诊断（只读缓存，不触发重算，不改变任何状态）。"""
@@ -2174,7 +2314,7 @@ class PreferenceStore:
             (sums["like"][semantic_lib.label_index("Music")] / counts["like"]) if counts.get("like") and semantic_lib.label_index("Music") >= 0 else 0.0,
             (sums["dislike"][semantic_lib.label_index("Music")] / counts["dislike"]) if counts.get("dislike") and semantic_lib.label_index("Music") >= 0 else 0.0))
         lines.append("")
-        lines.append("音乐概念（占 Music 主类比例均值 | 模型概念瓶颈权重；模型输入已按此占比归一化）:")
+        lines.append("音乐概念（占 Music 主类比例均值 = 原始概念概率 ÷ 该曲 Music 主类概率；AudioSet 是多标签、概念之间并不互斥，各概念数值不相加为 100%；模型输入就使用这份相对强度，理解报告里的百分比则换算成下面的概念构成占比）:")
         lines.append("  %-14s %8s %8s %8s %9s %9s" % ("概念", "喜欢", "不喜欢", "差值", "偏好权重", "排斥权重"))
         for row in concept_rows[:12]:
             sl = "%.4f" % row["skipLike"] if row["skipLike"] is not None else "-"
@@ -2183,6 +2323,34 @@ class PreferenceStore:
                 row["label"][:14], row["likeMean"], row["dislikeMean"], row["diff"], sl, sd))
         if not parsed:
             lines.append("  （还没有任何缓存的语义画像；先点一次“开始训练”或对文件夹点“喜好分析”）")
+        # 理解报告展示口径：合并标签重叠的概念（组内取最大）后按总强度归一，合计 100%
+        rep_groups = _report_concept_groups()
+        rep_acc = {"like": [0.0] * len(rep_groups), "dislike": [0.0] * len(rep_groups)}
+        rep_n = {"like": 0, "dislike": 0}
+        for it in parsed:
+            kind = it.get("kind")
+            if kind not in rep_acc:
+                continue
+            gv = _collapse_report_concepts(semantic_lib.concepts_from_profile(it.get("sem"), relative=True))
+            for i in range(len(rep_groups)):
+                rep_acc[kind][i] += float(gv[i] if i < len(gv) else 0.0)
+            rep_n[kind] += 1
+        composition: Dict[str, List[Dict[str, Any]]] = {"like": [], "dislike": []}
+        for kind in ("like", "dislike"):
+            nn = rep_n[kind]
+            means = [v / nn for v in rep_acc[kind]] if nn else [0.0] * len(rep_groups)
+            tot = sum(max(0.0, v) for v in means)
+            rows_c = []
+            for i, g in enumerate(rep_groups):
+                sh = (max(0.0, means[i]) / tot) if tot > 0 else 0.0
+                rows_c.append({"label": g["label"], "strength": round(means[i], 5), "share": round(sh, 5)})
+            rows_c.sort(key=lambda x: x["share"], reverse=True)
+            composition[kind] = rows_c
+        lines.append("")
+        lines.append("理解报告的概念构成占比（仅展示口径：把标签重叠的概念合并后按总强度归一，每组合计 100%；同一首曲可同时命中多个概念，不代表曲目比例）:")
+        for kind, title in (("like", "喜欢"), ("dislike", "不喜欢")):
+            rows_c = [x for x in composition[kind] if x["share"] >= 0.005]
+            lines.append("  %s组: " % title + ("; ".join("%s %.1f%%" % (x["label"], x["share"] * 100.0) for x in rows_c) or "无"))
         if logs:
             lines.append("")
             lines.append("最近日志(节选):")
@@ -2199,6 +2367,7 @@ class PreferenceStore:
             "topTags": {"like": pos_top, "dislike": neg_top},
             "genericTags": {"like": pos_generic, "dislike": neg_generic},
             "concepts": concept_rows,
+            "composition": composition,
             "missing": missing[:30],
             "logs": logs,
         }
@@ -2274,7 +2443,7 @@ class PreferenceStore:
         if active:
             model = {
                 "id": active["id"], "version": active["version"],
-                "createdAt": active["createdAt"], "summary": active["summary"],
+                "createdAt": active["createdAt"], "summary": self._summary_for_model(active),
                 "meta": active["meta"],
             }
         return {

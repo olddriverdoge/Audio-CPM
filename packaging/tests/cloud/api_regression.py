@@ -904,6 +904,14 @@ class ApiRegression:
                          f"model input dims mismatch: {mm}")
             self.require(int((st.get("counts") or {}).get("semanticEmbedded") or 0) >= 4,
                          f"YAMNet semantic cache not populated: {st.get('counts')}")
+            self.require(int(mm.get("summaryVersion") or 0) >= 2, f"summary report version missing: {mm}")
+            self.require("重新分配权重" not in summary and "较常见" not in summary,
+                         f"misleading semantic wording should be gone: {summary[:400]}")
+            if "YAMNet 音乐语义" in summary:
+                sempart = summary[summary.index("YAMNet 音乐语义"):]
+                self.require("构成占比" in sempart and "合计 100%" in sempart and
+                             ("相对更突出" in sempart or "两组语义差异最明显" in sempart),
+                             f"semantic report should explain composition shares: {sempart[:400]}")
             return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')} + yamnet"
 
         self.check("local neural training produces plain-language understanding", train_and_report)
@@ -933,9 +941,63 @@ class ApiRegression:
                          f"raw concept means missing: {d.get('concepts')}")
             self.require(int(c.get("allZeroTracks") or 0) == 0,
                          f"semantic inference returned all-zero tracks: {c}")
+            dtext = d.get("text") or ""
+            self.require("不相加为 100%" in dtext and "构成占比" in dtext and "合计 100%" in dtext,
+                         f"diagnostic concept explanation missing: {dtext[-600:]}")
+            comp = d.get("composition") or {}
+            for g in ("like", "dislike"):
+                rows = comp.get(g) or []
+                self.require(len(rows) >= 15, f"report composition table missing ({g}): {comp}")
+                tot = sum(float(x.get("share") or 0) for x in rows)
+                self.require(abs(tot - 1.0) <= 0.02,
+                             f"composition shares should sum to 100% ({g}): {tot}")
+                labs = {x.get("label") for x in rows}
+                for a, b in (("鼓组/打击乐", "强节奏打击感"), ("管弦/古典配乐", "古典"),
+                             ("合成器/键盘音色", "合成器/电子音色"), ("合成器/键盘音色", "管风琴/风琴")):
+                    self.require(not (a in labs and b in labs),
+                                 f"overlapping concepts should be merged in composition ({g}): {a} / {b}")
             return f"debug: sem={c.get('withSemantic')}/{c.get('labeled')} modes={c.get('modes')}"
 
         self.check("semantic diagnostic endpoint reports cache and concepts", semantic_debug)
+
+        def summary_regenerates_for_old_model():
+            import sqlite3 as _sqlite3, json as _json
+            st0 = self.jget("/api/preference/state")
+            m0 = st0.get("model") or {}
+            mid = int(m0.get("id") or 0)
+            self.require(mid > 0, f"no active model for summary regeneration: {st0.get('model')}")
+            ov = self.jget("/api/space/overview")
+            dbp = Path(ov["dataDir"]) / "ac2_preference.db"
+            con = _sqlite3.connect(str(dbp), timeout=8)
+            try:
+                row = con.execute("SELECT meta FROM models WHERE id=?", (mid,)).fetchone()
+                old_meta = _json.loads((row[0] if row else "") or "{}")
+                old_meta.pop("summaryVersion", None)
+                con.execute("UPDATE models SET summary_text=?, meta=? WHERE id=?",
+                            ("旧口径摘要：Music、Silence 等通用标签已剔除并重新分配权重", _json.dumps(old_meta, ensure_ascii=False), mid))
+                con.commit()
+            finally:
+                con.close()
+            st1 = self.jget("/api/preference/state")
+            m1 = st1.get("model") or {}
+            s1 = m1.get("summary") or ""
+            self.require("我目前对你的理解" in s1 and "重新分配权重" not in s1 and
+                         int((m1.get("meta") or {}).get("summaryVersion") or 0) >= 2,
+                         f"old model summary should be regenerated on read: {s1[:200]} / {m1.get('meta')}")
+            con = _sqlite3.connect(str(dbp), timeout=8)
+            try:
+                persisted = con.execute("SELECT summary_text FROM models WHERE id=?", (mid,)).fetchone()
+            finally:
+                con.close()
+            self.require(bool(persisted) and "我目前对你的理解" in (persisted[0] or "") and
+                         "重新分配权重" not in (persisted[0] or ""),
+                         "regenerated summary should be written back to models.summary_text")
+            st2 = self.jget("/api/preference/state")
+            self.require(((st2.get("model") or {}).get("summary") or "") == s1,
+                         "second read should return the same regenerated summary")
+            return "old summary text regenerated with new composition wording (no retrain)"
+
+        self.check("old model summary regenerates with new composition wording", summary_regenerates_for_old_model)
 
         def analyze_folder():
             d = self.jpost("/api/preference/analyze", {
