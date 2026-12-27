@@ -73,3 +73,25 @@
 .pref-tc-row .ac-progress{margin-top:3px;max-width:220px}
 .pref-tc-row .pref-tc-count{flex:0 0 auto;font-size:10.5px;color:var(--muted);
   font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* 状态徽标 ac-chip：queued/running/stopped/done/failed 统一语义色 */
+.ac-chip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;
+  font-size:10px;line-height:16px;border:1px solid var(--border);color:var(--muted);
+  background:rgba(255,255,255,.04);white-space:nowrap}
+.ac-chip.queued{color:var(--state-queued);border-color:var(--state-queued-bd);background:var(--state-queued-bg)}
+.ac-chip.running{color:var(--state-running);border-color:var(--state-running-bd);background:var(--state-running-bg)}
+.ac-chip.stopped{color:var(--state-stopped);border-color:var(--state-stopped-bd);background:var(--state-stopped-bg)}
+.ac-chip.done{color:var(--state-done);border-color:var(--state-done-bd);background:var(--state-done-bg)}
+.ac-chip.failed{color:var(--state-failed);border-color:var(--state-failed-bd);background:var(--state-failed-bg)}
+.ac-chip.pending{color:#cbd5e1;border-color:var(--border);background:rgba(148,163,184,.10)}
+
+/* 通用空态 ac-empty：居中、分层文案 */
+.ac-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
+  padding:20px 12px;color:var(--muted);font-size:11.5px;line-height:1.5;text-align:center}
+.ac-empty b{color:var(--text);font-size:12.5px;font-weight:600}
+.ac-empty .ac-empty-hint{font-size:10.5px;color:var(--muted);opacity:.85}
+
+/* 按钮 hover 统一（default 显式定义，danger 补 hover） */
+button.default{background:rgba(255,255,255,.05);border-color:var(--border);color:var(--text)}
+button.default:hover{border-color:var(--accent-bd);color:#fff;background:var(--accent-weak)}
+button.danger:hover{border-color:var(--err-bd);background:var(--err-weak)}
