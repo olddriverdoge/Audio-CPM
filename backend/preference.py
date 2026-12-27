@@ -3157,6 +3157,7 @@ class PreferenceStore:
             "partial": bool(job.get("partial")) or st == "stopped",
             "canResume": st == "stopped",
             "offlineTaskId": int(job.get("offlineTaskId") or 0),
+            "includeSubdirs": bool(job.get("includeSubdirs")),
         }
 
     def _folder_job_info(self, directory: str, include_subdirs: bool = True) -> Dict[str, Any]:
@@ -3172,8 +3173,6 @@ class PreferenceStore:
                         continue
                     if _norm_local_dir(j.get("dir")) != target:
                         continue
-                    if bool(j.get("includeSubdirs")) != inc:
-                        continue
                     st = j.get("status")
                     if st == "running":
                         running.append(j)
@@ -3181,12 +3180,19 @@ class PreferenceStore:
                         stopped.append(j)
         except Exception:
             pass
-        if running:
-            j = max(running, key=lambda x: float(x.get("startedAt") or 0))
+        # 本目录自己的任务：视图始终只看当前目录文件，所以分析任务无论是
+        # 「含子目录」还是「仅当前目录」，都要能被当前目录视图发现（同范围优先、其次最新）。
+        def _pick_own(cands: List[Dict[str, Any]], ts_key: str) -> Optional[Dict[str, Any]]:
+            if not cands:
+                return None
+            return max(cands, key=lambda x: (1 if bool(x.get("includeSubdirs")) == inc else 0,
+                                            float(x.get(ts_key) or x.get("startedAt") or 0)))
+        j = _pick_own(running, "startedAt")
+        if j is not None:
             meta = self._job_meta(j)
             return {"activeJob": meta, "canResume": False}
-        if stopped:
-            j = max(stopped, key=lambda x: float(x.get("finishedAt") or x.get("startedAt") or 0))
+        j = _pick_own(stopped, "finishedAt")
+        if j is not None:
             meta = self._job_meta(j)
             meta["canResume"] = True
             return {"activeJob": meta, "canResume": True}
@@ -3462,19 +3468,25 @@ class PreferenceStore:
                 payload["current"] = job.get("current") or ""
             except Exception:
                 pass
-        # 浏览的是父级任务（含子目录）覆盖范围内的子文件夹：只保留落在该子目录内的曲目与进度
+        # 视图只展示当前文件夹自己的曲目（不含子目录文件）：含子目录的分析任务在
+        # 轮询/查看时同样按 scope_dir 的直接文件裁剪；分析范围（includeSubdirs）保持任务真实范围。
         sp = _norm_local_dir(scope_dir) if scope_dir else ""
         jd = _norm_local_dir(job.get("dir"))
-        if sp and jd and sp != jd and bool(job.get("includeSubdirs")) and _under(sp, jd):
+        if sp and jd and bool(job.get("includeSubdirs")) and _under(sp, jd):
             try:
+                job_done, job_total = int(job.get("done") or 0), int(job.get("total") or 0)
                 sf = self._collect_folder(sp, False)
                 payload = self._merge_pending_analysis(payload, sf)
                 payload = self._finalize_payload_rows(payload)
-                payload["includeSubdirs"] = False
+                payload["includeSubdirs"] = True
+                payload["viewScoped"] = True
                 payload["dir"] = local_uri(sp)
                 payload["scopeDir"] = local_uri(sp)
-                payload["inheritedFrom"] = local_uri(jd)
-                payload["inheritedName"] = os.path.basename(jd) or jd
+                payload["jobDone"] = job_done
+                payload["jobTotal"] = job_total
+                if sp != jd:
+                    payload["inheritedFrom"] = local_uri(jd)
+                    payload["inheritedName"] = os.path.basename(jd) or jd
                 cts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
                 payload["done"] = int(cts.get("analyzed") or 0)
                 payload["total"] = int(cts.get("total") or 0)

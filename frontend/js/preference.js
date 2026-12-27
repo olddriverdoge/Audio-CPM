@@ -535,7 +535,7 @@ const PrefUI = (() => {
     try { Store.set(LAST_ANALYSIS_KEY, {dir: p, includeSubdirs: includeSubdirs !== false}); } catch (_) {}
     try { if (typeof App !== 'undefined' && App.openModule) App.openModule('browse'); } catch (_) {}
     try { if (typeof App !== 'undefined' && App.browse) await App.browse(p); } catch (_) {}
-    try { bprefEnter(p); } catch (_) {}
+    try { bprefEnter(p, {include: includeSubdirs !== false}); } catch (_) {}
     return true;
   }
 
@@ -630,8 +630,8 @@ const PrefUI = (() => {
       try { if (typeof App !== 'undefined' && App.openModule) App.openModule('analysis'); } catch (_) {}
       return;
     }
-    // 分析中 / 已停止 / 已完成 / 旧模型（含继承父级状态）→ 进入该目录的分析视图（只看当前目录文件）
-    openFolderAnalysis(path, 'badge', {include: false});
+    // 分析中 / 已停止 / 已完成 / 旧模型（含继承父级状态）→ 进入该目录的分析视图（只显示当前目录文件，发起分析默认含子目录）
+    openFolderAnalysis(path, 'badge');
   }
 
   /* ---------- 文件管理内嵌：当前文件夹在「正常浏览」与「喜好分析视图」间切换 ---------- */
@@ -710,9 +710,12 @@ const PrefUI = (() => {
     const inheritedName = String(d.inheritedName || '上层目录');
     const meta = document.getElementById('browse-pref-meta');
     if (meta) {
-      let txt = '范围：' + (d.includeSubdirs === false ? '仅当前目录（不含子目录）' : '含子目录');
+      let txt = '视图：仅当前目录（不含子目录） · 分析范围：' + (bprefInclude ? '含子目录' : '仅当前目录');
       if (inherited) txt += ' · 来自上层目录「' + inheritedName + '」的含子目录分析';
-      if (running) txt += ' · ' + (stopping ? '正在停止' : '正在分析') + ' ' + (d.done || 0) + '/' + (d.total || 0) + ' 首';
+      if (running) {
+        txt += ' · ' + (stopping ? '正在停止' : '正在分析') + ' ' + (d.done || 0) + '/' + (d.total || 0) + ' 首';
+        if (Number(d.jobTotal) > total) txt += '（含子目录任务 ' + (d.jobDone || 0) + '/' + d.jobTotal + ' 首）';
+      }
       else if (stopped) txt += ' · 已停止 · 已分析 ' + (d.done || analyzed) + '/' + total + ' 首' + (pending > 0 ? ' · 待分析 ' + pending + ' 首' : '');
       else if (d.status === 'error') txt += ' · 分析失败';
       else if (cached) {
@@ -724,10 +727,13 @@ const PrefUI = (() => {
       meta.textContent = txt;
     }
     if (running) {
-      const srcNote = inherited ? '（继承上层目录「' + inheritedName + '」的含子目录任务，这里只显示本文件夹的曲目）' : '';
+      const srcNote = inherited ? '（继承上层目录「' + inheritedName + '」的含子目录任务，这里只显示本文件夹的曲目）'
+        : (d.includeSubdirs !== false ? '（含子目录任务，这里只显示当前文件夹的曲目）' : '');
+      const jobNote = (Number(d.jobTotal) > total)
+        ? '；整个含子目录任务进度 ' + (d.jobDone || 0) + '/' + d.jobTotal + ' 首' : '';
       bprefSetStatus(stopping ? '正在停止：处理完当前曲目后停下并保留已分析进度…' :
         ('正在分析' + (d.current ? '：' + d.current : '…') +
-        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）' + srcNote + '；结果会按含子目录的这个文件夹保存。'));
+        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）' + srcNote + '；结果会按含子目录的这个文件夹保存' + jobNote + '。'));
     } else if (stopped) {
       bprefSetStatus('已停止：已分析 ' + (d.done || analyzed) + '/' + total +
         ' 首，进度已保留；点「继续」接着分析，已分析完的曲目不会重复计算。', 'warn');
@@ -788,18 +794,19 @@ const PrefUI = (() => {
     bprefStopPoll();
     bprefSetStatus('正在读取当前文件夹的分析状态…');
     try {
-      const cached = await Api.prefAnalysisCache(bprefDir, bprefInclude);
+      // 视图永远只读取当前目录自己的文件（includeSubdirs=0）；分析范围由 bprefInclude 单独控制
+      const cached = await Api.prefAnalysisCache(bprefDir, false);
       if (seq !== bprefSeq || !bprefActive) return;
       if (cached && cached.state) {
         const st = cached.state;
         const aj = st.activeJob || {};
+        if (aj && aj.job && aj.includeSubdirs != null) bprefJobInclude = aj.includeSubdirs !== false;
         if (aj.running && aj.job) {
           bprefJob = aj.job;
           bprefJobDir = bprefDir;
-          bprefJobInclude = bprefInclude;
         }
         renderBrowsePref(st);
-        if (bprefJob && bprefJobDir === bprefDir && bprefJobInclude === bprefInclude) bprefPoll(seq);
+        if (bprefJob && bprefJobDir === bprefDir) bprefPoll(seq);
       } else {
         renderBrowsePref({dir: bprefDir, includeSubdirs: bprefInclude, cached: false,
           liked: [], disliked: [], uncertain: [], counts: {liked: 0, disliked: 0, uncertain: 0, pending: 0, analyzed: 0, total: 0}});
@@ -852,7 +859,6 @@ const PrefUI = (() => {
       bprefJob = r.job;
       bprefJobDir = bprefDir;
       bprefJobInclude = bprefInclude;
-      if (r.state) renderBrowsePref(r.state);
       bprefPoll(seq);
     } catch (e) {
       if (seq === bprefSeq) {
@@ -891,20 +897,23 @@ const PrefUI = (() => {
     }
   }
 
-  function bprefEnter(dir) {
+  function bprefEnter(dir, opts) {
     const plainDir = plain(dir || '');
     if (!plainDir || String(dir || '').indexOf('dav:') === 0) {
       Utils.toast('当前不是本地目录', 'warn');
       return false;
     }
+    const nextInclude = !(opts && opts.include === false);
     if (bprefActive && bprefDir === plainDir) {
+      bprefInclude = nextInclude;
       if (!bprefJob) bprefLoad();
       return true;
     }
     bprefStopPoll();
     bprefActive = true;
     bprefDir = plainDir;
-    bprefInclude = false;  // 分析视图只呈现当前目录下的文件，不纳入任何子目录，与曲库文件夹视图一致
+    // 视图始终只显示当前目录自己的曲目；bprefInclude 是「立即分析 / 继续 / 加入离线队列」的分析范围（默认含子目录）
+    bprefInclude = nextInclude;
     bprefTag = '';
     bprefLast = null;
     bprefJob = '';
@@ -950,13 +959,12 @@ const PrefUI = (() => {
     if (btn) btn.disabled = true;
     try {
       const opts = (bprefJob && bprefJobDir === bprefDir) ? {job: bprefJob}
-        : {dir: bprefDir, includeSubdirs: bprefInclude};
+        : {dir: bprefDir, includeSubdirs: bprefJobInclude};
       const r = await Api.prefAnalysisStop(opts);
       if (!r || !r.ok) throw new Error((r && r.error) || '停止失败');
       if (r.stopped) {
         Utils.toast('正在停止：处理完当前曲目后停下并保留进度');
-        if (r.job) { bprefJob = r.job; bprefJobDir = bprefDir; bprefJobInclude = bprefInclude; }
-        if (r.state) renderBrowsePref(r.state);
+        if (r.job) { bprefJob = r.job; bprefJobDir = bprefDir; }
         if (!bprefTimer) bprefPoll(++bprefSeq);
         else { bprefStopPoll(); bprefPoll(++bprefSeq); }
       } else {
@@ -974,12 +982,11 @@ const PrefUI = (() => {
     const btn = document.getElementById('browse-pref-resume');
     if (btn) btn.disabled = true;
     try {
-      const r = await Api.prefAnalysisResume({dir: bprefDir, includeSubdirs: bprefInclude});
+      const r = await Api.prefAnalysisResume({dir: bprefDir, includeSubdirs: bprefJobInclude});
       if (!r || !r.ok) throw new Error((r && r.error) || '继续失败');
       const seq = ++bprefSeq;
       bprefStopPoll();
-      if (r.job) { bprefJob = r.job; bprefJobDir = bprefDir; bprefJobInclude = bprefInclude; }
-      if (r.state) renderBrowsePref(r.state);
+      if (r.job) { bprefJob = r.job; bprefJobDir = bprefDir; }
       bprefSetStatus('已从上次停止的位置继续分析…');
       if (bprefJob) bprefPoll(seq); else bprefLoad();
     } catch (e) {

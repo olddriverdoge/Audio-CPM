@@ -1347,14 +1347,25 @@ class ApiRegression:
                              len(crows) == 1 and len(cpaths) == 1 and cpaths[0].endswith("C.wav") and
                              int((cst.get("counts") or {}).get("pending") or 0) == 0,
                              f"child view should inherit parent result with only its own track: {cst.get('counts')} {cpaths} {cc}")
-                # analysis_state 带 dir：按子目录范围只统计该子目录曲目
+                # analysis_state 带 dir：视图只呈现该目录自己的曲目；分析范围仍保留任务真实范围（含子目录=True）
                 sc = self.jget("/api/preference/analysis_state", params={"job": job2, "dir": child_ref})
                 scpaths = [r.get("path") or "" for b in ("liked", "disliked", "uncertain") for r in (sc.get(b) or [])]
                 self.require(sc.get("ok") is True and sc.get("scopeDir") == child_ref and
-                             sc.get("includeSubdirs") is False and
+                             sc.get("includeSubdirs") is True and sc.get("viewScoped") is True and
+                             sc.get("inheritedFrom") == ref and
                              int((sc.get("counts") or {}).get("total") or 0) == 1 and
                              len(scpaths) == 1 and scpaths[0].endswith("C.wav"),
                              f"analysis_state scope_dir should filter to child tracks: {sc.get('counts')} {scpaths}")
+                # 同一含子目录任务查看父目录自己的视图：运行中/完成后都只显示父目录直接文件（2 首），不含子目录曲目
+                sr = self.jget("/api/preference/analysis_state", params={"job": job2, "dir": ref})
+                srpaths = [r.get("path") or "" for b in ("liked", "disliked", "uncertain") for r in (sr.get(b) or [])]
+                self.require(sr.get("ok") is True and sr.get("scopeDir") == ref and
+                             sr.get("includeSubdirs") is True and sr.get("viewScoped") is True and
+                             sr.get("inheritedFrom") in (None, "") and
+                             int((sr.get("jobTotal") or 0)) == 3 and int((sr.get("jobDone") or 0)) == 3 and
+                             int((sr.get("counts") or {}).get("total") or 0) == 2 and
+                             len(srpaths) == 2 and all(not p.endswith("C.wav") for p in srpaths),
+                             f"analysis_state root scope should show only direct files with job progress: {sr.get('counts')} {srpaths} job={sr.get('jobDone')}/{sr.get('jobTotal')}")
                 return "folder_status + dedup + parent→child status/result inheritance"
             finally:
                 shutil.rmtree(work, ignore_errors=True)
@@ -1509,6 +1520,13 @@ class ApiRegression:
             start = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": False})
             self.require(start.get("ok") is True and start.get("job"), f"stop test start: {start}")
             job = start["job"]
+            # 先等至少完成 1 首再请求停止，避免首曲未完成就收到停止信号导致 partial=0 的时序抖动
+            warm = time.time() + 20
+            while time.time() < warm:
+                wst = self.jget("/api/preference/analysis_state", params={"job": job})
+                if int(wst.get("done") or 0) > 0 or not wst.get("running"):
+                    break
+                time.sleep(0.05)
             stop = self.jpost("/api/preference/analysis_stop", {"job": job})
             self.require(stop.get("ok") is True and stop.get("stopped") is True,
                          f"analysis stop request failed: {stop}")

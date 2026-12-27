@@ -2560,6 +2560,12 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                         timeout=10000) as ari:
                     page.click("#browse-pref-run")
                 self.require(ari.value.status == 200, f"inline analyze HTTP {ari.value.status}: {ari.value.text()[:200]}")
+                try:
+                    req_body = json.loads(ari.value.request.post_data or "{}")
+                except Exception:
+                    req_body = {}
+                self.require(req_body.get("includeSubdirs") is True,
+                             f"inline analyze from a folder must default to include subdirs: {req_body}")
                 page.wait_for_function("""() => {
                   const m = document.getElementById('browse-pref-meta').textContent || '';
                   const s = document.getElementById('browse-pref-status').textContent || '';
@@ -2570,6 +2576,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                   const rows = sel => [...document.querySelectorAll(sel)];
                   const all = rows('#browse-pref-view .pref-result-row');
                   return {
+                    meta: document.getElementById('browse-pref-meta').textContent || '',
                     likedRows: rows('#bpv-liked-list .pref-result-row').length,
                     dislikedRows: rows('#bpv-disliked-list .pref-result-row').length,
                     uncertainRows: rows('#bpv-uncertain-list .pref-result-row').length,
@@ -2594,8 +2601,23 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(all(n >= 1 for n in res["rowTagCounts"]),
                              f"result rows should show natural-language style tags: {res['rowTagCounts']}")
                 self.require(not res["hasBpm"], "analysis view must not show BPM")
+                self.require("视图：仅当前目录" in res["meta"] and "不含子目录" in res["meta"] and
+                             "分析范围：含子目录" in res["meta"],
+                             f"analysis view meta should separate view scope and analysis scope: {res['meta']}")
                 self.require(all(h in ("350px", "350.0px") for h in res["listMaxH"]) and 65 <= res["rowH"] <= 74,
                              f"inline lists should stay 5 rows high: {res['listMaxH']} rowH={res['rowH']}")
+                # 含子目录分析应让子文件夹直接继承结果（含自己的 1 首曲目），而不是漏算子目录
+                nested_cache = page.evaluate("""async (dir) => {
+                  const r = await fetch('/api/preference/analysis_cache?dir=' + encodeURIComponent(dir) + '&includeSubdirs=0');
+                  return r.json();
+                }""", "local:" + str(nested_dir))
+                nst = nested_cache.get("state") or {}
+                nrows = [r for b in ("liked", "disliked", "uncertain") for r in (nst.get(b) or [])]
+                self.require(nested_cache.get("hit") is True and nst.get("inheritedName") == "Pref Folder" and
+                             nst.get("cached") is True and len(nrows) == 1 and
+                             int((nst.get("counts") or {}).get("total") or 0) == 1 and
+                             int((nst.get("counts") or {}).get("pending") or 0) == 0,
+                             f"subfolder should inherit parent incl-subdir analysis result: hit={nested_cache.get('hit')} counts={nst.get('counts')} name={nst.get('inheritedName')} rows={len(nrows)}")
 
                 # 4) 顶部风格标签按钮筛选 + 取消筛选
                 real_btn = next(b for b in res["tagButtons"] if b.get("tag"))
