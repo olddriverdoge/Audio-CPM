@@ -3896,6 +3896,46 @@ class PreferenceStore:
                 "error": "", "updatedAt": r["updated_at"], "source": "cache",
             })
             seen[(p, inc)] = len(tasks) - 1
+        # 合并正在运行的「立即分析」任务（内存 _jobs，offlineTaskId 为空）：
+        # 离线任务已由 offline_tasks 覆盖，这里只补立即分析；running/stopping 覆盖同目录的缓存记录。
+        try:
+            with self._lock:
+                live = [dict(j) for j in self._jobs.values()
+                        if isinstance(j, dict) and not j.get("offlineTaskId")
+                        and str(j.get("status") or "") in ("running", "stopped", "error", "done")]
+        except Exception:
+            live = []
+        for j in live:
+            p = _norm_local_dir(j.get("dir"))
+            inc = bool(j.get("includeSubdirs"))
+            if not p:
+                continue
+            st = str(j.get("status") or "")
+            if st == "superseded":
+                continue
+            status = {"running": "running", "stopped": "stopped", "error": "failed", "done": "done"}.get(st, "running")
+            stopping = bool(j.get("stopRequested")) and st == "running"
+            mid = int(j.get("modelId") or 0)
+            stale = bool(active_id and mid and mid != active_id)
+            item = {
+                "key": p, "dir": local_uri(p), "name": os.path.basename(p) or p,
+                "includeSubdirs": inc, "status": status, "jobId": str(j.get("job") or ""),
+                "taskId": 0, "stopping": stopping,
+                "done": int(j.get("done") or 0), "total": int(j.get("total") or 0),
+                "current": j.get("current") or "", "modelVersion": j.get("modelVersion") or "",
+                "stale": stale, "error": j.get("error") or "",
+                "updatedAt": float(j.get("startedAt") or 0), "source": "job",
+            }
+            key = (p, inc)
+            if status in ("running",) or stopping:
+                if key in seen:
+                    tasks[seen[key]] = item
+                else:
+                    seen[key] = len(tasks)
+                    tasks.append(item)
+            elif key not in seen:
+                seen[key] = len(tasks)
+                tasks.append(item)
         order = {"running": 0, "queued": 1, "stopped": 2, "failed": 3, "done": 4}
         tasks.sort(key=lambda t: (order.get(t["status"], 9), -float(t.get("updatedAt") or 0)))
         counts = {s: 0 for s in ("queued", "running", "stopped", "failed", "done")}

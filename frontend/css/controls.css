@@ -55,3 +55,21 @@
   .pb-crumbs .crumb:last-child{color:var(--text);max-width:42vw;overflow:hidden;
     text-overflow:ellipsis;white-space:nowrap}
   .pb-crumbs .crumb-sep{flex:none;color:var(--muted);font-size:10px;opacity:.7}
+
+/* ================= 统一基础组件（docs/UI-DESIGN.md 第 4 节） ================= */
+/* 进度条 ac-progress：确定性 + 不确定（indeterminate）两种 */
+.ac-progress{position:relative;height:6px;border-radius:3px;background:rgba(255,255,255,.08);
+  overflow:hidden;flex:1 1 auto;min-width:40px}
+.ac-progress i{display:block;height:100%;background:var(--accent);border-radius:3px;transition:width .25s ease}
+.ac-progress-ind i{position:absolute;top:0;bottom:0;width:42%;background:var(--accent);
+  animation:ac-progress-ind 1.2s ease-in-out infinite}
+@keyframes ac-progress-ind{0%{left:-42%}100%{left:100%}}
+
+/* 内嵌喜好分析视图：进度条 + 文字 */
+.bpv-progress{display:flex;align-items:center;gap:8px;margin:2px 2px 0}
+.bpv-progress-text{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* 任务中心行内进度条 */
+.pref-tc-row .ac-progress{margin-top:3px;max-width:220px}
+.pref-tc-row .pref-tc-count{flex:0 0 auto;font-size:10.5px;color:var(--muted);
+  font-variant-numeric:tabular-nums;white-space:nowrap}

@@ -712,10 +712,7 @@ const PrefUI = (() => {
     if (meta) {
       let txt = '视图：仅当前目录（不含子目录） · 分析范围：' + (bprefInclude ? '含子目录' : '仅当前目录');
       if (inherited) txt += ' · 来自上层目录「' + inheritedName + '」的含子目录分析';
-      if (running) {
-        txt += ' · ' + (stopping ? '正在停止' : '正在分析') + ' ' + (d.done || 0) + '/' + (d.total || 0) + ' 首';
-        if (Number(d.jobTotal) > total) txt += '（含子目录任务 ' + (d.jobDone || 0) + '/' + d.jobTotal + ' 首）';
-      }
+      if (running) txt += ' · ' + (stopping ? '正在停止' : '正在分析');
       else if (stopped) txt += ' · 已停止 · 已分析 ' + (d.done || analyzed) + '/' + total + ' 首' + (pending > 0 ? ' · 待分析 ' + pending + ' 首' : '');
       else if (d.status === 'error') txt += ' · 分析失败';
       else if (cached) {
@@ -726,14 +723,34 @@ const PrefUI = (() => {
       }
       meta.textContent = txt;
     }
+    // 进度条：整任务进度（含子目录任务）只在这里出现一次；本目录进度在状态行单独显示
+    const prog = document.getElementById('browse-pref-progress');
+    if (prog) {
+      if (running) {
+        const jobDone = Number(d.jobDone != null ? d.jobDone : d.done) || 0;
+        const jobTotal = Number(d.jobTotal != null ? d.jobTotal : d.total) || 0;
+        let bar = '';
+        let note = '';
+        if (jobTotal > 0) {
+          const pct = Math.max(0, Math.min(100, Math.round(jobDone / jobTotal * 100)));
+          bar = '<div class="ac-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + jobTotal +
+                '" aria-valuenow="' + jobDone + '"><i style="width:' + pct + '%"></i></div>';
+          note = '<span class="bpv-progress-text">' + jobDone + ' / ' + jobTotal + ' 首</span>';
+        } else {
+          bar = '<div class="ac-progress ac-progress-ind"><i></i></div>';
+        }
+        prog.innerHTML = bar + note;
+        prog.classList.remove('hidden');
+      } else {
+        prog.classList.add('hidden');
+      }
+    }
     if (running) {
-      const srcNote = inherited ? '（继承上层目录「' + inheritedName + '」的含子目录任务，这里只显示本文件夹的曲目）'
-        : (d.includeSubdirs !== false ? '（含子目录任务，这里只显示当前文件夹的曲目）' : '');
-      const jobNote = (Number(d.jobTotal) > total)
-        ? '；整个含子目录任务进度 ' + (d.jobDone || 0) + '/' + d.jobTotal + ' 首' : '';
+      const scopeNote = (d.includeSubdirs !== false && Number(d.jobTotal) > total)
+        ? ' · 含子目录任务，这里只显示当前文件夹的曲目' : '';
       bprefSetStatus(stopping ? '正在停止：处理完当前曲目后停下并保留已分析进度…' :
-        ('正在分析' + (d.current ? '：' + d.current : '…') +
-        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）' + srcNote + '；结果会按含子目录的这个文件夹保存' + jobNote + '。'));
+        ('本目录 ' + (d.done || 0) + '/' + (d.total || 0) + ' 首' +
+        (d.current ? ' · 正在分析 ' + d.current : ' · 正在分析…') + scopeNote));
     } else if (stopped) {
       bprefSetStatus('已停止：已分析 ' + (d.done || analyzed) + '/' + total +
         ' 首，进度已保留；点「继续」接着分析，已分析完的曲目不会重复计算。', 'warn');
@@ -1097,29 +1114,43 @@ const PrefUI = (() => {
     done: {chip: '已完成', cls: 'done'},
   };
 
+  function tcProgressBar(t) {
+    const done = Number(t.done || 0);
+    const total = Number(t.total || 0);
+    if (total <= 0) return '<div class="ac-progress ac-progress-ind"><i></i></div>';
+    const pct = Math.max(0, Math.min(100, Math.round(done / total * 100)));
+    return '<div class="ac-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + total +
+      '" aria-valuenow="' + done + '"><i style="width:' + pct + '%"></i></div>';
+  }
+
   function taskRowHtml(t) {
     const p = plain(t.dir || t.path || '');
     const st = t.status || 'queued';
+    const stopping = !!t.stopping;
     const info = TASK_STATUS[st] || {chip: st, cls: 'queued'};
+    const jobId = String(t.jobId || '');
+    const taskId = Number(t.taskId || 0);
     const sub = [];
     sub.push(t.includeSubdirs === false ? '仅当前目录' : '含子目录');
     if (st === 'queued') sub.push('等待：充电且电量>80%');
-    else if (st === 'running') sub.push('进度 ' + (t.done || 0) + '/' + (t.total || 0));
-    else if (st === 'stopped') sub.push('已分析 ' + (t.done || 0) + '/' + (t.total || 0) + ' 首 · 可继续');
+    else if (st === 'running') sub.push(stopping ? '正在停止…' : (t.current ? ('正在分析 ' + t.current) : '正在分析'));
+    else if (st === 'stopped') sub.push('已停止 · 已分析 ' + (t.done || 0) + '/' + (t.total || 0) + ' 首 · 可继续');
     else if (st === 'failed') sub.push(t.error ? ('失败：' + t.error) : '失败');
     else if (st === 'done') sub.push('已分析 ' + (t.total || t.done || 0) + ' 首');
     if (t.stale) sub.push('旧模型');
     if (t.modelVersion) sub.push('模型 ' + t.modelVersion);
     sub.push('更新 ' + fmtClock(t.updatedAt || t.createdAt));
     const actions = [];
-    if (st === 'running' && t.taskId) {
-      actions.push('<button type="button" class="small" data-tc-stop="' + t.taskId + '">停止</button>');
+    if (st === 'running') {
+      if (jobId) actions.push('<button type="button" class="small" data-tc-stop-job="' + esc(jobId) + '" data-tc-dir="' + esc(p) + '">停止</button>');
+      else if (taskId) actions.push('<button type="button" class="small" data-tc-stop="' + taskId + '">停止</button>');
     }
-    if ((st === 'queued' || st === 'stopped' || st === 'failed') && t.taskId) {
-      actions.push('<button type="button" class="small" data-tc-remove="' + t.taskId + '">移除</button>');
+    if ((st === 'queued' || st === 'stopped' || st === 'failed') && taskId) {
+      actions.push('<button type="button" class="small" data-tc-remove="' + taskId + '">移除</button>');
     }
-    if ((st === 'stopped' || st === 'failed') && t.taskId) {
-      actions.push('<button type="button" class="small" data-tc-resume="' + t.taskId + '">继续</button>');
+    if (st === 'stopped' || st === 'failed') {
+      if (jobId) actions.push('<button type="button" class="small" data-tc-resume-job="' + esc(jobId) + '" data-tc-dir="' + esc(p) + '">继续</button>');
+      else if (taskId) actions.push('<button type="button" class="small" data-tc-resume="' + taskId + '">继续</button>');
     }
     if (st === 'done' || (st === 'stopped' && t.done > 0)) {
       actions.push('<button type="button" class="small" data-tc-view="' + esc(p) + '" data-tc-include="' + (t.includeSubdirs === false ? '0' : '1') + '">查看</button>');
@@ -1127,10 +1158,14 @@ const PrefUI = (() => {
     if (st === 'done' || st === 'stopped' || st === 'failed' || t.stale) {
       actions.push('<button type="button" class="small" data-tc-reanalyze="' + esc(p) + '" data-tc-include="' + (t.includeSubdirs === false ? '0' : '1') + '">重新分析</button>');
     }
+    const prog = (st === 'running') ? tcProgressBar(t) : '';
+    const countNote = (st === 'running' && Number(t.total || 0) > 0)
+      ? '<span class="pref-tc-count">' + (t.done || 0) + ' / ' + (t.total || 0) + '</span>' : '';
     return '<div class="pref-tc-row" data-tc-status="' + esc(st) + '">' +
-      '<span class="pref-tc-chip ' + esc(info.cls) + '">' + esc(info.chip) + '</span>' +
+      '<span class="pref-tc-chip ' + esc(info.cls) + '">' + esc(stopping ? '停止中' : info.chip) + '</span>' +
       '<div class="pref-tc-main"><span class="pref-tc-path" title="' + esc(p) + '">' + esc(baseName(p)) + '</span>' +
-      '<span class="pref-tc-sub" title="' + esc(sub.join(' · ')) + '">' + esc(sub.join(' · ')) + '</span></div>' +
+      '<span class="pref-tc-sub" title="' + esc(sub.join(' · ')) + '">' + esc(sub.join(' · ')) + '</span>' +
+      prog + '</div>' + countNote +
       '<span class="pref-tc-actions">' + actions.join('') + '</span></div>';
   }
 
@@ -1227,6 +1262,28 @@ const PrefUI = (() => {
       Utils.toast(r.message || '已恢复排队');
     } catch (e) {
       Utils.toast('继续离线任务失败：' + (e.message || String(e)), 'err');
+    }
+  }
+
+  async function stopJobTask(jobId) {
+    try {
+      const r = await Api.prefAnalysisStop({job: jobId});
+      if (!r || !r.ok) throw new Error((r && r.error) || '停止失败');
+      Utils.toast(r.message || '正在停止：处理完当前曲目后停下并保留进度');
+      loadTaskCenter();
+    } catch (e) {
+      Utils.toast('停止分析任务失败：' + (e.message || String(e)), 'err');
+    }
+  }
+
+  async function resumeJobTask(jobId) {
+    try {
+      const r = await Api.prefAnalysisResume({job: jobId});
+      if (!r || !r.ok) throw new Error((r && r.error) || '继续失败');
+      Utils.toast(r.message || '已从上次停止的位置继续分析');
+      loadTaskCenter();
+    } catch (e) {
+      Utils.toast('继续分析任务失败：' + (e.message || String(e)), 'err');
     }
   }
 
@@ -1432,6 +1489,18 @@ const PrefUI = (() => {
       if (rs) {
         e.preventDefault(); e.stopPropagation();
         resumeOfflineTask(Number(rs.dataset.tcResume));
+        return;
+      }
+      const sj = e.target.closest('[data-tc-stop-job]');
+      if (sj) {
+        e.preventDefault(); e.stopPropagation();
+        stopJobTask(sj.dataset.tcStopJob);
+        return;
+      }
+      const rj = e.target.closest('[data-tc-resume-job]');
+      if (rj) {
+        e.preventDefault(); e.stopPropagation();
+        resumeJobTask(rj.dataset.tcResumeJob);
         return;
       }
     });

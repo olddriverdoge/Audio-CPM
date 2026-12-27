@@ -1579,6 +1579,49 @@ class ApiRegression:
 
         self.check("running folder analysis can stop with partial progress and resume", stop_and_resume_folder_analysis)
 
+        def task_center_sees_running_job():
+            base = Path(self.local_path(fx["pref_dir"])).parent
+            ref, work = _make_wav_folder(base, "Task Center Running Job", 30, 1.6)
+            try:
+                start = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": True})
+                self.require(start.get("ok") is True and start.get("job"), f"running job start failed: {start}")
+                job = start["job"]
+                deadline = time.time() + 12
+                row = None
+                tc = {}
+                while time.time() < deadline:
+                    tc = self.jget("/api/preference/analysis_tasks")
+                    for t in (tc.get("tasks") or []):
+                        if t.get("jobId") == job and t.get("source") == "job":
+                            row = t
+                            break
+                    if row:
+                        break
+                    time.sleep(0.05)
+                self.require(row is not None and row.get("status") == "running",
+                             f"task center should list running immediate job: job={job} row={row} tasks={(tc.get('tasks') or [])[:3]}")
+                self.require(row.get("includeSubdirs") is True and int(row.get("total") or 0) == 30 and
+                             row.get("taskId") == 0 and row.get("jobId") == job,
+                             f"running job fields invalid: {row}")
+                counts = tc.get("counts") or {}
+                self.require(int(counts.get("running") or 0) >= 1, f"running count missing: {counts}")
+                stop = self.jpost("/api/preference/analysis_stop", {"job": job})
+                self.require(stop.get("ok") is True, f"stop running job via task center failed: {stop}")
+                deadline = time.time() + 45
+                st = {}
+                while time.time() < deadline:
+                    st = self.jget("/api/preference/analysis_state", params={"job": job})
+                    if not st.get("running"):
+                        break
+                    time.sleep(0.1)
+                self.require(st.get("ok") and st.get("status") == "stopped",
+                             f"running job did not stop cleanly: {st}")
+                return "task center merges running immediate-analysis job (source=job, jobId) and stops it"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("task center lists running immediate analysis job", task_center_sees_running_job)
+
         def offline_task_stop_and_resume():
             base = Path(self.local_path(fx["pref_dir"])).parent
             ref, work = _make_wav_folder(base, "Offline Stop Folder", 24, 1.6)

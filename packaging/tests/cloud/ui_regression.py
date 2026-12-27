@@ -2977,6 +2977,69 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
 
         self.check("preference: inline analysis can stop and resume from the UI", analysis_stop_resume_ui)
 
+        def task_center_running_job_ui():
+            base = Path(fx["pref_dir"].replace("local:", "")).parent
+            work = base / "Task Center Running UI"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * 1.6)
+            try:
+                for i in range(30):
+                    freq = 220 + i * 71
+                    with wave.open(str(work / f"Run {i + 1:02d}.wav"), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(rate)
+                        w.writeframes(b"".join(struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * k / rate))) for k in range(n)))
+                ref = "local:" + str(work)
+                page.evaluate("App.openModule('browse')")
+                page.evaluate("(p) => App.browse(p)", ref)
+                page.wait_for_function("() => App.path && App.path.indexOf('Task Center Running UI') >= 0", timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 30", timeout=10000)
+                page.click("#browse-seg-pref")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
+                with page.expect_response(lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST", timeout=10000) as ari:
+                    page.click("#browse-pref-run")
+                self.require(ari.value.status == 200, f"inline analyze HTTP {ari.value.status}")
+                # 进度条出现 + 本目录进度单独一行，不再重复整任务数字
+                page.wait_for_function("() => !document.getElementById('browse-pref-progress').classList.contains('hidden')", timeout=6000)
+                page.wait_for_function("() => (document.getElementById('browse-pref-status').textContent || '').indexOf('本目录') >= 0", timeout=6000)
+                running_view = page.evaluate("""() => ({
+                  progressHidden: document.getElementById('browse-pref-progress').classList.contains('hidden'),
+                  progressText: document.getElementById('browse-pref-progress').innerText || '',
+                  meta: document.getElementById('browse-pref-meta').textContent || '',
+                  status: document.getElementById('browse-pref-status').textContent || ''
+                })""")
+                self.require(not running_view["progressHidden"] and "/" in running_view["progressText"],
+                             f"inline running progress bar missing: {running_view}")
+                self.require("本目录" in running_view["status"] and "/" in running_view["status"],
+                             f"inline running status should show current-dir progress: {running_view['status']}")
+                self.require("正在分析" in running_view["meta"] and "首" not in running_view["meta"],
+                             f"running meta should not repeat progress numbers: {running_view['meta']}")
+                # 任务中心可见 running 任务（进度条 + 按 job 停止）
+                page.evaluate("App.openModule('analysis')")
+                page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+                page.wait_for_function("""() => [...document.querySelectorAll('#pref-tc-list .pref-tc-row')]
+                  .some(r => r.dataset.tcStatus === 'running' && r.querySelector('[data-tc-stop-job]'))""", timeout=8000)
+                running_row = page.evaluate("""() => {
+                  const r = [...document.querySelectorAll('#pref-tc-list .pref-tc-row')]
+                    .find(x => x.dataset.tcStatus === 'running' && x.querySelector('[data-tc-stop-job]'));
+                  return r ? {bar: !!r.querySelector('.ac-progress'), stop: !!r.querySelector('[data-tc-stop-job]')} : null;
+                }""")
+                self.require(running_row and running_row["bar"] and running_row["stop"],
+                             f"task center running row should have progress bar and job stop: {running_row}")
+                with page.expect_response(lambda r: "/api/preference/analysis_stop" in r.url and r.request.method == "POST", timeout=8000):
+                    page.locator('#pref-tc-list [data-tc-stop-job]').first.click()
+                page.wait_for_function("""() => [...document.querySelectorAll('#pref-tc-list .pref-tc-row')]
+                  .some(r => r.dataset.tcStatus === 'stopped') || [...document.querySelectorAll('#pref-tc-list .pref-tc-row')].length === 0""", timeout=30000)
+                return "inline progress bar without duplicate numbers; task center lists running job and stops it"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("preference: running job visible in task center + inline progress bar", task_center_running_job_ui)
+
 
     def test_space_ui(self):
         page = self.page
