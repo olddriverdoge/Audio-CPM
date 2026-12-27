@@ -7,6 +7,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Tuple
 
+from . import cache_policy
 from .config import (CACHE_DIR, COVER_CACHE_DIR, DATA_DIR, WAVE_CACHE_DIR)
 
 LIB_DB = os.path.join(DATA_DIR, "ac2_library.db")
@@ -193,6 +194,10 @@ def overview() -> Dict[str, Any]:
         _cache_entry("update_cache", "更新检查缓存", "最近一次版本检查结果",
                      "ac2_update_cache.json", UPDATE_CACHE, "update_cache", "下次检查更新会重新获取"),
     ]
+    _policy_key = {"cache_covers": "covers", "cache_wave": "wave",
+                   "cache_aiff": "aiff", "cache_coverfx": "coverfx"}
+    for _c in caches:
+        _c["policy"] = cache_policy.describe(_policy_key.get(_c["id"], ""))
 
     model_bytes = sum(int(m.get("bytes") or 0) for m in models)
     pref_rows = {
@@ -418,6 +423,39 @@ def clean(action: str, model_id: int = 0) -> Dict[str, Any]:
     return {"ok": True, "action": action, "message": msg,
             "freedBytes": actual_freed, "estimatedBytes": freed,
             "overview": overview()}
+
+
+def prune_all() -> Dict[str, Any]:
+    """立即按 TTL 与容量上限整理各类缓存（等价于启动时的自动整理）。"""
+    before_total, _ = _fmt_sizes(DATA_DIR)
+    res = cache_policy.maintain_all(force=True)
+    after_total, _ = _fmt_sizes(DATA_DIR)
+    removed = 0
+    freed = 0
+    for item in (res.get("results") or {}).values():
+        try:
+            removed += int(item.get("removed") or 0)
+            freed += int(item.get("freedBytes") or 0)
+        except Exception:
+            pass
+    actual = max(0, before_total - after_total)
+    msg = "已按策略整理缓存" + ("，删除 %d 个文件" % removed if removed else "，无需清理")
+    if actual:
+        msg += "，释放 %s" % _fmt_bytes(actual)
+    return {"ok": True, "message": msg, "removed": removed,
+            "freedBytes": actual, "estimatedBytes": freed,
+            "results": res.get("results") or {}, "overview": overview()}
+
+
+def _fmt_bytes(n: int) -> str:
+    n = float(max(0, n or 0))
+    if n < 1024:
+        return "%d B" % n
+    if n < 1024 * 1024:
+        return "%.1f KB" % (n / 1024)
+    if n < 1024 * 1024 * 1024:
+        return "%.1f MB" % (n / (1024 * 1024))
+    return "%.2f GB" % (n / (1024 * 1024 * 1024))
 
 
 def vacuum_db(which: str = "all") -> Dict[str, Any]:

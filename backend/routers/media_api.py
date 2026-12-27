@@ -15,7 +15,7 @@ from starlette.responses import FileResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ..config import COVER_CACHE_DIR, MEDIA_EXTS, PUBLIC_PREFIXES
-from .. import ffbin
+from .. import cache_policy, ffbin
 from ..ffmpeg import execute
 from ..meta import cover_bytes, cover_from_fileobj, probe_file_detail
 from ..simple import J, body, qs
@@ -217,6 +217,7 @@ def api_thumb(request: Request):
     h = hashlib.md5(f"{path}|{mt}|{fsz}|{size}".encode('utf-8')).hexdigest()
     temp = os.path.join(COVER_CACHE_DIR, f"{h}.jpg")
     if os.path.exists(temp):
+        cache_policy.touch(temp)
         return FileResponse(temp, media_type="image/jpeg")
     try:
         os.makedirs(COVER_CACHE_DIR, exist_ok=True)
@@ -228,6 +229,7 @@ def api_thumb(request: Request):
                '-vf', f'scale={size}:-1', '-frames:v', '1', '-f', 'image2', temp)
         ok, err = execute(cmd, timeout=20)
         if ok and os.path.exists(temp):
+            cache_policy.maintain("covers", protect=temp)
             return FileResponse(temp, media_type="image/jpeg")
         logger.warning("thumb: ffmpeg 失败，回退 mutagen 原图: %s", (err or '')[-200:])
     else:
@@ -246,9 +248,12 @@ def api_thumb(request: Request):
             with open(tmp, 'wb') as f:
                 f.write(data)
             os.replace(tmp, raw_path)
+            cache_policy.maintain("covers", protect=raw_path)
         except Exception as e:
             logger.warning("thumb: 缓存写入失败 %s: %s", raw_path, e)
             return Response(content=data, media_type=mime or 'image/jpeg')
+    else:
+        cache_policy.touch(raw_path)
     return FileResponse(raw_path, media_type=mime or 'image/jpeg')
 
 
@@ -291,8 +296,11 @@ def api_cover(request: Request):
                 with open(tmp, 'wb') as f:
                     f.write(data)
                 os.replace(tmp, temp)
+                cache_policy.maintain("covers", protect=temp)
             except Exception:
                 raise HTTPException(500, "cache write failed")
+        else:
+            cache_policy.touch(temp)
         return FileResponse(temp, media_type=mime or 'image/jpeg')
     raise HTTPException(404, "no cover")
 

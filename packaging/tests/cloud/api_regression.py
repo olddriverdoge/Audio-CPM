@@ -985,6 +985,19 @@ class ApiRegression:
             ids = {c.get("id") for c in caches}
             for need in ("cache_covers", "cache_wave", "cache_coverfx", "cache_aiff", "log", "update_cache"):
                 self.require(need in ids, f"cache category missing: {need}")
+            by_id = {c.get("id"): c for c in caches}
+            self.require("3 天" in (by_id["cache_covers"].get("policy") or "") and
+                         "150 MB" in (by_id["cache_covers"].get("policy") or ""),
+                         f"cover cache policy missing: {by_id['cache_covers']}")
+            self.require("3 天" in (by_id["cache_aiff"].get("policy") or "") and
+                         "150 MB" in (by_id["cache_aiff"].get("policy") or ""),
+                         f"aiff cache policy missing: {by_id['cache_aiff']}")
+            self.require("14 天" in (by_id["cache_coverfx"].get("policy") or "") and
+                         "150 MB" in (by_id["cache_coverfx"].get("policy") or ""),
+                         f"coverfx cache policy missing: {by_id['cache_coverfx']}")
+            self.require("14 天" in (by_id["cache_wave"].get("policy") or "") and
+                         "30 MB" in (by_id["cache_wave"].get("policy") or ""),
+                         f"wave cache policy missing: {by_id['cache_wave']}")
             pref = next((d for d in dbs if d.get("id") == "preference"), {})
             tables = {t.get("id"): t for t in (pref.get("tables") or [])}
             for prot in ("feedback_events", "dislike_archive"):
@@ -1029,6 +1042,62 @@ class ApiRegression:
             return "pref_analysis_cache clean + old model cleanup + vacuum; sealed labels untouched"
 
         self.check("space fine cleanup preserves stars and sealed dislikes", fine_clean_and_vacuum)
+
+
+        def cache_policy_ttl_and_cap():
+            import os as _os
+            from pathlib import Path as _Path
+            ov = self.jget("/api/space/overview")
+            data_dir = _Path(ov["dataDir"])
+            covers = data_dir / "cache" / "covers"
+            aiff = data_dir / "cache" / "aiff"
+            covers.mkdir(parents=True, exist_ok=True)
+            aiff.mkdir(parents=True, exist_ok=True)
+            # 清掉前面浏览测试留下的小封面缓存，确保容量断言可确定
+            for f in covers.iterdir():
+                if f.is_file():
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            now = time.time()
+            old_cover = covers / "old-ttl.jpg"
+            old_cover.write_bytes(b"old")
+            _os.utime(old_cover, (now - 4 * 86400, now - 4 * 86400))
+            lru = [covers / "lru-a.jpg", covers / "lru-b.jpg", covers / "lru-c.jpg"]
+            ages = [2 * 86400, 86400, 0]
+            try:
+                for f, age in zip(lru, ages):
+                    with open(f, "wb") as fh:
+                        fh.truncate(60 * 1024 * 1024)  # 稀疏文件：只占逻辑大小
+                    _os.utime(f, (now - age, now - age))
+                old_aif = aiff / "old-ttl.wav"
+                recent_aif = aiff / "recent.wav"
+                old_aif.write_bytes(b"old")
+                recent_aif.write_bytes(b"new")
+                _os.utime(old_aif, (now - 4 * 86400, now - 4 * 86400))
+                d = self.jpost("/api/space/prune", {})
+                self.require(d.get("ok") is True and d.get("overview", {}).get("ok") is True,
+                             f"prune failed: {d}")
+                self.require(not old_cover.exists(), f"cover older than 3 days not removed: {d}")
+                self.require(not old_aif.exists(), f"aiff older than 3 days not removed: {d}")
+                self.require(recent_aif.exists(), "recent aiff should remain")
+                self.require(not lru[0].exists(), f"LRU oldest cover not evicted over cap: {d}")
+                self.require(lru[1].exists() and lru[2].exists(), "recent covers should remain")
+                cc = next((c for c in d["overview"]["caches"] if c["id"] == "cache_covers"), {})
+                self.require(int(cc.get("bytes") or 0) <= 150 * 1024 * 1024,
+                             f"cover cache over 150MB cap after prune: {cc}")
+                self.require("covers" in (d.get("results") or {}) and
+                             "coverfx" in (d.get("results") or {}), "prune results missing groups")
+                return "cover/aiff TTL 3d, 150MB LRU eviction, prune endpoint"
+            finally:
+                for f in [old_cover, old_aif, recent_aif] + lru:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+
+        self.check("cache policy TTL + size cap + prune endpoint", cache_policy_ttl_and_cap)
 
     def run(self):
         self.test_static_and_capabilities()

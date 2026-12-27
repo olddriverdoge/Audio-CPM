@@ -2,11 +2,13 @@
 """命令行入口（Termux / PC / app 壳共用，参数优先于环境变量）。"""
 import argparse
 import os
+import threading
 import time
 
 import uvicorn
 
 from .app import app
+from . import cache_policy
 from .config import COVER_CACHE_DIR, TASK_PRESETS_FILE, DATA_DIR
 from . import ffbin
 from .jobs import load_tasks
@@ -35,6 +37,11 @@ def main():
          % (native_bridge.available(), native_bridge.playback_available()))
     load_tasks()
     _log("cli: tasks loaded")
+    # 启动后在后台按 TTL/上限整理本地缓存，不阻塞首屏
+    try:
+        threading.Thread(target=cache_policy.maintain_all, kwargs={"force": True}, daemon=True).start()
+    except Exception:
+        pass
     print(f"数据目录: {DATA_DIR}")
     print(f"ffmpeg: {ffbin.FFMPEG}")
     print(f"预设配置文件: {TASK_PRESETS_FILE}")

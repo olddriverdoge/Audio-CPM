@@ -133,3 +133,8 @@ routes.append(Route('/api/storage/test', api_test_source, methods=['POST']))
 routes.append(Route('/api/space/overview', api_space_overview))
 routes.append(Route('/api/space/clean', api_space_clean, methods=['POST']))
 routes.append(Route('/api/space/vacuum', api_space_vacuum, methods=['POST']))
+
+async def api_space_prune(request: Request):
+    out = await run_in_threadpool(space.prune_all)
+    return J(out)
+routes.append(Route('/api/space/prune', api_space_prune, methods=['POST']))

@@ -40,7 +40,18 @@ EFFECT_VER = "fx12"          # 渲染参数版本：改参数就换这个，旧�
 PROBE_N = 32                # 统计采样边长（32×32=1024 像素，够看纹理又不慢）
 MIN_PX, MAX_PX = 240, 1440
 DEFAULT_PX = 720
-CACHE_LIMIT_BYTES = 300 * 1024 * 1024
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, "") or default)
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+CACHE_LIMIT_BYTES = _env_int("AC2_COVERFX_LIMIT_MB", 150) * 1024 * 1024
+CACHE_TTL_SECONDS = _env_int("AC2_COVERFX_TTL_DAYS", 14) * 86400
+PRUNE_INTERVAL = 120.0
+_last_prune = 0.0
 LOCK = threading.Lock()
 
 _SCHEMA = """
@@ -366,6 +377,7 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
 
     if not st and probe_err:
         cls = dict(cls, why=cls.get("why", "") + " | probe:" + probe_err)
+    _maybe_prune()
     return {"ok": True, "hash": h, "mode": mode, "params": params,
             "scene": _scene_for(h, subject_p, st),
             "subject": _url_for(h, 'subject.jpg'), "bg": _url_for(h, 'bg.jpg') if ok_bg else '',
@@ -508,24 +520,65 @@ def mark_skip(album: str, skip: bool = True) -> Dict:
     return {"ok": True, "album": album, "skip": bool(skip)}
 
 
-def prune(limit_bytes: int = CACHE_LIMIT_BYTES) -> Dict:
-    """按 last_used 淘汰，直到总字节低于上限。"""
+def _maybe_prune() -> None:
+    try:
+        prune()
+    except Exception:
+        pass
+
+
+def prune(limit_bytes: int = CACHE_LIMIT_BYTES, ttl_seconds: int = None,
+          force: bool = False) -> Dict:
+    """先按未使用时长删除过期项，再按 last_used 淘汰，直到总字节低于上限。"""
+    global _last_prune
+    if ttl_seconds is None:
+        ttl_seconds = CACHE_TTL_SECONDS
+    now = time.time()
     with LOCK:
+        if not force and (now - _last_prune) < PRUNE_INTERVAL:
+            c = _conn()
+            try:
+                total = c.execute("SELECT COALESCE(SUM(bytes),0) FROM cover_fx").fetchone()[0]
+            finally:
+                c.close()
+            return {"ok": True, "skipped": True, "removed": 0, "bytes": int(total or 0)}
+        _last_prune = now
         c = _conn()
         try:
-            total = c.execute("SELECT COALESCE(SUM(bytes),0) FROM cover_fx").fetchone()[0]
-            if total <= limit_bytes:
-                return {"ok": True, "removed": 0, "bytes": total}
-            rows = c.execute("SELECT cover_hash, bytes FROM cover_fx ORDER BY last_used ASC").fetchall()
+            total = int(c.execute("SELECT COALESCE(SUM(bytes),0) FROM cover_fx").fetchone()[0] or 0)
             removed = 0
-            for h, sz in rows:
-                if total <= limit_bytes:
-                    break
-                c.execute("DELETE FROM cover_fx WHERE cover_hash=?", (h,))
-                total -= (sz or 0)
-                removed += 1
-                shutil.rmtree(os.path.join(FX_DIR, h[:2], h), ignore_errors=True)
+            by_ttl = 0
+            freed = 0
+            if ttl_seconds and ttl_seconds > 0:
+                cutoff = now - ttl_seconds
+                rows = c.execute(
+                    "SELECT cover_hash, bytes, COALESCE(NULLIF(last_used,0), created_at, 0) AS used "
+                    "FROM cover_fx").fetchall()
+                for h, sz, used in rows:
+                    if (used or 0) < cutoff:
+                        c.execute("DELETE FROM cover_fx WHERE cover_hash=?", (h,))
+                        total -= int(sz or 0)
+                        freed += int(sz or 0)
+                        removed += 1
+                        by_ttl += 1
+                        shutil.rmtree(os.path.join(FX_DIR, h[:2], h), ignore_errors=True)
+            by_cap = 0
+            if total > limit_bytes:
+                rows = c.execute(
+                    "SELECT cover_hash, bytes FROM cover_fx ORDER BY last_used ASC").fetchall()
+                for h, sz in rows:
+                    if total <= limit_bytes:
+                        break
+                    c.execute("DELETE FROM cover_fx WHERE cover_hash=?", (h,))
+                    total -= int(sz or 0)
+                    freed += int(sz or 0)
+                    removed += 1
+                    by_cap += 1
+                    shutil.rmtree(os.path.join(FX_DIR, h[:2], h), ignore_errors=True)
             c.commit()
-            return {"ok": True, "removed": removed, "bytes": total}
+            return {"ok": True, "removed": removed, "bytes": max(0, total),
+                    "freedBytes": freed, "byTtl": by_ttl, "byCap": by_cap,
+                    "ttlDays": int((ttl_seconds or 0) // 86400),
+                    "capMB": int(limit_bytes // (1024 * 1024))}
         finally:
             c.close()

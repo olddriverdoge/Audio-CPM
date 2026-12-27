@@ -73,7 +73,10 @@
     const box = el('space-caches');
     if (!box) return;
     const list = ov.caches || [];
-    box.innerHTML = list.map(c => {
+    const toolbar = '<div class="space-actions-row" style="margin-bottom:6px">'
+      + '<button type="button" class="space-btn wide" data-space-prune="1">按策略立即整理缓存</button>'
+      + '<span class="space-sec-hint">启动时和访问缓存时也会自动按策略整理</span></div>';
+    box.innerHTML = toolbar + list.map(c => {
       const meta = fmtBytes(c.bytes) + (c.files ? ' · ' + c.files + ' 个文件' : '') + ' · ' + c.path;
       const btn = c.deletable
         ? '<button type="button" class="space-btn" data-space-action="' + esc(c.action) +
@@ -83,6 +86,7 @@
       return '<div class="space-row">'
         + '<div class="space-row-main"><div class="space-row-title">' + esc(c.title) + '</div>'
         + '<div class="space-row-desc">' + esc(c.desc) + '</div>'
+        + (c.policy ? '<div class="space-row-policy">自动策略：' + esc(c.policy) + '</div>' : '')
         + '<div class="space-row-meta">' + esc(meta) + '</div></div>'
         + '<div class="space-row-side"><span class="space-size">' + esc(fmtBytes(c.bytes)) + '</span>' + btn + '</div>'
         + '</div>';
@@ -229,6 +233,27 @@
     }
   }
 
+  async function runPrune(btn) {
+    if (_busy) return;
+    let ok = false;
+    try {
+      ok = window.confirm('按自动策略整理缓存？\n封面/AIF：3 天未使用清理，上限 150 MB；波形：14 天/30 MB；封面动效：14 天/150 MB。\n超过上限时按最久未使用优先淘汰，清理后可按需重新生成。');
+    } catch (_) { ok = false; }
+    if (!ok) return;
+    _busy = true;
+    if (btn) btn.disabled = true;
+    setStatus('正在按策略整理缓存…', '');
+    try {
+      const res = await Api.spacePrune();
+      applyResult(res, '已按策略整理缓存');
+    } catch (e) {
+      setStatus('整理缓存失败：' + ((e && e.message) || e), 'err');
+    } finally {
+      _busy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function runVacuum(dbId, btn) {
     if (_busy) return;
     const title = btn ? (btn.dataset.spaceTitle || '数据库') : '数据库';
@@ -255,6 +280,8 @@
     const body = el('fw-space-body');
     if (body) {
       body.addEventListener('click', e => {
+        const pruneBtn = e.target.closest('[data-space-prune]');
+        if (pruneBtn) { runPrune(pruneBtn); return; }
         const actBtn = e.target.closest('[data-space-action]');
         if (actBtn) { runClean(actBtn.dataset.spaceAction, actBtn); return; }
         const vacBtn = e.target.closest('[data-vacuum]');

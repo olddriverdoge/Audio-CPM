@@ -15,6 +15,7 @@ import re
 import struct
 import threading
 
+from . import cache_policy
 from .config import DATA_DIR
 
 CACHE_DIR = os.path.join(DATA_DIR, 'cache', 'aiff')
@@ -188,12 +189,14 @@ def _ensure_cache(path, info) -> str:
     dst = os.path.join(CACHE_DIR, _cache_key(path, st) + '.wav')
     total = WAV_DATA_OFFSET + info['data_size']
     if os.path.isfile(dst) and os.path.getsize(dst) == total:
+        cache_policy.touch(dst)
         return dst
     tmp = dst + '.part'
     with open(tmp, 'wb') as f:
         f.write(_wav_header(info))
         f.truncate(total)  # 稀疏：未转换区域读作 0，按需回填
     os.replace(tmp, dst)
+    cache_policy.maintain("aiff", protect=dst)
     return dst
 
 

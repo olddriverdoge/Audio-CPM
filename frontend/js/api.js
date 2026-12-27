@@ -88,6 +88,7 @@ const Api = (() => {
     spaceOverview: () => jfetch('/api/space/overview'),
     spaceClean: (action, model_id) => jpost('/api/space/clean', {action, model_id: Number(model_id) || 0}),
     spaceVacuum: (db) => jpost('/api/space/vacuum', {db: db || 'all'}),
+    spacePrune: () => jpost('/api/space/prune', {}),
     prefSemanticDebug: () => jfetch('/api/preference/semantic_debug'),
     prefFeedback: (path, action, rating, source) => jpost('/api/preference/feedback', {path, action, rating: Number(rating) || 0, source: source || ''}),
     prefBatch: (paths, action, rating, source) => jpost('/api/preference/feedback', {paths: paths || [], action, rating: Number(rating) || 0, source: source || 'batch'}),

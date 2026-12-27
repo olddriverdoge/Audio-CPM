@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from . import cache_policy
 from .config import DATA_DIR, WAVE_CACHE_DIR
 from . import ffbin
 
@@ -194,6 +195,7 @@ def compute_wave_peaks(path: str, buckets: int = 160) -> list:
             with open(cache, 'r', encoding='utf-8') as f:
                 peaks = json.load(f)
             if isinstance(peaks, list) and peaks:
+                cache_policy.touch(cache)
                 with _wave_mem_lock:
                     _wave_mem[key] = peaks
                 return peaks
@@ -240,6 +242,7 @@ def compute_wave_peaks(path: str, buckets: int = 160) -> list:
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(peaks, f)
         os.replace(tmp, cache)
+        cache_policy.maintain("wave", protect=cache)
     except Exception:
         pass
     return peaks

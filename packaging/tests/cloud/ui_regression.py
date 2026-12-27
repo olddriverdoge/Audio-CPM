@@ -2601,6 +2601,11 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             legend = page.inner_text("#space-legend")
             self.require("封面缓存" in legend or "曲库数据库" in legend or "喜好数据库" in legend,
                          f"space legend missing: {legend}")
+            caches_text = page.inner_text("#space-caches")
+            self.require("自动策略" in caches_text and "3 天" in caches_text and "150 MB" in caches_text,
+                         f"cache policy text missing: {caches_text[:200]}")
+            self.require(page.locator("[data-space-prune]").count() == 1,
+                         "prune policy button missing")
             dbs_text = page.inner_text("#space-dbs")
             for need in ("曲库索引数据库", "个人喜好数据库", "不喜欢永久封存", "星级评价记录",
                          "YAMNet 语义画像", "声学 embedding", "文件夹分析缓存", "压缩数据库"):
@@ -2631,8 +2636,12 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.click('[data-space-action="pref_analysis_cache"]')
             page.wait_for_timeout(350)
             self.require(not sent, f"cancelled clean still sent request: {sent}")
-            # 确认后执行清理并刷新卡片
+            # 确认后先按策略整理缓存，再执行精细清理并刷新卡片
             page.evaluate("() => { window.confirm = () => true; }")
+            with page.expect_response(lambda r: "/api/space/prune" in r.url and r.request.method == "POST", timeout=8000) as rp:
+                page.click('[data-space-prune]')
+            self.require(rp.value.status == 200, f"space prune HTTP {rp.value.status}")
+            page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('整理缓存') >= 0", timeout=6000)
             with page.expect_response(lambda r: "/api/space/clean" in r.url and r.request.method == "POST", timeout=8000) as ri:
                 page.click('[data-space-action="pref_analysis_cache"]')
             self.require(ri.value.status == 200, f"space clean HTTP {ri.value.status}")
