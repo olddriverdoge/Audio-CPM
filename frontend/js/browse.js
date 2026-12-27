@@ -85,6 +85,7 @@ function createBrowseView(cfg) {
       const allSel = files.length > 0 && shown === files.length;
       html += '<div class="item head">' +
         '<input type="checkbox" class="chk" data-act="selall"' + (allSel ? ' checked' : '') + '>' +
+        '<span class="pref-badge-slot head-slot" aria-hidden="true"></span>' +
         (cols ? cols.headerHtml(st.sorts) : '<span class="name">文件名</span>') +
         '</div>';
     } else if (st.parent && st.parent !== st.path) {
@@ -103,12 +104,13 @@ function createBrowseView(cfg) {
             ? '<input type="checkbox" class="chk dir-chk" data-dir-path="' + esc(d.path) + '"' +
               (dsel ? ' checked' : '') + '>'
             : '<span class="chk" style="visibility:hidden"></span>') +
+          // 分析状态徽标固定在第一列（复选框之后、图标之前）；未分析时徽标为空自动隐藏
+          '<span class="pref-badge-slot"><span class="pref-dir-badge" data-pref-dir-badge-path="' + esc(d.path) + '"></span></span>' +
           '<span class="icon dir-icon"><span class="ph">📁</span>' +
             (isDavPath(d.path) ? '' : '<img data-thumb="' + esc(Api.folderCoverUrl(d.path)) + '" alt="" onerror="ThumbMgr.onError(this)">') +
           '</span>' +
           '<span class="name">' + esc(d.name) + '</span>' +
           '<span class="mtime">' + Utils.fmtTime(d.mtime) + '</span>' +
-          '<span class="pref-dir-badge" data-pref-dir-badge-path="' + esc(d.path) + '"></span>' +
           '</div>';
         continue;
       }
@@ -123,12 +125,12 @@ function createBrowseView(cfg) {
       html += '<div class="item file' + (sel ? ' sel' : '') + '" data-path="' + esc(f.path) + '">' +
         '<input type="checkbox" class="chk file-chk" data-path="' + esc(f.path) + '"' +
         (sel ? ' checked' : '') + '>' +
+        '<span class="pref-badge-slot"><span class="pref-row-badge" data-pref-badge-path="' + esc(f.path) + '"></span></span>' +
         '<span class="icon">' + icon + '</span>' +
         (cols ? cols.cellsHtml(f)
           : '<span class="name" data-act="probe" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
             '<span class="size">' + Utils.fmtSize(f.size) + '</span>' +
             '<span class="mtime">' + Utils.fmtTime(f.mtime) + '</span>') +
-        '<span class="pref-row-badge" data-pref-badge-path="' + esc(f.path) + '"></span>' +
         '</div>';
     }
     return html;

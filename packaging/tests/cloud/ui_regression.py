@@ -2469,38 +2469,51 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 before_path = page.evaluate("() => App.path")
                 before_rows = page.locator("#view1 .item.file").count()
 
-                # 0) 分段页签：文件默认激活；标题栏/工具栏的重复入口已移除
+                # 0) 分段页签：文件默认激活；标题栏/工具栏的重复入口已移除；旧提示文案已删除
                 seg = page.evaluate("""() => ({
                   filesActive: document.getElementById('browse-seg-files').classList.contains('active'),
                   prefActive: document.getElementById('browse-seg-pref').classList.contains('active'),
                   oldHeadBtn: !!document.getElementById('fw-browse-pref-head-btn'),
                   oldSortBtn: !!document.getElementById('browse-pref-btn'),
-                  oldQueueBtn: !!document.getElementById('browse-pref-queue-btn')
+                  oldQueueBtn: !!document.getElementById('browse-pref-queue-btn'),
+                  hintEl: !!document.getElementById('browse-seg-hint'),
+                  segText: (document.getElementById('browse-seg') || {}).textContent || ''
                 })""")
                 self.require(seg["filesActive"] and not seg["prefActive"] and
                              not seg["oldHeadBtn"] and not seg["oldSortBtn"] and not seg["oldQueueBtn"],
                              f"browse seg / removed duplicate entries invalid: {seg}")
+                self.require(not seg["hintEl"] and "在目录行可直接看到分析状态" not in seg["segText"] and
+                             "直接看到分析状态" not in seg["segText"],
+                             f"old seg hint text should be removed: {seg}")
 
-                # 1) 目录行直接显示分析状态：未分析的子文件夹显示「未分析」徽标，点它默认加入离线队列（不弹浮窗）
-                page.wait_for_function("""() => {
-                  const b = document.querySelector('#view1 .item.dir[data-dir-path] .pref-dir-badge');
-                  return b && (b.textContent || '').indexOf('未分析') >= 0;
-                }""", timeout=8000)
-                with page.expect_response(
-                        lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST",
-                        timeout=10000) as qi:
-                    page.locator("#view1 .item.dir[data-dir-path] .pref-dir-badge").first.click()
-                qj = qi.value.json()
-                self.require(qi.value.status == 200 and qj.get("ok") is True and qj.get("result") == "queued",
-                             f"unanalyzed dir badge should default-queue: {qj}")
-                self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
-                             "badge queue should not open analysis popup")
-                rem = page.evaluate("""async id => {
-                  const r = await fetch('/api/preference/offline/remove', {method:'POST',
-                    headers:{'Content-Type':'application/json'}, body: JSON.stringify({id})});
-                  return r.json();
-                }""", qj.get("id"))
-                self.require(rem.get("ok") is True, f"cleanup offline task failed: {rem}")
+                # 1) 目录行第一列放分析状态徽标；未分析默认隐藏（空且不显示），不再出现「未分析」标签
+                page.wait_for_timeout(700)
+                badge0 = page.evaluate("""() => {
+                  const row = document.querySelector('#view1 .item.dir[data-dir-path]');
+                  if (!row) return {row: false};
+                  const kids = [...row.children];
+                  const slot = row.querySelector(':scope > .pref-badge-slot');
+                  const b = row.querySelector('.pref-dir-badge');
+                  const icon = row.querySelector('.icon');
+                  return {
+                    row: true,
+                    chkFirst: !!kids[0] && kids[0].classList.contains('chk'),
+                    slotIndex: slot ? kids.indexOf(slot) : -1,
+                    iconIndex: icon ? kids.indexOf(icon) : -1,
+                    badgeInSlot: !!(slot && b && slot.contains(b)),
+                    text: b ? (b.textContent || '') : 'n/a',
+                    display: b ? getComputedStyle(b).display : 'n/a',
+                    hidden: b ? !!b.hidden : false,
+                    anyBadgeText: [...document.querySelectorAll('#view1 .item.dir .pref-dir-badge')].map(x => (x.textContent || '').trim()),
+                    headSlot: !!document.querySelector('#view1 .item.head .pref-badge-slot')
+                  };
+                }""")
+                self.require(badge0.get("row") and badge0["chkFirst"] and badge0["slotIndex"] == 1 and
+                             badge0["iconIndex"] >= 2 and badge0["badgeInSlot"] and badge0["text"] == "" and
+                             badge0["display"] == "none" and badge0["hidden"] and badge0["headSlot"],
+                             f"dir badge should sit in first column and stay hidden when unanalyzed: {badge0}")
+                self.require(all(t == "" for t in badge0["anyBadgeText"]),
+                             f"unanalyzed dirs must not show any badge text: {badge0['anyBadgeText']}")
 
                 # 2) 分段页签切到「喜好分析」：内联切换、不弹浮窗、不自动分析；只列当前目录
                 page.click("#browse-seg-pref")
@@ -2599,6 +2612,64 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.locator('#browse-pref-tags [data-bpv-tag=""]').click()
                 page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=3000)
 
+                # 4b) 分析视图曲目行：正在播放的行铺波形，点行内横向位置调整进度（与文件管理/曲库一致）
+                first_res = page.evaluate("() => { const r = document.querySelector('#browse-pref-view .pref-result-row'); return r ? (r.dataset.prefResultPath || '') : ''; }")
+                self.require(bool(first_res), "analysis result rows missing data path")
+                page.evaluate("""() => {
+                  window.__seekLog = [];
+                  window.__playRatioLog = [];
+                  if (!window.__origSeekRatio) {
+                    window.__origSeekRatio = Player.seekRatio;
+                    Player.seekRatio = function(r) { window.__seekLog.push(Number(r)); return window.__origSeekRatio.apply(this, arguments); };
+                  }
+                  if (!window.__origPlayMgrPlay) {
+                    window.__origPlayMgrPlay = PlayMgr.play;
+                    PlayMgr.play = function(p, ratio) { window.__playRatioLog.push({p: String(p || ''), ratio: Number(ratio) || 0});
+                      return window.__origPlayMgrPlay.apply(this, arguments); };
+                  }
+                }""")
+                page.evaluate("p => PlayMgr.play(p)", first_res)
+                page.wait_for_function("""() => {
+                  const r = document.querySelector('#browse-pref-view .pref-result-row.playing');
+                  return !!(r && r.querySelector('.row-wave .rw-hi'));
+                }""", timeout=12000)
+                wave_state = page.evaluate("""() => {
+                  const r = document.querySelector('#browse-pref-view .pref-result-row.playing');
+                  const w = r.querySelector('.row-wave');
+                  const cs = getComputedStyle(w);
+                  return {path: r.dataset.prefResultPath || '', w: Math.round(r.getBoundingClientRect().width),
+                          wi: Math.round(w.getBoundingClientRect().width),
+                          pos: cs.position, pe: cs.pointerEvents};
+                }""")
+                self.require(wave_state["w"] > 100 and wave_state["wi"] >= wave_state["w"] - 2 and
+                             wave_state["pos"] == "absolute" and wave_state["pe"] == "none",
+                             f"playing result row should be covered by row waveform: {wave_state}")
+                row_loc = page.locator("#browse-pref-view .pref-result-row.playing").first
+                rbox = row_loc.bounding_box()
+                self.require(rbox and rbox["width"] > 100, f"result row bbox invalid: {rbox}")
+                page.evaluate("() => window.__seekLog.splice(0)")
+                row_loc.click(position={"x": int(rbox["width"] * 0.62), "y": int(rbox["height"] * 0.5)})
+                page.wait_for_timeout(450)
+                seek_log = page.evaluate("() => window.__seekLog.slice()")
+                self.require(len(seek_log) >= 1 and 0.5 <= float(seek_log[-1]) <= 0.75,
+                             f"clicking playing result row should seek by horizontal ratio: {seek_log}")
+                # 点击另一首曲目行：按相同横向比例起播
+                other = page.evaluate("""p => {
+                  const r = [...document.querySelectorAll('#browse-pref-view .pref-result-row')].find(x => (x.dataset.prefResultPath || '') !== p);
+                  return r ? r.dataset.prefResultPath : '';
+                }""", first_res)
+                self.require(bool(other), "need a second result row to verify play-from-ratio")
+                page.evaluate("() => window.__playRatioLog.splice(0)")
+                other_loc = page.locator('#browse-pref-view .pref-result-row[data-pref-result-path="%s"]' % other.replace("\\", "\\\\").replace('"', '\\"'))
+                obox = other_loc.bounding_box()
+                self.require(obox and obox["width"] > 100, f"second result row bbox invalid: {obox}")
+                other_loc.click(position={"x": int(obox["width"] * 0.4), "y": int(obox["height"] * 0.5)})
+                page.wait_for_timeout(500)
+                plog = page.evaluate("() => window.__playRatioLog.slice()")
+                hitp = [x for x in plog if x.get("p") == other]
+                self.require(len(hitp) >= 1 and 0.3 <= float(hitp[0].get("ratio") or 0) <= 0.55,
+                             f"clicking another result row should start playback at clicked ratio: {plog}")
+
                 # 5) 返回文件：不改变当前路径/文件列表，可再次切回且直接读缓存不重算
                 page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
@@ -2688,7 +2759,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.wait_for_timeout(250)
                 self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
                              "library list changed after jumping to browse analysis view")
-                return "seg tab + dir badges; unanalyzed badge queues; pending 3 -> analyzed 3 with tags/filter; task-center view jumps to inline"
+                return "seg tab + first-col dir badges (unanalyzed hidden, hint removed); pending 3 -> analyzed 3 with tags/filter; row waveform + click-seek in analysis view; task-center view jumps to inline"
             finally:
                 shutil.rmtree(nested_dir, ignore_errors=True)
 

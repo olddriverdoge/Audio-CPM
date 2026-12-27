@@ -97,7 +97,8 @@ const Api = (() => {
     prefTrainState: () => jfetch('/api/preference/train/state'),
     prefRollback: () => jpost('/api/preference/rollback', {}),
     prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
-    prefAnalysisState: job => jfetch('/api/preference/analysis_state?job=' + enc(job || '')),
+    prefAnalysisState: (job, dir) => jfetch('/api/preference/analysis_state?job=' + enc(job || '') +
+      (dir ? '&dir=' + enc(dir) : '')),
     prefAnalysisStop: (opts) => jpost('/api/preference/analysis_stop', opts || {}),
     prefAnalysisResume: (opts) => jpost('/api/preference/analysis_resume', opts || {}),
     prefAnalysisCache: (dir, includeSubdirs) => jfetch('/api/preference/analysis_cache?dir=' + enc(dir || '') +

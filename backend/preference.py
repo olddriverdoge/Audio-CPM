@@ -3021,6 +3021,44 @@ class PreferenceStore:
             meta = self._job_meta(j)
             meta["canResume"] = True
             return {"activeJob": meta, "canResume": True}
+        # 自身没有任务时，继承父级目录「含子目录」范围的任务（运行中优先），进度按当前目录统计
+        inherited: Optional[Dict[str, Any]] = None
+        try:
+            with self._lock:
+                best_key = None
+                for j in self._jobs.values():
+                    if not isinstance(j, dict):
+                        continue
+                    jd = _norm_local_dir(j.get("dir"))
+                    if (not jd or jd == target or not bool(j.get("includeSubdirs"))
+                            or not _under(target, jd)):
+                        continue
+                    st_j = j.get("status")
+                    if st_j not in ("running", "stopped"):
+                        continue
+                    kk = (0 if st_j == "running" else 1, -len(jd),
+                          -float(j.get("startedAt") or 0))
+                    if best_key is None or kk < best_key:
+                        best_key, inherited = kk, j
+        except Exception:
+            inherited = None
+        if inherited is not None:
+            meta = self._job_meta(inherited)
+            jd = _norm_local_dir(inherited.get("dir"))
+            try:
+                items = inherited.get("items") or []
+                done_c = 0
+                for x in items:
+                    if isinstance(x, dict) and _under(_norm_local_file(x.get("path") or ""), target):
+                        done_c += 1
+                meta["done"] = done_c
+                meta["total"] = len(self._collect_folder(target, inc))
+            except Exception:
+                pass
+            meta["inherited"] = True
+            meta["sourceDir"] = local_uri(jd)
+            meta["sourceName"] = os.path.basename(jd) or jd
+            return {"activeJob": meta, "canResume": bool(meta.get("canResume"))}
         return {"activeJob": None, "canResume": False}
 
     def start_folder_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
@@ -3234,7 +3272,7 @@ class PreferenceStore:
             "tagCounts": _tag_counts_for_rows(liked + disliked + uncertain),
         }
 
-    def analysis_state(self, job_id: str) -> Dict[str, Any]:
+    def analysis_state(self, job_id: str, scope_dir: str = "") -> Dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
         if not job:
@@ -3252,6 +3290,23 @@ class PreferenceStore:
                 payload["done"] = int(job.get("done") or 0)
                 payload["total"] = int(job.get("total") or 0)
                 payload["current"] = job.get("current") or ""
+            except Exception:
+                pass
+        # 浏览的是父级任务（含子目录）覆盖范围内的子文件夹：只保留落在该子目录内的曲目与进度
+        sp = _norm_local_dir(scope_dir) if scope_dir else ""
+        jd = _norm_local_dir(job.get("dir"))
+        if sp and jd and sp != jd and bool(job.get("includeSubdirs")) and _under(sp, jd):
+            try:
+                sf = self._collect_folder(sp, False)
+                payload = self._merge_pending_analysis(payload, sf)
+                payload["includeSubdirs"] = False
+                payload["dir"] = local_uri(sp)
+                payload["scopeDir"] = local_uri(sp)
+                payload["inheritedFrom"] = local_uri(jd)
+                payload["inheritedName"] = os.path.basename(jd) or jd
+                cts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
+                payload["done"] = int(cts.get("analyzed") or 0)
+                payload["total"] = int(cts.get("total") or 0)
             except Exception:
                 pass
         return payload
@@ -3435,88 +3490,158 @@ class PreferenceStore:
 
         状态：unanalyzed / queued / running / stopped / done / stale。
         优先级：内存运行/停止任务 > 离线任务 > 分析缓存。
+        父级目录以「含子目录」范围发起的任务/缓存会同步继承给它的每个子文件夹
+        （返回 inherited=True 与 sourceDir/sourceName），不再出现父级分析完子目录仍显示未分析。
         """
         p = _norm_local_dir(directory)
         if not p or not os.path.isdir(p) or not _allowed_local_path(p):
             return {"path": local_uri(p) if p else "", "status": "unanalyzed", "taskId": 0,
                     "done": 0, "total": 0, "modelVersion": "", "stale": False,
-                    "error": False, "includeSubdirs": True}
+                    "error": False, "includeSubdirs": True, "inherited": False}
         out = {"path": local_uri(p), "status": "unanalyzed", "taskId": 0,
                "done": 0, "total": 0, "modelVersion": "", "stale": False,
-               "error": False, "includeSubdirs": True}
-        running_job = None
-        stopped_job = None
+               "error": False, "includeSubdirs": True, "inherited": False}
+        # 候选：(优先级, 顺序, 状态字典, 缓存原始 result)，取优先级最小者
+        cands: List[Tuple[float, int, Dict[str, Any], Optional[str]]] = []
+
+        def _add(rank: float, info: Dict[str, Any], raw: Optional[str] = None) -> None:
+            cands.append((rank, len(cands), info, raw))
+
+        def _mark(info: Dict[str, Any], src: str) -> Dict[str, Any]:
+            info["inherited"] = True
+            info["sourceDir"] = local_uri(src)
+            info["sourceName"] = os.path.basename(src) or src
+            return info
+
+        def _child_files_under(items: Any) -> int:
+            n = 0
+            try:
+                for x in (items or []):
+                    if not isinstance(x, dict):
+                        continue
+                    np = _norm_local_file(x.get("path") or "")
+                    if np and _under(np, p):
+                        n += 1
+            except Exception:
+                pass
+            return n
+
+        # 1) 内存中正在运行 / 已停止的分析任务（自己的优先）
+        jobs: List[Dict[str, Any]] = []
         try:
             with self._lock:
-                for j in self._jobs.values():
-                    if not isinstance(j, dict) or _norm_local_dir(j.get("dir")) != p:
-                        continue
-                    st = j.get("status")
-                    if st == "running":
-                        running_job = j
-                    elif st == "stopped":
-                        stopped_job = j
+                jobs = [j for j in self._jobs.values() if isinstance(j, dict)]
         except Exception:
-            pass
-        if running_job:
-            out.update({"status": "running", "taskId": int(running_job.get("offlineTaskId") or 0),
-                        "done": int(running_job.get("done") or 0),
-                        "total": int(running_job.get("total") or 0),
-                        "includeSubdirs": bool(running_job.get("includeSubdirs"))})
-            return out
-        if stopped_job:
-            out.update({"status": "stopped", "done": int(stopped_job.get("done") or 0),
-                        "total": int(stopped_job.get("total") or 0),
-                        "includeSubdirs": bool(stopped_job.get("includeSubdirs"))})
-            return out
+            jobs = []
+        for j in jobs:
+            jd = _norm_local_dir(j.get("dir"))
+            st = j.get("status")
+            if not jd or st not in ("running", "stopped"):
+                continue
+            inherited = jd != p
+            if inherited and not (bool(j.get("includeSubdirs")) and _under(p, jd)):
+                continue
+            info: Dict[str, Any] = {"status": st, "includeSubdirs": bool(j.get("includeSubdirs")),
+                                    "done": int(j.get("done") or 0), "total": int(j.get("total") or 0)}
+            if st == "running":
+                info["taskId"] = int(j.get("offlineTaskId") or 0)
+            if inherited:
+                # 父级任务的进度按当前子文件夹内的曲目统计
+                info["done"] = _child_files_under(j.get("items"))
+                info["total"] = len(self._collect_folder(p, False))
+                _mark(info, jd)
+            _add((1.0 if inherited else 0.0) if st == "running" else (3.0 if inherited else 2.0), info)
+
+        # 2) 离线任务队列
         try:
             with _conn() as c:
-                row = c.execute(
-                    "SELECT id,status,include_subdirs,progress_done,progress_total FROM offline_tasks "
-                    "WHERE dir=? ORDER BY id DESC LIMIT 1", (p,)).fetchone()
-            if row:
-                st = str(row["status"] or "")
-                out["taskId"] = int(row["id"])
-                out["includeSubdirs"] = bool(row["include_subdirs"])
-                out["done"] = int(row["progress_done"] or 0)
-                out["total"] = int(row["progress_total"] or 0)
-                if st == "running":
-                    out["status"] = "running"
-                elif st == "waiting":
-                    out["status"] = "queued"
-                elif st == "paused":
-                    out["status"] = "stopped"
-                elif st == "error":
-                    out["status"] = "stopped"
-                    out["error"] = True
-                elif st == "done":
-                    out["status"] = "done"
+                trows = c.execute(
+                    "SELECT id,dir,status,include_subdirs,progress_done,progress_total FROM offline_tasks "
+                    "ORDER BY id DESC").fetchall()
+        except Exception:
+            trows = []
+        for row in trows:
+            td = _norm_local_dir(row["dir"])
+            if not td:
+                continue
+            inherited = td != p
+            if inherited and not (bool(row["include_subdirs"]) and _under(p, td)):
+                continue
+            st = str(row["status"] or "")
+            info = {"taskId": int(row["id"]), "includeSubdirs": bool(row["include_subdirs"]),
+                    "done": int(row["progress_done"] or 0), "total": int(row["progress_total"] or 0)}
+            rank = {"running": 0.2, "waiting": 4.0, "paused": 5.0, "error": 6.0, "done": 7.5}.get(st, 4.0)
+            if st == "running":
+                info["status"] = "running"
+            elif st == "waiting":
+                info["status"] = "queued"
+            elif st == "paused":
+                info["status"] = "stopped"
+            elif st == "error":
+                info["status"] = "stopped"
+                info["error"] = True
+            elif st == "done":
+                info["status"] = "done"
+            else:
+                info["status"] = "queued"
+            if inherited:
+                rank += 0.5
+                _mark(info, td)
+            _add(rank, info)
+
+        # 3) 分析缓存（当前模型 done，旧模型 stale）；继承父级缓存时只统计落在当前子文件夹内的曲目
+        try:
+            with _conn() as c:
+                crows = c.execute(
+                    "SELECT dir,include_subdirs,result,updated_at,model_id FROM analysis_cache "
+                    "ORDER BY updated_at DESC").fetchall()
+        except Exception:
+            crows = []
+        for row in crows:
+            cd = _norm_local_dir(row["dir"])
+            if not cd:
+                continue
+            inherited = cd != p
+            if inherited and not (bool(row["include_subdirs"]) and _under(p, cd)):
+                continue
+            mid = int(row["model_id"] or 0)
+            stale = bool(not active_id or mid != active_id)
+            info = {"status": "stale" if stale else "done", "stale": stale, "taskId": 0,
+                    "includeSubdirs": bool(row["include_subdirs"]), "done": 0, "total": 0,
+                    "modelVersion": ""}
+            if inherited:
+                _mark(info, cd)
+            _add((9.0 if stale else 7.0) + (1.8 if inherited else 0.0), info, str(row["result"] or ""))
+
+        if not cands:
+            return out
+        cands.sort(key=lambda x: (x[0], x[1]))
+        _, _, best, raw = cands[0]
+        out.update(best)
+        if raw is not None:
+            try:
+                data = json.loads(raw or "{}")
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                out["modelVersion"] = str(data.get("modelVersion") or "")
+                if best.get("inherited"):
+                    dn = tn = 0
+                    for b in ("liked", "disliked", "uncertain"):
+                        for x in (data.get(b) or []):
+                            if not isinstance(x, dict):
+                                continue
+                            np = _norm_local_file(x.get("path") or "")
+                            if not np or not _under(np, p):
+                                continue
+                            tn += 1
+                            if not x.get("pending"):
+                                dn += 1
+                    out["done"], out["total"] = dn, tn
                 else:
-                    out["status"] = "queued"
-                return out
-        except Exception:
-            pass
-        try:
-            with _conn() as c:
-                r = c.execute(
-                    "SELECT model_id, result, include_subdirs, updated_at FROM analysis_cache "
-                    "WHERE dir=? ORDER BY updated_at DESC LIMIT 1", (p,)).fetchone()
-            if r:
-                mid = int(r["model_id"] or 0)
-                out["includeSubdirs"] = bool(r["include_subdirs"])
-                out["stale"] = bool(not active_id or mid != active_id)
-                out["status"] = "stale" if out["stale"] else "done"
-                try:
-                    data = json.loads(r["result"] or "{}")
                     cts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
                     out["done"] = int(cts.get("analyzed") or 0)
                     out["total"] = int(cts.get("total") or 0)
-                    out["modelVersion"] = str(data.get("modelVersion") or "")
-                except Exception:
-                    pass
-                return out
-        except Exception:
-            pass
         return out
 
     def folder_status(self, dirs: Any) -> Dict[str, Any]:
@@ -3683,6 +3808,7 @@ class PreferenceStore:
         始终结合当前目录的实际音频文件返回：未分析过/新增的曲目统一放入 uncertain 并标记
         pending=True，counts.pending 给出待分析数量；没有任何缓存时 hit=False 但仍返回
         state（全部为待分析的不确定项），供文件管理直接切换分析视图。
+        父级目录以「含子目录」范围分析过（或正在分析）时，子文件夹继承落在本目录内的结果。
         """
         p = _norm_local_dir(directory)
         if not p or not os.path.isdir(p) or not _allowed_local_path(p):
@@ -3717,6 +3843,7 @@ class PreferenceStore:
         try:
             with _conn() as c:
                 row = None
+                anc_dir = ""
                 if active_id and key:
                     row = c.execute(
                         "SELECT result, updated_at, model_id FROM analysis_cache WHERE cache_key=? AND model_id=?",
@@ -3729,7 +3856,39 @@ class PreferenceStore:
                         "ORDER BY CASE WHEN include_subdirs=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
                         (p, 1 if include else 0),
                     ).fetchone()
+                if row is None:
+                    # 继承父级目录「含子目录」范围的分析缓存：当前模型优先，其次最近更新、层级最深的父目录
+                    arows = c.execute(
+                        "SELECT dir,result,updated_at,model_id FROM analysis_cache WHERE include_subdirs=1 "
+                        "ORDER BY updated_at DESC").fetchall()
+                    best = None
+                    best_key = None
+                    for ar in arows:
+                        ad = _norm_local_dir(ar["dir"])
+                        if not ad or ad == p or not _under(p, ad):
+                            continue
+                        fresh = bool(active_id and int(ar["model_id"] or 0) == active_id)
+                        k = (0 if fresh else 1, -len(ad), -float(ar["updated_at"] or 0))
+                        if best is None or k < best_key:
+                            best, best_key = ar, k
+                    if best is not None:
+                        row = best
+                        anc_dir = _norm_local_dir(best["dir"])
             if not row:
+                # 还没有任何缓存：若父级目录正在（或已暂停）分析，则按当前目录范围展示这次运行的进度
+                aj = job_info.get("activeJob") or {}
+                if aj.get("inherited") and aj.get("job"):
+                    st = self.analysis_state(str(aj.get("job")), scope_dir=p)
+                    if st.get("ok"):
+                        st["cached"] = False
+                        st["stale"] = False
+                        st["updatedAt"] = 0
+                        cts0 = st.get("counts") if isinstance(st.get("counts"), dict) else {}
+                        st["hasResult"] = bool(int(cts0.get("analyzed") or 0))
+                        if not st.get("inheritedFrom"):
+                            st["inheritedFrom"] = aj.get("sourceDir") or ""
+                            st["inheritedName"] = aj.get("sourceName") or ""
+                        return {"ok": True, "hit": False, "state": _attach_job(st)}
                 st = self._pending_analysis_state(p, include, files)
                 return {"ok": True, "hit": False, "state": _attach_job(st)}
             data = json.loads(row["result"] or "{}")
@@ -3748,6 +3907,11 @@ class PreferenceStore:
             data["status"] = "stopped" if partial else "done"
             data["partial"] = partial
             data["updatedAt"] = row["updated_at"]
+            if anc_dir:
+                data["includeSubdirs"] = include
+                data["dir"] = local_uri(p)
+                data["inheritedFrom"] = local_uri(anc_dir)
+                data["inheritedName"] = os.path.basename(anc_dir) or anc_dir
             data = _attach_job(data, partial=partial)
             return {"ok": True, "hit": True, "state": data}
         except Exception as e:

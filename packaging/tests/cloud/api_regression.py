@@ -1239,13 +1239,61 @@ class ApiRegression:
                 ch = self.jpost("/api/preference/offline/add", {"dir": child_ref, "includeSubdirs": False})
                 self.require(ch.get("ok") is True and ch.get("result") == "covered",
                              f"child under incl-subdir parent should be covered: {ch}")
+                # 父级目录（含子目录）入队后，子文件夹徽标状态应继承为「队列中」
+                fsc = self.jpost("/api/preference/folders_status", {"dirs": [child_ref]})
+                itc = {x.get("path"): x for x in (fsc.get("items") or [])}.get(child_ref, {})
+                self.require(itc.get("status") == "queued" and itc.get("inherited") is True and
+                             itc.get("sourceName") == "Status Folder",
+                             f"child should inherit parent queued state: {itc}")
                 at = self.jget("/api/preference/analysis_tasks")
                 self.require(at.get("ok") is True and isinstance(at.get("tasks"), list) and
                              any("Status Folder" in (t.get("dir") or "") for t in (at.get("tasks") or [])),
                              f"analysis_tasks should merge queue+cache: {at.get('tasks')}")
                 rem2 = self.jpost("/api/preference/offline/remove", {"id": par.get("id")})
                 self.require(rem2.get("ok") is True, f"cleanup parent task failed: {rem2}")
-                return "folder_status + redundant/covered/force dedup + analysis_tasks merge"
+                # 父目录以「含子目录」范围实际分析 → 完成后子文件夹徽标继承「已分析」，结果视图只含子目录曲目
+                an2 = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": True})
+                self.require(an2.get("ok") is True and an2.get("job"), f"parent incl-subdir analyze failed: {an2}")
+                job2 = an2.get("job")
+                st2 = {}
+                deadline2 = time.time() + 60
+                while time.time() < deadline2:
+                    st2 = self.jget("/api/preference/analysis_state", params={"job": job2})
+                    if not st2.get("running"):
+                        break
+                    time.sleep(0.2)
+                self.require(not st2.get("running") and
+                             int((st2.get("counts") or {}).get("total") or 0) == 3,
+                             f"parent analysis should cover 3 files: {st2.get('counts')} {st2.get('error')}")
+                fsp = self.jpost("/api/preference/folders_status", {"dirs": [ref, child_ref]})
+                itp = {x.get("path"): x for x in (fsp.get("items") or [])}
+                self.require(itp.get(ref, {}).get("status") == "done" and
+                             itp.get(ref, {}).get("inherited") is False,
+                             f"parent should be done: {itp.get(ref)}")
+                self.require(itp.get(child_ref, {}).get("status") == "done" and
+                             itp.get(child_ref, {}).get("inherited") is True and
+                             itp.get(child_ref, {}).get("sourceName") == "Status Folder" and
+                             int(itp.get(child_ref, {}).get("total") or 0) == 1 and
+                             int(itp.get(child_ref, {}).get("done") or 0) == 1,
+                             f"child should inherit parent done state (1/1): {itp.get(child_ref)}")
+                cc = self.jget("/api/preference/analysis_cache", params={"dir": child_ref, "includeSubdirs": "0"})
+                cst = cc.get("state") or {}
+                crows = [r for b in ("liked", "disliked", "uncertain") for r in (cst.get(b) or [])]
+                cpaths = [(r.get("path") or "") for r in crows]
+                self.require(cc.get("hit") is True and cst.get("cached") is True and
+                             cst.get("inheritedName") == "Status Folder" and
+                             len(crows) == 1 and len(cpaths) == 1 and cpaths[0].endswith("C.wav") and
+                             int((cst.get("counts") or {}).get("pending") or 0) == 0,
+                             f"child view should inherit parent result with only its own track: {cst.get('counts')} {cpaths} {cc}")
+                # analysis_state 带 dir：按子目录范围只统计该子目录曲目
+                sc = self.jget("/api/preference/analysis_state", params={"job": job2, "dir": child_ref})
+                scpaths = [r.get("path") or "" for b in ("liked", "disliked", "uncertain") for r in (sc.get(b) or [])]
+                self.require(sc.get("ok") is True and sc.get("scopeDir") == child_ref and
+                             sc.get("includeSubdirs") is False and
+                             int((sc.get("counts") or {}).get("total") or 0) == 1 and
+                             len(scpaths) == 1 and scpaths[0].endswith("C.wav"),
+                             f"analysis_state scope_dir should filter to child tracks: {sc.get('counts')} {scpaths}")
+                return "folder_status + dedup + parent→child status/result inheritance"
             finally:
                 shutil.rmtree(work, ignore_errors=True)
 

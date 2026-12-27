@@ -81,7 +81,7 @@ async def pref_analysis_state(request: Request):
     job = qs(request, "job", "")
     if not job:
         return _json({"ok": False, "error": "缺少分析任务编号"}, 400)
-    out = await run_in_threadpool(preference.analysis_state, job)
+    out = await run_in_threadpool(preference.analysis_state, job, qs(request, "dir", ""))
     return _json(out, 200 if out.get("ok") else 404)
 
 

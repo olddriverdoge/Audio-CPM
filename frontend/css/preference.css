@@ -345,10 +345,15 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .browse-seg-btn.active{
   color:#eaf6ff; background:rgba(56,189,248,.16); border-color:var(--ring);
 }
-.browse-seg-hint{flex:1 1 auto; min-width:0; margin-left:8px; color:var(--muted);
-  font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
-
 /* ---------- 目录行分析状态徽标 ---------- */
+/* 列表第一列：分析状态徽标（文件夹）/ 评价徽标（曲目）共用的固定占位列，
+   表头、文件夹行、文件行都有同一个占位列，图标与文件名因此保持对齐；未分析时徽标为空自动隐藏 */
+.item .pref-badge-slot{
+  flex:0 0 46px; width:46px; display:inline-flex; align-items:center; justify-content:flex-start;
+  min-width:0; overflow:hidden;
+}
+.item .pref-badge-slot.head-slot{visibility:hidden}
+.item .pref-badge-slot .pref-dir-badge,.item .pref-badge-slot .pref-row-badge{margin-left:0; max-width:100%}
 .pref-dir-badge{
   flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center;
   max-width:70px; overflow:hidden; white-space:nowrap; font-size:9.5px; line-height:1.2;
@@ -362,7 +367,13 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .pref-dir-badge.stopped{color:#fcd7b6; background:rgba(251,146,60,.14); border-color:rgba(251,146,60,.4)}
 .pref-dir-badge.done{color:#86efac; background:rgba(74,222,128,.12); border-color:rgba(74,222,128,.32)}
 .pref-dir-badge.stale{color:#fcd34d; background:rgba(253,224,71,.10); border-color:rgba(253,224,71,.36)}
-.tile .pref-dir-badge{position:absolute; top:4px; right:4px; max-width:56px}
+/* 网格：徽标同样放左上第一列位置；进入多选态让位给复选框 */
+.tile .pref-dir-badge{position:absolute; top:4px; left:4px; right:auto; max-width:56px; z-index:2}
+.view-wrap.sel-mode .tile .pref-dir-badge{display:none}
+@media (max-width:560px){
+  .item .pref-badge-slot{flex:0 0 42px; width:42px}
+  .item .pref-badge-slot .pref-row-badge:not(:empty){display:inline-flex}
+}
 
 /* ---------- 任务中心（喜好分析浮窗） ---------- */
 .pref-tc-gate{

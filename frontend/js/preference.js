@@ -453,7 +453,7 @@ const PrefUI = (() => {
       : '';
     return '<div class="lib-row pref-result-row' + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
       (isPending ? ' pref-row-pending' : '') +
-      '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
+      '" data-path="' + esc(p) + '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
       icon +
       '<span class="lib-row-main"><span class="lib-row-title">' + esc(title) + '</span>' +
       (metaParts.length ? '<span class="lib-row-meta">' + metaParts.join('') + '</span>' : '') +
@@ -473,6 +473,8 @@ const PrefUI = (() => {
     if (typeof ThumbMgr !== 'undefined') {
       try { ThumbMgr.attach(el, 48); } catch (_) {}
     }
+    // 与文件管理/曲库一致：重绘后让正在播放的曲目行重新铺上波形
+    try { if (typeof Player !== 'undefined' && Player.paintRows) Player.paintRows(); } catch (_) {}
   }
 
   /* ---------- 统一跳转：文件管理内嵌「喜好分析」视图 ---------- */
@@ -508,19 +510,29 @@ const PrefUI = (() => {
   function dirBadgeInfo(path) {
     if (!path || path.indexOf('dav:') === 0) return null;
     const s = dirStatusMap.get(keyOf(path));
+    // 未分析（或还没有状态）默认隐藏徽标：目录第一列只给「有分析状态」的文件夹让位
+    if (!s || !s.status || s.status === 'unanalyzed') return null;
     const conf = {
-      unanalyzed: {cls: 'unanalyzed', text: '未分析'},
       queued: {cls: 'queued', text: '队列中'},
       running: {cls: 'running', text: '分析中'},
       stopped: {cls: 'stopped', text: '已停止'},
       done: {cls: 'done', text: '已分析'},
       stale: {cls: 'stale', text: '旧模型'},
-      failed: {cls: 'stopped', text: '失败'},
     };
-    const status = (s && s.status) || 'unanalyzed';
-    const c = conf[status];
+    let c = conf[s.status];
+    if (!c && s.status === 'failed') c = {cls: 'stopped', text: '失败'};
     if (!c) return null;
-    return {cls: c.cls, text: c.text, status: status, path: path};
+    let cls = c.cls, text = c.text;
+    if (s.error && (s.status === 'stopped' || s.status === 'failed')) { cls = 'stopped'; text = '失败'; }
+    const src = s.inherited ? String(s.sourceName || '') : '';
+    let title = text;
+    if (Number(s.total) > 0) title += ' ' + (Number(s.done) || 0) + '/' + Number(s.total) + ' 首';
+    if (src) title += ' · 继承自上层目录「' + src + '」';
+    if (s.status === 'queued') title += ' · 点击打开任务中心';
+    else if (s.status === 'running') title += ' · 点击进入该文件夹查看分析进度';
+    else title += ' · 点击进入该文件夹的分析视图';
+    return {cls: cls, text: text, status: s.status, path: path, title: title,
+      inherited: !!s.inherited, sourceName: src};
   }
 
   function paintDirBadges() {
@@ -530,7 +542,9 @@ const PrefUI = (() => {
       const text = b ? b.text : '';
       if (el.className !== cls) el.className = cls;
       if (el.textContent !== text) el.textContent = text;
-      if (b) el.title = b.text + ' · 点击进入该文件夹的分析视图';
+      el.style.display = b ? '' : 'none';
+      el.hidden = !b;
+      el.title = b ? b.title : '';
     });
   }
 
@@ -558,17 +572,13 @@ const PrefUI = (() => {
     if (!path || path.indexOf('dav:') === 0) return;
     const info = dirStatusMap.get(keyOf(path));
     const status = info ? info.status : 'unanalyzed';
-    if (status === 'unanalyzed' || !info) {
-      // 未分析：默认加入离线队列，不进入结果页
-      addFolderToOfflineQueue(path, false);
-      return;
-    }
     if (status === 'queued') {
-      Utils.toast('该文件夹已在离线队列中');
+      Utils.toast(info && info.inherited && info.sourceName
+        ? ('已由上层目录「' + info.sourceName + '」的离线任务排队中') : '该文件夹已在离线队列中');
       try { if (typeof App !== 'undefined' && App.openModule) App.openModule('analysis'); } catch (_) {}
       return;
     }
-    // 分析中 / 已停止 / 已完成 / 旧模型 → 进入该目录的分析视图
+    // 分析中 / 已停止 / 已完成 / 旧模型（含继承父级状态）→ 进入该目录的分析视图（只看当前目录文件）
     openFolderAnalysis(path, 'badge', {include: false});
   }
 
@@ -644,9 +654,12 @@ const PrefUI = (() => {
     const liked = filterTag ? allLiked.filter(matches) : allLiked;
     const disliked = filterTag ? allDisliked.filter(matches) : allDisliked;
     const uncertain = filterTag ? allUncertain.filter(matches) : allUncertain;
+    const inherited = !!d.inheritedFrom;
+    const inheritedName = String(d.inheritedName || '上层目录');
     const meta = document.getElementById('browse-pref-meta');
     if (meta) {
       let txt = '范围：' + (d.includeSubdirs === false ? '仅当前目录（不含子目录）' : '含子目录');
+      if (inherited) txt += ' · 来自上层目录「' + inheritedName + '」的含子目录分析';
       if (running) txt += ' · ' + (stopping ? '正在停止' : '正在分析') + ' ' + (d.done || 0) + '/' + (d.total || 0) + ' 首';
       else if (stopped) txt += ' · 已停止 · 已分析 ' + (d.done || analyzed) + '/' + total + ' 首' + (pending > 0 ? ' · 待分析 ' + pending + ' 首' : '');
       else if (d.status === 'error') txt += ' · 分析失败';
@@ -659,22 +672,26 @@ const PrefUI = (() => {
       meta.textContent = txt;
     }
     if (running) {
+      const srcNote = inherited ? '（继承上层目录「' + inheritedName + '」的含子目录任务，这里只显示本文件夹的曲目）' : '';
       bprefSetStatus(stopping ? '正在停止：处理完当前曲目后停下并保留已分析进度…' :
         ('正在分析' + (d.current ? '：' + d.current : '…') +
-        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）；结果会按这个文件夹保存。'));
+        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）' + srcNote + '；结果会按含子目录的这个文件夹保存。'));
     } else if (stopped) {
       bprefSetStatus('已停止：已分析 ' + (d.done || analyzed) + '/' + total +
         ' 首，进度已保留；点「继续」接着分析，已分析完的曲目不会重复计算。', 'warn');
     } else if (d.status === 'error') {
       bprefSetStatus('分析失败：' + (d.error || '未知错误'), 'err');
     } else if (cached && d.stale) {
-      bprefSetStatus('已加载该文件夹最近一次分析结果（由旧模型 ' + (d.modelVersion || '') +
+      bprefSetStatus((inherited ? ('已继承上层目录「' + inheritedName + '」最近一次分析结果（') : '已加载该文件夹最近一次分析结果（') +
+        '由旧模型 ' + (d.modelVersion || '') +
         ' 生成，可能已过期）；未分析或新增的曲目已放入「不确定（待分析）」。可点「立即分析」用当前模型重算。', 'warn');
     } else if (cached && pending > 0) {
-      bprefSetStatus('已加载该文件夹分析结果；还有 ' + pending +
+      bprefSetStatus((inherited ? ('已继承上层目录「' + inheritedName + '」的分析结果；本文件夹还有 ') : '已加载该文件夹分析结果；还有 ') + pending +
         ' 首没有分析，已全部放在「不确定（待分析）」。可点「立即分析」或「加入离线队列」。', 'warn');
     } else if (cached) {
-      bprefSetStatus('已加载该文件夹的全部分析结果；当前文件夹的 ' + total + ' 首曲目都已分析。');
+      bprefSetStatus(inherited
+        ? ('已继承上层目录「' + inheritedName + '」的分析结果：本文件夹的 ' + total + ' 首曲目都已有结果，只展示当前文件夹的曲目。')
+        : ('已加载该文件夹的全部分析结果；当前文件夹的 ' + total + ' 首曲目都已分析。'));
     } else if (total === 0) {
       bprefSetStatus('这个文件夹没有可分析的音频文件。');
     } else {
@@ -746,7 +763,7 @@ const PrefUI = (() => {
       bprefTimer = 0;
       if (seq !== bprefSeq || !bprefJob) return;
       try {
-        const d = await Api.prefAnalysisState(bprefJob);
+        const d = await Api.prefAnalysisState(bprefJob, bprefDir);
         if (seq !== bprefSeq) return;
         if (!d || !d.ok) {
           bprefJob = '';
@@ -961,9 +978,27 @@ const PrefUI = (() => {
       }
       const row = e.target.closest('[data-pref-result-path]');
       if (!row) return;
-      try {
-        if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(row.dataset.prefResultPath);
-      } catch (_) {}
+      const path = row.dataset.prefResultPath || row.dataset.path || '';
+      if (!path) return;
+      const curPath = (typeof Player !== 'undefined') ? Player.current : '';
+      const same = (typeof Player !== 'undefined' && Player.samePath)
+        ? Player.samePath(path, curPath) : (!!curPath && path === curPath);
+      // 点击封面图标：正在播放则从头重播，其它曲目从 0 起播（与曲库一致）
+      if (e.target.closest('.lib-row-ico')) {
+        if (same) { try { if (Player.replay) Player.replay(); } catch (_) {} }
+        else { try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, 0); } catch (_) {} }
+        return;
+      }
+      // 其余区域与文件管理/曲库一致：按横向点击位置一键 seek（正在播放也支持；行内铺有波形时按波形区域换算）
+      const box = row.querySelector('.row-wave') || row;
+      const rect = box.getBoundingClientRect();
+      const ratio = rect && rect.width > 0
+        ? Math.max(0, Math.min(0.999, (e.clientX - rect.left) / rect.width)) : 0;
+      if (same) {
+        try { if (Player.seekRatio) Player.seekRatio(ratio); } catch (_) {}
+        return;
+      }
+      try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, ratio); } catch (_) {}
     });
     document.addEventListener('ac2:browse-changed', e => {
       if (!bprefActive) return;
