@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """本地个人喜好 API：显式评价、永久封存、训练、文本反馈、文件夹分析。"""
+import os
 import threading
 
 from starlette.concurrency import run_in_threadpool
@@ -16,12 +17,8 @@ def _json(d, status=200):
 
 
 async def pref_state(request: Request):
+    # 状态接口只读：不探测电池、不触发自动训练（统一由 5 分钟离线调度判断）。
     out = await run_in_threadpool(preference.state)
-    # 充电时且新增样本达到阈值才自动开始；训练在后台线程，不阻塞接口。
-    try:
-        preference.maybe_auto_train()
-    except Exception:
-        pass
     return _json(out)
 
 
@@ -35,11 +32,6 @@ async def pref_feedback(request: Request):
     )
     if not out.get("ok"):
         return _json(out, 400)
-    # 充电状态下达到自动训练阈值时在后台启动，不阻塞评价保存。
-    try:
-        threading.Thread(target=preference.maybe_auto_train, daemon=True).start()
-    except Exception:
-        pass
     return _json(out)
 
 
@@ -107,6 +99,51 @@ async def pref_analysis_cache(request: Request):
     return _json(out)
 
 
+async def pref_analysis_folders(request: Request):
+    out = await run_in_threadpool(preference.analysis_folders)
+    return _json(out)
+
+
+async def pref_offline_status(request: Request):
+    out = await run_in_threadpool(preference.offline_status)
+    return _json(out)
+
+
+async def pref_offline_add(request: Request):
+    data = await body(request)
+    include = data.get("includeSubdirs")
+    if include is None:
+        include = data.get("include_subdirs", True)
+    out = await run_in_threadpool(preference.add_offline_task,
+                                  data.get("dir") or data.get("path") or "", bool(include))
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_offline_remove(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.remove_offline_task, data.get("id"))
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_offline_clear(request: Request):
+    out = await run_in_threadpool(preference.clear_done_offline_tasks)
+    return _json(out)
+
+
+async def pref_offline_check(request: Request):
+    # 手动“立即检查”只读一次电池并做同样的门槛判断；测试环境可用 AC2_TEST_MODE=1 注入假电池。
+    override = None
+    try:
+        data = await body(request)
+        if os.environ.get("AC2_TEST_MODE") == "1" and isinstance(data.get("battery"), dict):
+            override = data.get("battery")
+    except Exception:
+        pass
+    tick = await run_in_threadpool(preference.scheduler_tick, "manual", override)
+    status = await run_in_threadpool(preference.offline_status)
+    return _json({"ok": True, "tick": tick, "status": status})
+
+
 routes = [
     Route('/api/preference/state', pref_state, methods=['GET']),
     Route('/api/preference/feedback', pref_feedback, methods=['POST']),
@@ -117,5 +154,11 @@ routes = [
     Route('/api/preference/analyze', pref_analyze, methods=['POST']),
     Route('/api/preference/analysis_state', pref_analysis_state, methods=['GET']),
     Route('/api/preference/analysis_cache', pref_analysis_cache, methods=['GET']),
+    Route('/api/preference/analysis_folders', pref_analysis_folders, methods=['GET']),
+    Route('/api/preference/offline/status', pref_offline_status, methods=['GET']),
+    Route('/api/preference/offline/add', pref_offline_add, methods=['POST']),
+    Route('/api/preference/offline/remove', pref_offline_remove, methods=['POST']),
+    Route('/api/preference/offline/clear', pref_offline_clear, methods=['POST']),
+    Route('/api/preference/offline/check', pref_offline_check, methods=['POST']),
     Route('/api/preference/semantic_debug', pref_semantic_debug, methods=['GET']),
 ]

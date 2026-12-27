@@ -117,6 +117,57 @@
   border:1px solid rgba(86,190,255,.22); background:rgba(86,190,255,.09);
   color:#bde7ff; font-size:11px; line-height:1.45;
 }
+.pref-analysis-tools{
+  display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding:7px 2px 0; flex:0 0 auto;
+}
+.pref-analysis-tools .small{white-space:nowrap}
+.pref-analysis-tools .small.on{border-color:rgba(86,190,255,.65); background:rgba(86,190,255,.16); color:#fff}
+.pref-analysis-tools span{font-variant-numeric:tabular-nums; opacity:.85}
+.pref-analysis-panel{
+  margin-top:7px; padding:7px 8px; border-radius:9px; flex:0 0 auto;
+  border:1px solid rgba(255,255,255,.11); background:rgba(0,0,0,.16);
+}
+.pref-panel-head{display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px}
+.pref-panel-head b{font-size:11.5px; color:#9fdfff}
+.pref-panel-hint{color:var(--muted); font-size:10px; flex:1 1 auto; line-height:1.4}
+.pref-analysis-tree{
+  max-height:220px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;
+  font-size:11px; line-height:1.5;
+}
+.pref-tree-node{margin-left:0}
+.pref-tree-children{margin-left:13px; border-left:1px dashed rgba(255,255,255,.12); padding-left:7px}
+.pref-tree-details>summary{cursor:pointer; color:var(--muted); padding:2px 0; list-style:none; user-select:none}
+.pref-tree-details>summary::-webkit-details-marker{display:none}
+.pref-tree-details>summary::before{content:'▸ '; color:#9fdfff}
+.pref-tree-details[open]>summary::before{content:'▾ '}
+.pref-tree-open{
+  display:flex; align-items:center; gap:6px; width:100%; text-align:left; cursor:pointer;
+  border:1px solid transparent; background:transparent; color:var(--txt); border-radius:6px;
+  padding:3px 5px; font:inherit; font-family:inherit;
+}
+.pref-tree-open:hover,.pref-tree-open.on{background:rgba(86,190,255,.12); border-color:rgba(86,190,255,.35)}
+.pref-tree-name{flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-tree-badge{flex:0 0 auto; color:var(--muted); font-size:9.5px}
+.pref-tree-badge.stale{color:#fcd34d}
+.pref-offline-status{color:var(--muted); font-size:10.5px; line-height:1.5; margin-bottom:5px; white-space:pre-wrap}
+.pref-offline-list{display:flex; flex-direction:column; gap:4px; max-height:170px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin}
+.pref-offline-row{
+  display:flex; align-items:center; gap:6px; padding:4px 6px; border-radius:7px;
+  border:1px solid rgba(255,255,255,.08); background:rgba(255,255,255,.025);
+}
+.pref-offline-main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:1px}
+.pref-offline-path{font-size:10.5px; color:var(--txt); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-offline-sub{font-size:9.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-offline-chip{
+  flex:0 0 auto; font-size:9.5px; padding:1px 6px; border-radius:999px;
+  border:1px solid rgba(255,255,255,.14); color:var(--muted);
+}
+.pref-offline-chip.waiting{color:#fde68a; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.08)}
+.pref-offline-chip.running{color:#bde7ff; border-color:rgba(86,190,255,.45); background:rgba(86,190,255,.12)}
+.pref-offline-chip.done{color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(74,222,128,.08)}
+.pref-offline-chip.error{color:#fecaca; border-color:rgba(248,113,113,.4); background:rgba(239,68,68,.10)}
+.pref-offline-actions{display:flex; gap:4px; flex:0 0 auto}
+.pref-offline-actions .small{padding:2px 6px; font-size:10px}
 .pref-analysis-sections{padding-top:8px; padding-bottom:2px; flex:0 0 auto}
 .pref-result-sec{
   border:1px solid rgba(255,255,255,.09); background:rgba(0,0,0,.13);

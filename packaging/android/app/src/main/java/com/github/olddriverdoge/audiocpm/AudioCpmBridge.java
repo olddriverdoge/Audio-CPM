@@ -7,7 +7,9 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
@@ -58,6 +60,27 @@ public class AudioCpmBridge {
         if (p.endsWith(".wv")) return "audio/x-wavpack";
         if (p.endsWith(".dsf") || p.endsWith(".dff")) return "audio/x-dsf";
         return "audio/*";
+    }
+
+    /** 电池状态：只读系统 sticky broadcast，不注册常驻广播/定时器，零后台轮询开销。 */
+    public static String batteryStatus() {
+        try {
+            Context ctx = AudioCpmApp.get();
+            Intent it = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (it == null) return "{\"ok\":false,\"error\":\"no battery broadcast\"}";
+            int level = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            int status = it.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int plugged = it.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            if (level < 0 || scale <= 0) return "{\"ok\":false,\"error\":\"no battery level\"}";
+            boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL || plugged != 0;
+            double pct = Math.max(0.0, Math.min(100.0, level * 100.0 / scale));
+            return "{\"ok\":true,\"charging\":" + charging + ",\"percent\":"
+                    + String.format(java.util.Locale.US, "%.1f", pct) + ",\"source\":\"android\"}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + esc(String.valueOf(t)) + "\"}";
+        }
     }
 
     /** YAMNet 本地语义分析是否可用（模型随 assets 打包）。 */

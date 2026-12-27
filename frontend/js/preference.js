@@ -21,6 +21,11 @@ const PrefUI = (() => {
   let fwAnalysis = null;
   let pendingAnalysisOpen = false;
   let badgeRaf = 0;
+  let analysisTree = null;
+  let offlineStatus = null;
+  let offlinePollTimer = 0;
+  let offlinePanelOpen = false;
+  let historyPanelOpen = false;
   const LAST_ANALYSIS_KEY = 'ac3_pref_analysis_last';
 
   function labelOf(path) {
@@ -358,7 +363,7 @@ const PrefUI = (() => {
         if (r && r.state) applyState(r.state);
         const t = (r && r.training) || {};
         if (t.running) {
-          trainingTimer = setTimeout(tick, 700);
+          trainingTimer = setTimeout(tick, 1200);
         } else {
           await refresh();
           loadSemanticDebug();
@@ -462,6 +467,10 @@ const PrefUI = (() => {
       } else if (data.status === 'error') {
         prog.textContent = '分析失败：' + (data.error || '未知错误');
         prog.classList.remove('hidden');
+      } else if (data.cached && data.stale) {
+        prog.textContent = '已恢复上次分析结果（由旧模型 ' + (data.modelVersion || '') +
+          ' 生成，可能已过期）；点右上角「刷新」可用当前模型重新分析。';
+        prog.classList.remove('hidden');
       } else if (data.cached) {
         prog.textContent = '已恢复上次分析结果；点右上角「刷新」可重新分析。';
         prog.classList.remove('hidden');
@@ -497,6 +506,7 @@ const PrefUI = (() => {
 
   function closeAnalysis() {
     stopAnalysisPoll();
+    stopOfflinePoll();
     analysisSeq++;
     if (fwAnalysis) fwAnalysis.close();
     else {
@@ -526,10 +536,10 @@ const PrefUI = (() => {
     let last = null;
     try { last = Store.get(LAST_ANALYSIS_KEY, null); } catch (_) {}
     if (last && last.dir) {
-      openFolderAnalysis(last.dir, 'restore', {restore: true});
+      openFolderAnalysis(last.dir, 'restore', {restore: true, include: last.includeSubdirs !== false});
       return;
     }
-    showAnalysisEmpty('在曲库或文件管理进入文件夹后点「喜好分析」；结果会按文件夹保存，下次可直接打开。');
+    showAnalysisEmpty('在曲库或文件管理进入文件夹后点「喜好分析」或「加入离线队列」；结果会按文件夹保存，下次可直接打开，也可在「已分析文件夹」里按目录结构浏览。');
   }
 
   async function openFolderAnalysis(dir, entry, opts) {
@@ -537,7 +547,8 @@ const PrefUI = (() => {
     if (!plainDir) { Utils.toast('先进入一个本地文件夹', 'warn'); return; }
     if (!openAnalysisWindow()) return;
     const force = !!(opts && opts.force);
-    const include = true;
+    const include = !(opts && opts.include === false);
+    const cachedOnly = !!(opts && opts.cachedOnly);
     const same = analysisDir === plainDir && analysisInclude === include;
     const refreshBtn = document.getElementById('pref-analysis-refresh');
     if (refreshBtn) refreshBtn.disabled = false;
@@ -571,6 +582,14 @@ const PrefUI = (() => {
           return;
         }
       } catch (_) {}
+      if (seq !== analysisSeq) return;
+      if (cachedOnly) {
+        Utils.toast('这个文件夹的分析结果已被清理，请重新分析', 'warn');
+        return;
+      }
+    } else if (cachedOnly) {
+      // force+cachedOnly 不成立，保护性返回
+      return;
     }
     if (seq !== analysisSeq) return;
     const meta = document.getElementById('pref-analysis-meta');
@@ -625,8 +644,12 @@ const PrefUI = (() => {
           throw new Error((d && d.error) || '分析任务丢失');
         }
         paintAnalysis(d);
-        if (d.running) analysisTimer = setTimeout(tick, 550);
-        else analysisJob = '';
+        if (d.running) analysisTimer = setTimeout(tick, 1000);
+        else {
+          analysisJob = '';
+          loadAnalysisTree();
+          if (offlinePanelOpen) loadOfflineStatus();
+        }
       } catch (e) {
         if (seq !== analysisSeq) return;
         const prog = document.getElementById('pref-analysis-progress');
@@ -634,6 +657,258 @@ const PrefUI = (() => {
       }
     };
     tick();
+  }
+
+  /* ---------- 已分析文件夹：按目录层级浏览历史结果 ---------- */
+  function fmtClock(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return '—';
+    const d = new Date(n * 1000);
+    const now = new Date();
+    const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    if (d.toDateString() === now.toDateString()) return hm;
+    return (d.getMonth() + 1) + '-' + d.getDate() + ' ' + hm;
+  }
+
+  function baseName(p) {
+    const s = plain(p);
+    const parts = s.split(/[\\/]+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : s;
+  }
+
+  function treeOpenBtnHtml(node) {
+    const c = node.counts || {};
+    const badge = (node.stale ? '旧模型 · ' : '') + '喜欢' + (c.liked || 0) + ' / 不喜欢' + (c.disliked || 0);
+    return '<button type="button" class="pref-tree-open" data-tree-dir="' + esc(node.dir) +
+      '" data-tree-include="' + (node.includeSubdirs === false ? '0' : '1') +
+      '" title="' + esc(node.dir) + '"><span class="pref-tree-name">' + esc(node.name || baseName(node.dir)) +
+      '</span><span class="pref-tree-badge' + (node.stale ? ' stale' : '') + '">' + esc(badge) + '</span></button>';
+  }
+
+  function treeNodeHtml(node, depth) {
+    // 把“只有一个未分析子节点”的路径链折叠成一行（如 storage / emulated / 0 / Music），
+    // 避免单文件夹在深层绝对路径下展开出一长串无意义层级。
+    let cur = node;
+    let label = cur.name || baseName(cur.dir);
+    while (!cur.cached && (cur.children || []).length === 1 && !cur.children[0].cached) {
+      cur = cur.children[0];
+      label += ' / ' + (cur.name || baseName(cur.dir));
+    }
+    const kids = cur.children || [];
+    if (kids.length) {
+      const open = depth < 2 ? ' open' : '';
+      return '<details class="pref-tree-details"' + open + '><summary>' + esc(label) +
+        (cur.cached ? ' <span class="pref-tree-badge' + (cur.stale ? ' stale' : '') + '">已分析</span>' : '') +
+        '</summary><div class="pref-tree-children">' +
+        (cur.cached ? treeOpenBtnHtml(cur) : '') +
+        kids.map(ch => treeNodeHtml(ch, depth + 1)).join('') +
+        '</div></details>';
+    }
+    return cur.cached ? ('<div class="pref-tree-node">' + treeOpenBtnHtml(cur) + '</div>') : '';
+  }
+
+  function renderAnalysisTree(r) {
+    const treeEl = document.getElementById('pref-analysis-tree');
+    const cnt = document.getElementById('pref-analysis-history-count');
+    analysisTree = r || null;
+    if (cnt) cnt.textContent = String((r && (r.count || (r.folders || []).length)) || 0);
+    if (!treeEl) return;
+    const tree = (r && r.tree) || [];
+    if (!r || !r.ok || !tree.length) {
+      treeEl.innerHTML = '<div class="pref-result-empty">还没有分析记录。在曲库或文件管理进入一个文件夹点「喜好分析」或「加入离线队列」，完成后会按文件夹结构显示在这里。</div>';
+      return;
+    }
+    treeEl.innerHTML = tree.map(n => treeNodeHtml(n, 0)).join('');
+    treeEl.querySelectorAll('[data-tree-dir]').forEach(btn => {
+      if (keyOf(btn.dataset.treeDir) === keyOf(analysisDir)) btn.classList.add('on');
+    });
+  }
+
+  async function loadAnalysisTree() {
+    try {
+      const r = await Api.prefAnalysisFolders();
+      renderAnalysisTree(r);
+      return r;
+    } catch (e) {
+      const treeEl = document.getElementById('pref-analysis-tree');
+      if (treeEl) treeEl.innerHTML = '<div class="pref-result-empty">读取已分析文件夹失败：' + esc(e.message || e) + '</div>';
+      return null;
+    }
+  }
+
+  /* ---------- 离线分析队列与 5 分钟充电门槛调度 ---------- */
+  function offlineTaskHtml(t) {
+    const p = t.path || plain(t.dir || '');
+    const status = t.status || 'waiting';
+    const chip = {waiting: '等待条件', running: '分析中', done: '已完成', error: '失败'}[status] || status;
+    const sub = [];
+    sub.push(t.includeSubdirs === false ? '仅当前目录' : '包含子目录');
+    if (status === 'waiting') sub.push('等待：充电且电量>80%');
+    else if (status === 'running') sub.push('进度 ' + (t.done || 0) + '/' + (t.total || 0));
+    else if (status === 'done') {
+      const c = t.counts || null;
+      sub.push('已分析 ' + (t.total || 0) + ' 首' + (c ? (' · 可能喜欢 ' + (c.liked || 0) + ' / 可能不喜欢 ' + (c.disliked || 0)) : ''));
+    } else if (status === 'error') sub.push('失败：' + (t.error || '未知错误'));
+    if (t.modelVersion) sub.push('模型 ' + t.modelVersion);
+    sub.push('加入 ' + fmtClock(t.createdAt));
+    const actions = [];
+    if (status === 'done') {
+      actions.push('<button type="button" class="small" data-offline-view="' + t.id + '">查看</button>');
+    }
+    if (status !== 'running') {
+      actions.push('<button type="button" class="small" data-offline-remove="' + t.id + '">移除</button>');
+    }
+    return '<div class="pref-offline-row" data-offline-id="' + t.id + '">' +
+      '<div class="pref-offline-main"><span class="pref-offline-path" title="' + esc(p) + '">' + esc(baseName(p)) + '</span>' +
+      '<span class="pref-offline-sub" title="' + esc(sub.join(' · ')) + '">' + esc(sub.join(' · ')) + '</span></div>' +
+      '<span class="pref-offline-chip ' + esc(status) + '">' + esc(chip) + '</span>' +
+      '<span class="pref-offline-actions">' + actions.join('') + '</span></div>';
+  }
+
+  function stopOfflinePoll() {
+    if (offlinePollTimer) { clearTimeout(offlinePollTimer); offlinePollTimer = 0; }
+  }
+
+  function scheduleOfflinePoll() {
+    stopOfflinePoll();
+    if (!offlinePanelOpen || !offlineStatus) return;
+    const c = offlineStatus.counts || {};
+    const sch = offlineStatus.scheduler || {};
+    let ms = 0;
+    if ((c.running || 0) > 0 || sch.trainingRunning) ms = 5000;      // 只有任务真正在跑才 5 秒刷新进度
+    else if ((c.waiting || 0) > 0) ms = 30000;                         // 仅等待时低频刷新，避免高频探测
+    if (ms) offlinePollTimer = setTimeout(() => { offlinePollTimer = 0; loadOfflineStatus(); }, ms);
+  }
+
+  function renderOffline(st) {
+    offlineStatus = st || null;
+    const sch = (st && st.scheduler) || {};
+    const counts = (st && st.counts) || {};
+    const pending = (counts.waiting || 0) + (counts.running || 0);
+    const cnt = document.getElementById('pref-analysis-offline-count');
+    if (cnt) cnt.textContent = String(pending || ((st && st.tasks) || []).length || 0);
+    const box = document.getElementById('pref-offline-status');
+    if (box) {
+      if (!st) box.textContent = '正在读取离线任务状态…';
+      else {
+        const lines = [];
+        const intervalMin = Math.max(1, Math.round(Number(sch.intervalSec || 300) / 60));
+        lines.push('规则：' + (sch.gateText || '正在充电且电量高于 80%') + ' · 每 ' + intervalMin + ' 分钟检查一次');
+        const next = Number(sch.nextCheckAt) || 0;
+        if (next) {
+          const mins = Math.max(0, Math.ceil((next * 1000 - Date.now()) / 60000));
+          lines.push('下次检查：' + fmtClock(next) + '（约 ' + mins + ' 分钟后）');
+        } else {
+          lines.push('下次检查：调度线程尚未启动');
+        }
+        const lc = sch.lastCheck;
+        if (lc) {
+          lines.push('上次检查：' + fmtClock(lc.at) + ' · ' + (lc.charging ? '充电中' : '未充电') +
+            ' · 电量 ' + Math.round(Number(lc.percent) || 0) + '% · ' + (lc.eligible ? '满足条件' : '未满足'));
+        } else {
+          lines.push('上次检查：尚未检查（打开界面不会探测电池）');
+        }
+        if (sch.lastOutcome) lines.push('最近结果：' + sch.lastOutcome);
+        if (sch.trainingRunning) lines.push('模型训练正在运行…');
+        if (sch.workerRunning) lines.push('离线分析正在运行…');
+        if (!sch.started) lines.push('提示：后台调度线程未启动，可点「立即检查」手动判断一次。');
+        box.textContent = lines.join('\n');
+      }
+    }
+    const list = document.getElementById('pref-offline-list');
+    if (list) {
+      const tasks = (st && st.tasks) || [];
+      list.innerHTML = tasks.length ? tasks.map(offlineTaskHtml).join('') :
+        '<div class="pref-result-empty">队列为空：在某个文件夹的「喜好分析」窗口里点「加入离线队列」，就会在这里排队。</div>';
+    }
+    scheduleOfflinePoll();
+  }
+
+  async function loadOfflineStatus() {
+    try {
+      const st = await Api.prefOfflineStatus();
+      renderOffline(st);
+      return st;
+    } catch (e) {
+      const box = document.getElementById('pref-offline-status');
+      if (box) box.textContent = '读取离线任务状态失败：' + (e.message || e);
+    }
+  }
+
+  function setHistoryPanel(open) {
+    historyPanelOpen = !!open;
+    const panel = document.getElementById('pref-analysis-history');
+    const btn = document.getElementById('pref-analysis-history-toggle');
+    if (panel) panel.classList.toggle('hidden', !historyPanelOpen);
+    if (btn) btn.classList.toggle('on', historyPanelOpen);
+    if (historyPanelOpen) loadAnalysisTree();
+  }
+
+  function setOfflinePanel(open) {
+    offlinePanelOpen = !!open;
+    const panel = document.getElementById('pref-analysis-offline');
+    const btn = document.getElementById('pref-analysis-offline-toggle');
+    if (panel) panel.classList.toggle('hidden', !offlinePanelOpen);
+    if (btn) btn.classList.toggle('on', offlinePanelOpen);
+    if (offlinePanelOpen) loadOfflineStatus();
+    else stopOfflinePoll();
+  }
+
+  async function addCurrentToOfflineQueue() {
+    if (!analysisDir) { Utils.toast('先进入一个本地文件夹再添加离线任务', 'warn'); return; }
+    try {
+      const r = await Api.prefOfflineAdd(analysisDir, analysisInclude);
+      if (!r || !r.ok) throw new Error((r && r.error) || '加入队列失败');
+      if (r.status) renderOffline(r.status);
+      setOfflinePanel(true);
+      Utils.toast(r.existing ? '这个文件夹已经在离线队列中' : '已加入离线队列：充电且电量>80% 时每 5 分钟调度一次');
+    } catch (e) {
+      Utils.toast((e.message || String(e)), 'err');
+    }
+  }
+
+  async function removeOfflineTask(id) {
+    try {
+      const r = await Api.prefOfflineRemove(id);
+      if (!r || !r.ok) throw new Error((r && r.error) || '移除失败');
+      if (r.status) renderOffline(r.status);
+    } catch (e) {
+      Utils.toast((e.message || String(e)), 'err');
+    }
+  }
+
+  async function clearDoneOffline() {
+    if (!window.confirm('清除已完成和失败的离线任务记录？等待中/运行中的任务不受影响。')) return;
+    try {
+      const r = await Api.prefOfflineClear();
+      if (!r || !r.ok) throw new Error((r && r.error) || '清除失败');
+      renderOffline(r.status);
+    } catch (e) {
+      Utils.toast((e.message || String(e)), 'err');
+    }
+  }
+
+  async function checkOfflineNow() {
+    const btn = document.getElementById('pref-offline-check');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await Api.prefOfflineCheck();
+      if (!r || !r.ok) throw new Error((r && r.error) || '检查失败');
+      const tick = r.tick || {};
+      if (r.status) renderOffline(r.status);
+      if (tick.eligible) {
+        const acts = tick.actions || [];
+        if (acts.indexOf('train') >= 0) Utils.toast('满足条件，已开始自动训练；离线队列稍后继续');
+        else if (acts.indexOf('analysis') >= 0) Utils.toast('满足条件，已开始处理离线分析队列');
+        else Utils.toast(tick.reason || '满足条件，但没有待处理任务');
+      } else {
+        Utils.toast(tick.reason || '当前不满足充电且电量>80%的条件');
+      }
+    } catch (e) {
+      Utils.toast('检查失败：' + (e.message || e), 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   /* ---------- 事件绑定 ---------- */
@@ -720,12 +995,14 @@ const PrefUI = (() => {
       defH: Math.min(560, Math.max(300, window.innerHeight - 170)),
       minW: 320, minH: 240,
       onOpen: () => {
+        loadAnalysisTree();
+        loadOfflineStatus();
         if (pendingAnalysisOpen) { pendingAnalysisOpen = false; return; }
         restoreLastAnalysis();
       }
     });
     fwAnalysis.onToggle(open => {
-      if (!open) { stopAnalysisPoll(); analysisSeq++; }
+      if (!open) { stopAnalysisPoll(); stopOfflinePoll(); analysisSeq++; }
     });
     const refresh = document.getElementById('pref-analysis-refresh');
     if (refresh) refresh.addEventListener('click', e => {
@@ -733,10 +1010,62 @@ const PrefUI = (() => {
       if (!analysisDir) { Utils.toast('先进入一个本地文件夹再分析', 'warn'); return; }
       openFolderAnalysis(analysisDir, 'refresh', {force: true});
     });
+    const qadd = document.getElementById('pref-analysis-queue-add');
+    if (qadd) qadd.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); addCurrentToOfflineQueue();
+    });
+    const htoggle = document.getElementById('pref-analysis-history-toggle');
+    if (htoggle) htoggle.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); setHistoryPanel(!historyPanelOpen);
+    });
+    const hreload = document.getElementById('pref-analysis-history-reload');
+    if (hreload) hreload.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); loadAnalysisTree();
+    });
+    const otoggle = document.getElementById('pref-analysis-offline-toggle');
+    if (otoggle) otoggle.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); setOfflinePanel(!offlinePanelOpen);
+    });
+    const oreload = document.getElementById('pref-offline-reload');
+    if (oreload) oreload.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); loadOfflineStatus();
+    });
+    const oclear = document.getElementById('pref-offline-clear');
+    if (oclear) oclear.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); clearDoneOffline();
+    });
+    const ocheck = document.getElementById('pref-offline-check');
+    if (ocheck) ocheck.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation(); checkOfflineNow();
+    });
     win.addEventListener('click', e => {
       const row = e.target.closest('[data-pref-result-path]');
       if (row) {
         try { PlayMgr.play(row.dataset.prefResultPath); } catch (_) {}
+        return;
+      }
+      const tbtn = e.target.closest('[data-tree-dir]');
+      if (tbtn) {
+        e.preventDefault(); e.stopPropagation();
+        openFolderAnalysis(tbtn.dataset.treeDir, 'history', {
+          include: tbtn.dataset.treeInclude !== '0', cachedOnly: true, restore: true
+        });
+        return;
+      }
+      const vbtn = e.target.closest('[data-offline-view]');
+      if (vbtn && offlineStatus) {
+        const id = Number(vbtn.dataset.offlineView);
+        const task = (offlineStatus.tasks || []).find(t => Number(t.id) === id);
+        if (task) openFolderAnalysis(task.path || plain(task.dir), 'offline', {
+          include: task.includeSubdirs !== false, cachedOnly: true, restore: true
+        });
+        return;
+      }
+      const rbtn = e.target.closest('[data-offline-remove]');
+      if (rbtn) {
+        e.preventDefault(); e.stopPropagation();
+        removeOfflineTask(Number(rbtn.dataset.offlineRemove));
+        return;
       }
     });
     if (typeof NavHub !== 'undefined') {
@@ -786,8 +1115,9 @@ const PrefUI = (() => {
     observeBadges();
     refresh();
     loadSemanticDebug();
-    // 原生队列/浮窗切歌时同步一次播放页控件
-    setInterval(paintPlayer, 900);
+    loadAnalysisTree();
+    // 播放页评价控件由 Player.onMeta（切歌/清空/同步）和 applyState（评价变化）事件驱动，
+    // 不再每 900ms 定时刷新。
   }
 
   return {

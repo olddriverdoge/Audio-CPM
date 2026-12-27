@@ -17,6 +17,7 @@ _has_all = None
 _playback = None
 _semantic = None
 _semantic_available = False
+_battery = None
 
 
 def available() -> bool:
@@ -47,7 +48,7 @@ def register() -> bool:
     Bridge, _impl = _bridge_class()
     if Bridge is None:
         return False
-    global _open_external, _has_all, _playback, _semantic, _semantic_available
+    global _open_external, _has_all, _playback, _semantic, _semantic_available, _battery
     try:
         _open_external = lambda path, pkg, act: json.loads(Bridge.open(path, pkg or '', act or ''))
     except Exception:
@@ -62,6 +63,11 @@ def register() -> bool:
     except Exception:
         _semantic = None
         _semantic_available = False
+    try:
+        if hasattr(Bridge, "batteryStatus"):
+            _battery = lambda: json.loads(Bridge.batteryStatus())
+    except Exception:
+        _battery = None
     try:
         def _call(method, *args):
             return json.loads(getattr(Bridge, method)(*args))
@@ -99,6 +105,16 @@ def register() -> bool:
     except Exception:
         pass
     return available()
+
+
+def battery_status():
+    """Android BatteryManager sticky broadcast 读取充电/电量；非 Android 返回 None。"""
+    if _battery is None:
+        return None
+    try:
+        return _battery()
+    except Exception:
+        return None
 
 
 def open_external(path: str, pkg: str = '', act: str = ''):

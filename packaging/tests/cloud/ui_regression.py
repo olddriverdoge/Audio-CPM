@@ -2585,6 +2585,55 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
         self.check("preference: folder analysis from browse and library", folder_analysis_both_entries)
 
 
+        def analysis_history_and_offline_ui():
+            page.evaluate("App.openModule('analysis')")
+            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function("""() => {
+              const p = document.getElementById('pref-analysis-progress').textContent || '';
+              return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
+            }""", timeout=15000)
+            # 已分析文件夹：按目录树展示，可点击恢复
+            page.click("#pref-analysis-history-toggle")
+            page.wait_for_function("() => !document.getElementById('pref-analysis-history').classList.contains('hidden')", timeout=3000)
+            page.wait_for_function("() => document.querySelectorAll('#pref-analysis-tree [data-tree-dir]').length >= 1", timeout=8000)
+            hist_count = int((page.inner_text("#pref-analysis-history-count") or '0').strip() or 0)
+            self.require(hist_count >= 1, f"history count not shown: {hist_count}")
+            first = page.locator("#pref-analysis-tree [data-tree-dir]").first
+            tree_dir = first.get_attribute("data-tree-dir")
+            self.require("Pref Folder" in (tree_dir or ""), f"unexpected tree node: {tree_dir}")
+            first.click()
+            page.wait_for_function("""() => {
+              const p = document.getElementById('pref-analysis-progress').textContent || '';
+              return p.indexOf('已恢复上次分析结果') >= 0;
+            }""", timeout=8000)
+            self.require(page.locator("#pref-liked-list .pref-result-row").count() +
+                         page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
+                         "history tree click did not restore result rows")
+            page.click("#pref-analysis-history-toggle")
+            page.wait_for_function("() => document.getElementById('pref-analysis-history').classList.contains('hidden')", timeout=3000)
+
+            # 离线队列：展示 5 分钟/80% 规则；可从当前分析文件夹加入并移除
+            page.click("#pref-analysis-offline-toggle")
+            page.wait_for_function("() => !document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
+            page.wait_for_function("() => (document.getElementById('pref-offline-status').textContent || '').indexOf('每 5 分钟') >= 0", timeout=8000)
+            status_text = page.inner_text("#pref-offline-status")
+            self.require("80%" in status_text and "下次检查" in status_text, f"offline status text incomplete: {status_text}")
+            page.click("#pref-analysis-queue-add")
+            page.wait_for_function("() => document.querySelectorAll('#pref-offline-list .pref-offline-row').length >= 1", timeout=8000)
+            row_text = page.inner_text("#pref-offline-list")
+            self.require("Pref Folder" in row_text and "等待" in row_text, f"queued folder row invalid: {row_text}")
+            page.click("#pref-offline-list [data-offline-remove]")
+            page.wait_for_function("() => document.querySelectorAll('#pref-offline-list .pref-offline-row').length === 0", timeout=8000)
+            self.require("队列为空" in page.inner_text("#pref-offline-list"), "offline queue empty hint missing")
+            page.click("#pref-analysis-offline-toggle")
+            page.wait_for_function("() => document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
+            page.click("#pref-analysis-close")
+            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
+            return f"history tree ({hist_count} folders) restores results; offline panel shows 5min/80% gate and queue add/remove"
+
+        self.check("preference: analysis history tree and offline queue controls", analysis_history_and_offline_ui)
+
+
     def test_space_ui(self):
         page = self.page
 

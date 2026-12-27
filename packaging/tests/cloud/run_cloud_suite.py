@@ -150,6 +150,8 @@ def main() -> int:
         "AC2_PORT": str(port),
         "AC2_HOST": "127.0.0.1",
         "PYTHONUNBUFFERED": "1",
+        # 允许 /api/preference/offline/check 注入假电池，验证充电 + SOC 门槛。
+        "AC2_TEST_MODE": "1",
         # 更新检查固定到本地假 feed，避免公网 GitHub 限流影响回归结果。
         "AC2_APP_VERSION": "0.5.3",
         "AC2_APP_VERSION_CODE": "83",

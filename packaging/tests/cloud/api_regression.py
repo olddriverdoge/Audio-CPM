@@ -973,6 +973,200 @@ class ApiRegression:
 
         self.check("folder analysis returns ranked liked + disliked", analyze_folder)
 
+        def _wait_analysis(dir_ref, include=True, timeout=60):
+            d = self.jpost("/api/preference/analyze", {"dir": dir_ref, "includeSubdirs": bool(include)})
+            self.require(d.get("ok") is True and d.get("job"), f"analyze start {dir_ref}: {d}")
+            job = d["job"]
+            deadline = time.time() + timeout
+            out = {}
+            while time.time() < deadline:
+                out = self.jget("/api/preference/analysis_state", params={"job": job})
+                if not out.get("running"):
+                    break
+                time.sleep(0.15)
+            self.require(out.get("ok") and out.get("status") == "done", f"analysis not done: {out}")
+            return out
+
+        def _find_tree_node_by_dir(nodes, target):
+            target = target.replace("local:", "")
+            for n in nodes or []:
+                if n.get("dir") == target and n.get("cached") is True:
+                    return n
+                got = _find_tree_node_by_dir(n.get("children") or [], target)
+                if got:
+                    return got
+            return None
+
+        def analysis_tree_and_history():
+            _wait_analysis(fx["ui_pref_dir"], True)
+            r = self.jget("/api/preference/analysis_folders")
+            self.require(r.get("ok") is True and int(r.get("count") or 0) >= 2, f"analysis folders: {r}")
+            active = (self.jget("/api/preference/state").get("model") or {}).get("id")
+            self.require(int(r.get("activeModelId") or 0) == int(active or 0), "activeModelId mismatch")
+            roots = [n.get("name") for n in (r.get("tree") or [])]
+            self.require(bool(roots), f"folder tree empty: {r.get('tree')}")
+            ui_node = _find_tree_node_by_dir(r.get("tree") or [], fx["ui_pref_dir"])
+            api_node = _find_tree_node_by_dir(r.get("tree") or [], fx["pref_dir"])
+            self.require(ui_node and ui_node.get("cached") is True and
+                         int((ui_node.get("counts") or {}).get("total") or 0) >= 3,
+                         f"ui pref folder node invalid: {ui_node}")
+            self.require(api_node and api_node.get("cached") is True and
+                         int((api_node.get("counts") or {}).get("total") or 0) >= 2,
+                         f"api pref folder node invalid: {api_node}")
+            self.require(ui_node.get("stale") is False and api_node.get("stale") is False,
+                         "fresh analysis unexpectedly marked stale")
+            cache = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["ui_pref_dir"], "includeSubdirs": "1"})
+            self.require(cache.get("hit") is True and (cache.get("state") or {}).get("cached") is True and
+                         (cache.get("state") or {}).get("stale") is False,
+                         f"cached ui analysis should be fresh: {cache}")
+            return f"tree roots={roots} → cached nodes by full dir with counts + fresh cache restore"
+
+        self.check("analysis history builds a folder tree with cached counts", analysis_tree_and_history)
+
+        def offline_queue_gate():
+            st = self.jget("/api/preference/offline/status")
+            sch = st.get("scheduler") or {}
+            self.require(st.get("ok") is True and abs(float(sch.get("intervalSec") or 0) - 300.0) < 0.01,
+                         f"offline interval should be 300s: {sch}")
+            self.require(abs(float(sch.get("socMin") or 0) - 80.0) < 0.01 and "80" in (sch.get("gateText") or ""),
+                         f"offline soc gate should be >80%: {sch}")
+            self.require(float(sch.get("nextCheckAt") or 0) > 0 and sch.get("started") is True,
+                         f"scheduler thread should be started with nextCheckAt: {sch}")
+            add = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True})
+            self.require(add.get("ok") is True and add.get("id"), f"offline add: {add}")
+            dup = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True})
+            self.require(dup.get("ok") is True and dup.get("existing") is True and dup.get("id") == add.get("id"),
+                         f"duplicate offline add should reuse task: {dup}")
+            add2 = self.jpost("/api/preference/offline/add", {"dir": fx["ui_pref_dir"], "includeSubdirs": False})
+            self.require(add2.get("ok") is True and add2.get("id"), f"offline add2: {add2}")
+            for battery, why in (({"charging": False, "percent": 95}, "not charging"),
+                                 ({"charging": True, "percent": 80}, "soc == 80")):
+                chk = self.jpost("/api/preference/offline/check", {"battery": battery})
+                tick = chk.get("tick") or {}
+                self.require(chk.get("ok") is True and tick.get("eligible") is False and
+                             not (tick.get("actions") or []), f"{why} should not trigger: {tick}")
+                c = (chk.get("status") or {}).get("counts") or {}
+                self.require(c.get("waiting") == 2 and c.get("done") == 0,
+                             f"{why} changed queue: {c}")
+                lc = ((chk.get("status") or {}).get("scheduler") or {}).get("lastCheck") or {}
+                self.require(lc.get("charging") == battery["charging"] and
+                             abs(float(lc.get("percent") or 0) - battery["percent"]) < 0.01,
+                             f"lastCheck not persisted: {lc}")
+            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 81}})
+            tick = chk.get("tick") or {}
+            self.require(tick.get("eligible") is True and "analysis" in (tick.get("actions") or []),
+                         f"charging + >80% should start offline analysis: {tick}")
+            deadline = time.time() + 75
+            st = {}
+            while time.time() < deadline:
+                st = self.jget("/api/preference/offline/status")
+                c = st.get("counts") or {}
+                if c.get("waiting") == 0 and c.get("running") == 0 and not (st.get("scheduler") or {}).get("workerRunning"):
+                    break
+                time.sleep(0.25)
+            c = st.get("counts") or {}
+            self.require(c.get("done") == 2 and c.get("waiting") == 0 and c.get("running") == 0,
+                         f"offline worker did not finish both tasks: {c} tasks={st.get('tasks')}")
+            tasks = st.get("tasks") or []
+            self.require(all(t.get("status") == "done" and t.get("modelVersion") and
+                             int((t.get("counts") or {}).get("total") or 0) > 0 for t in tasks),
+                         f"offline done task payload invalid: {tasks}")
+            cache2 = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["ui_pref_dir"], "includeSubdirs": "0"})
+            self.require(cache2.get("hit") is True and (cache2.get("state") or {}).get("cached") is True,
+                         f"offline analysis result not cached: {cache2}")
+            rem = self.jpost("/api/preference/offline/remove", {"id": add.get("id")})
+            self.require(rem.get("ok") is True and len((rem.get("status") or {}).get("tasks") or []) == 1,
+                         f"offline remove failed: {rem}")
+            clr = self.jpost("/api/preference/offline/clear", {})
+            self.require(clr.get("ok") is True and (clr.get("status") or {}).get("tasks") == [],
+                         f"offline clear failed: {clr}")
+            return "5min/80% gate: rejects off-power & ==80, runs both queued folders, caches results"
+
+        self.check("offline queue only runs when charging and SOC > 80", offline_queue_gate)
+
+        def history_survives_retrain_and_marks_stale():
+            st0 = self.jget("/api/preference/state")
+            m0 = st0.get("model") or {}
+            d = self.jpost("/api/preference/train", {"force": True})
+            self.require(d.get("ok") is True, f"retrain start: {d}")
+            deadline = time.time() + 45
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(t.get("phase") == "done", f"retrain failed: {t}")
+            m1 = self.jget("/api/preference/state").get("model") or {}
+            self.require(int(m1.get("id") or 0) != int(m0.get("id") or 0), "retrain did not switch active model")
+            cache = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["pref_dir"], "includeSubdirs": "1"})
+            state = cache.get("state") or {}
+            self.require(cache.get("hit") is True and state.get("cached") is True,
+                         f"history cache deleted after retrain: {cache}")
+            self.require(state.get("stale") is True and int(state.get("cachedModelId") or 0) == int(m0.get("id") or 0),
+                         f"old-model fallback should be stale with original model id: {state.get('stale')}, {state.get('cachedModelId')} vs {m0.get('id')}")
+            tree = self.jget("/api/preference/analysis_folders")
+            api_node = _find_tree_node_by_dir(tree.get("tree") or [], fx["pref_dir"])
+            self.require(api_node and api_node.get("cached") is True and api_node.get("stale") is True,
+                         f"tree node should be marked stale after retrain: {api_node}")
+            return f"model {m0.get('id')}→{m1.get('id')}; old analysis kept and restorable as stale"
+
+        self.check("training keeps analysis history and marks old-model results stale", history_survives_retrain_and_marks_stale)
+
+        def auto_train_follows_same_gate():
+            for ref, rating in ((fx["pref_like_a"], 4), (fx["pref_like_b"], 3)):
+                d = self.jpost("/api/preference/feedback", {
+                    "path": ref, "action": "like", "rating": rating, "source": "api_test"})
+                self.require(d.get("ok") is True, f"new feedback before auto train: {d}")
+            st = self.jpost("/api/preference/settings", {"auto_train": True, "auto_threshold": 2})
+            self.require(st.get("ok") is True and st["auto"]["enabled"] is True, f"auto settings: {st}")
+            add = self.jpost("/api/preference/offline/add", {"dir": fx["ui_pref_dir"], "includeSubdirs": True})
+            self.require(add.get("ok") is True and add.get("id"), f"auto gate add: {add}")
+            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": False, "percent": 99}})
+            self.require((chk.get("tick") or {}).get("eligible") is False and
+                         "train" not in ((chk.get("tick") or {}).get("actions") or []),
+                         f"auto train should not run off-power: {chk.get('tick')}")
+            self.require((self.jget("/api/preference/train/state").get("training") or {}).get("running") is False,
+                         "training started without power gate")
+            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 90}})
+            tick = chk.get("tick") or {}
+            self.require(tick.get("eligible") is True and "train" in (tick.get("actions") or []),
+                         f"eligible should trigger auto training first: {tick}")
+            self.require("analysis" not in (tick.get("actions") or []),
+                         f"analysis should wait for training round: {tick}")
+            deadline = time.time() + 45
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(t.get("phase") == "done", f"auto training failed: {t}")
+            mid = self.jget("/api/preference/offline/status")
+            self.require((mid.get("counts") or {}).get("waiting") == 1 and (mid.get("counts") or {}).get("done") == 0,
+                         f"queue should stay waiting after train round: {mid.get('counts')}")
+            chk2 = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 90}})
+            tick2 = chk2.get("tick") or {}
+            self.require(tick2.get("eligible") is True and "analysis" in (tick2.get("actions") or []),
+                         f"next eligible tick should start queued analysis: {tick2}")
+            deadline = time.time() + 60
+            end = {}
+            while time.time() < deadline:
+                end = self.jget("/api/preference/offline/status")
+                c = end.get("counts") or {}
+                if c.get("waiting") == 0 and c.get("running") == 0 and not (end.get("scheduler") or {}).get("workerRunning"):
+                    break
+                time.sleep(0.25)
+            c = end.get("counts") or {}
+            self.require(c.get("done") == 1, f"queued analysis after auto training not done: {c} {end.get('tasks')}")
+            self.jpost("/api/preference/offline/clear", {})
+            return "auto training follows charging + SOC gate, wins the round, then queue runs next tick"
+
+        self.check("auto training follows the same charging/SOC gate and yields to the queue", auto_train_follows_same_gate)
+
         def settings_and_errors():
             st = self.jpost("/api/preference/settings", {"auto_train": False, "auto_threshold": 6})
             self.require(st.get("ok") is True and st["auto"]["enabled"] is False, f"settings: {st}")

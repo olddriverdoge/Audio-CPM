@@ -42,6 +42,12 @@ def main():
         threading.Thread(target=cache_policy.maintain_all, kwargs={"force": True}, daemon=True).start()
     except Exception:
         pass
+    # 偏好离线队列/自动训练：唯一调度线程，每 5 分钟检查一次“充电且 SOC>80%”。
+    try:
+        from .preference import preference
+        preference.start_scheduler()
+    except Exception as _e:
+        _log("cli: preference scheduler start failed: %s" % _e)
     print(f"数据目录: {DATA_DIR}")
     print(f"ffmpeg: {ffbin.FFMPEG}")
     print(f"预设配置文件: {TASK_PRESETS_FILE}")

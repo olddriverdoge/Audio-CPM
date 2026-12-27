@@ -55,6 +55,9 @@ SAMPLE_DENSE_MAX_SEC = 180.0
 SAMPLE_MAX_WINDOWS = 24
 MIN_TRAIN_SAMPLES = 2
 MAX_ANALYZE_FILES = 3000
+# 离线分析/自动训练统一节流：每 5 分钟只探测一次电池，只有“正在充电且电量 > 80%”才执行队列。
+OFFLINE_INTERVAL_SEC = 300.0
+OFFLINE_SOC_MIN = 80.0
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pref_meta (
@@ -133,6 +136,22 @@ CREATE TABLE IF NOT EXISTS analysis_cache (
     model_id INTEGER NOT NULL,
     result TEXT NOT NULL,
     updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS offline_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dir TEXT NOT NULL,
+    include_subdirs INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    progress_done INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    model_id INTEGER NOT NULL DEFAULT 0,
+    model_version TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    started_at REAL NOT NULL DEFAULT 0,
+    finished_at REAL NOT NULL DEFAULT 0,
+    UNIQUE(dir, include_subdirs)
 );
 """
 
@@ -1129,6 +1148,10 @@ class PreferenceStore:
             "startedAt": 0, "finishedAt": 0,
         }
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._scheduler_thread: Optional[threading.Thread] = None
+        self._scheduler_lock = threading.RLock()
+        self._offline_thread: Optional[threading.Thread] = None
+        self._offline_stop = threading.Event()
         _init_db()
 
     # ---------- meta ----------
@@ -1467,10 +1490,17 @@ class PreferenceStore:
                      json.dumps(meta, ensure_ascii=False), summary, started),
                 )
                 model_id = int(cur.lastrowid)
-                c.execute("DELETE FROM analysis_cache")
+            # 不删除旧模型生成的文件夹分析缓存：历史结果按目录保留，模型更新后
+            # 作为“旧模型结果”继续可浏览，重新分析时再覆盖为当前模型结果。
             self._meta_set("active_model_id", model_id)
             self._meta_set("last_train_event_id", max([int(l["event_id"]) for l in labels] or [0]))
             self._meta_set("last_trained_at", started)
+            if str(source or "").startswith("auto"):
+                att = self._meta_get("auto_train_attempt", {}) or {}
+                if isinstance(att, dict):
+                    att["ok"] = True
+                    att["finishedAt"] = time.time()
+                    self._meta_set("auto_train_attempt", att)
             self._train_state.update({
                 "running": False, "phase": "done", "message": "训练完成",
                 "done": len(samples), "total": len(labels), "error": "",
@@ -1482,6 +1512,16 @@ class PreferenceStore:
                 "running": False, "phase": "error", "message": "",
                 "error": str(e)[:240], "finishedAt": time.time(),
             })
+            try:
+                if str(source or "").startswith("auto"):
+                    att = self._meta_get("auto_train_attempt", {}) or {}
+                    if isinstance(att, dict):
+                        att["ok"] = False
+                        att["error"] = str(e)[:160]
+                        att["finishedAt"] = time.time()
+                        self._meta_set("auto_train_attempt", att)
+            except Exception:
+                pass
 
     def training_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -2039,7 +2079,6 @@ class PreferenceStore:
                 if row is None:
                     return {"ok": False, "error": "没有更早的模型版本"}
                 self._meta_set("active_model_id", int(row["id"]))
-                c.execute("DELETE FROM analysis_cache")
         except Exception as e:
             return {"ok": False, "error": str(e)[:160]}
         return {"ok": True, "state": self.state()}
@@ -2083,9 +2122,16 @@ class PreferenceStore:
                 "SELECT COUNT(*) FROM semantic_embeddings WHERE model=? AND version=?",
                 (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
             ).fetchone()[0])
+            offline_counts = {"waiting": 0, "running": 0, "done": 0, "error": 0}
+            for r in c.execute("SELECT status, COUNT(*) AS n FROM offline_tasks GROUP BY status").fetchall():
+                if r["status"] in offline_counts:
+                    offline_counts[r["status"]] = int(r["n"] or 0)
         auto_enabled = bool(self._meta_get("auto_train", True))
         threshold = int(self._meta_get("auto_threshold", 8) or 8)
-        charging = bool(is_charging())
+        cfg = self.scheduler_config()
+        sched = self._sched_state()
+        last_check = sched.get("lastCheck") if isinstance(sched.get("lastCheck"), dict) else None
+        eligible = bool(last_check.get("eligible")) if last_check else False
         model = None
         if active:
             model = {
@@ -2106,8 +2152,18 @@ class PreferenceStore:
             },
             "labels": labels_by_path,
             "training": self.training_state(),
-            "auto": {"enabled": auto_enabled, "charging": charging,
-                     "threshold": threshold, "canAuto": bool(charging and auto_enabled)},
+            # 只返回最近一次 5 分钟调度的电池快照，不在每次状态请求时探测电池。
+            "auto": {"enabled": auto_enabled,
+                     "charging": bool(last_check.get("charging")) if last_check else False,
+                     "soc": last_check.get("percent") if last_check else None,
+                     "socMin": cfg["socMin"], "intervalSec": cfg["intervalSec"],
+                     "eligible": eligible,
+                     "threshold": threshold, "canAuto": bool(eligible and auto_enabled),
+                     "lastCheckAt": sched.get("lastCheckAt", 0),
+                     "nextCheckAt": sched.get("nextCheckAt", 0),
+                     "lastCheck": last_check},
+            "offline": {"counts": offline_counts,
+                        "workerRunning": self._offline_worker_running()},
             "modelCount": model_count,
             "encoder": MODEL_VERSION,
             "acousticEncoder": ENCODER_VERSION,
@@ -2129,23 +2185,401 @@ class PreferenceStore:
                 pass
         return self.state()
 
-    def maybe_auto_train(self) -> None:
+    # ---------- 5 分钟离线调度：充电且电量 > 80% 才运行队列/自动训练 ----------
+    def scheduler_config(self) -> Dict[str, Any]:
         try:
-            if not bool(self._meta_get("auto_train", True)):
-                return
-            if not is_charging():
-                return
-            st = self.state()
-            tr = st.get("training") or {}
-            if tr.get("running"):
-                return
-            if int(st["counts"].get("newSinceTrain", 0)) < int((st.get("auto") or {}).get("threshold", 8)):
-                return
-            if int(st["counts"].get("liked", 0)) + int(st["counts"].get("disliked", 0)) < MIN_TRAIN_SAMPLES:
-                return
-            self.start_training(force=True, source="auto")
+            interval = float(os.environ.get("AC2_OFFLINE_INTERVAL_SEC") or OFFLINE_INTERVAL_SEC)
         except Exception:
-            pass
+            interval = OFFLINE_INTERVAL_SEC
+        try:
+            soc_min = float(os.environ.get("AC2_OFFLINE_SOC_MIN") or OFFLINE_SOC_MIN)
+        except Exception:
+            soc_min = OFFLINE_SOC_MIN
+        return {"intervalSec": max(1.0, interval), "socMin": max(0.0, min(100.0, soc_min))}
+
+    def _sched_state(self) -> Dict[str, Any]:
+        raw = self._meta_get("offline_scheduler", {})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _sched_save(self, st: Dict[str, Any]) -> None:
+        self._meta_set("offline_scheduler", st)
+
+    def _set_sched_outcome(self, text: str, **extra) -> None:
+        with self._scheduler_lock:
+            st = self._sched_state()
+            st["lastOutcome"] = str(text or "")
+            st["lastActionAt"] = time.time()
+            st.update(extra)
+            self._sched_save(st)
+
+    def start_scheduler(self) -> bool:
+        """启动唯一的 5 分钟后台调度线程（幂等）。"""
+        with self._scheduler_lock:
+            if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+                return True
+            cfg = self.scheduler_config()
+            st = self._sched_state()
+            st.setdefault("nextCheckAt", time.time() + cfg["intervalSec"])
+            st["intervalSec"] = cfg["intervalSec"]
+            st["socMin"] = cfg["socMin"]
+            self._sched_save(st)
+            th = threading.Thread(target=self._scheduler_loop, name="ac2-pref-scheduler", daemon=True)
+            self._scheduler_thread = th
+            th.start()
+            return True
+
+    def _scheduler_loop(self) -> None:
+        # 低频常驻：只按 nextCheckAt 睡眠（最长 30s 醒来确认一次时钟），不轮询电池/接口。
+        while True:
+            try:
+                st = self._sched_state()
+                cfg = self.scheduler_config()
+                next_at = float(st.get("nextCheckAt") or 0)
+                if next_at <= 0:
+                    next_at = time.time() + cfg["intervalSec"]
+                    with self._scheduler_lock:
+                        st = self._sched_state()
+                        st["nextCheckAt"] = next_at
+                        self._sched_save(st)
+                now = time.time()
+                if now < next_at:
+                    time.sleep(min(30.0, max(0.5, next_at - now)))
+                    continue
+                self.scheduler_tick(trigger="timer")
+                with self._scheduler_lock:
+                    st = self._sched_state()
+                    st["nextCheckAt"] = time.time() + cfg["intervalSec"]
+                    st["intervalSec"] = cfg["intervalSec"]
+                    st["socMin"] = cfg["socMin"]
+                    self._sched_save(st)
+            except Exception as e:
+                _log("scheduler loop error: %s" % e)
+                try:
+                    time.sleep(30.0)
+                except Exception:
+                    pass
+
+    def scheduler_tick(self, trigger: str = "timer",
+                       battery_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """一次调度判断：读一次电池，满足“充电且 SOC > 80%”才触发自动训练或离线分析。"""
+        cfg = self.scheduler_config()
+        bat = read_battery_state(battery_override)
+        percent = float(bat.get("percent") or 0.0)
+        eligible = bool(bat.get("charging") and percent > cfg["socMin"])
+        now = time.time()
+        last = {"at": now, "charging": bool(bat.get("charging")), "percent": round(percent, 1),
+                "eligible": eligible, "trigger": str(trigger), "source": bat.get("source", "")}
+        with self._scheduler_lock:
+            st = self._sched_state()
+            st["lastCheckAt"] = now
+            st["lastCheck"] = last
+            if not st.get("nextCheckAt"):
+                st["nextCheckAt"] = now + cfg["intervalSec"]
+            st["intervalSec"] = cfg["intervalSec"]
+            st["socMin"] = cfg["socMin"]
+            self._sched_save(st)
+        out: Dict[str, Any] = {"ok": True, "at": now, "eligible": eligible, "battery": bat,
+                               "socMin": cfg["socMin"], "actions": []}
+        if not eligible:
+            reason = ("未触发：设备未在充电" if not bat.get("charging")
+                      else "未触发：电量 %.0f%% 未高于 %d%%" % (percent, int(cfg["socMin"])))
+            self._set_sched_outcome(reason)
+            out["reason"] = reason
+            return out
+        # 自动训练优先：新模型才能用于离线文件夹分析；训练进行中不启动队列。
+        try:
+            dec = self._auto_train_decision(now)
+            if dec.get("start"):
+                res = self.start_training(force=True, source="auto_offline")
+                if res.get("ok"):
+                    out["actions"].append("train")
+                    out["train"] = bool(res.get("started") or res.get("alreadyRunning"))
+                    self._set_sched_outcome("满足条件，已开始自动训练；离线分析队列将在后续检查继续")
+                else:
+                    att = self._meta_get("auto_train_attempt", {}) or {}
+                    if isinstance(att, dict):
+                        att["ok"] = False
+                        att["error"] = str(res.get("error") or "")[:160]
+                        self._meta_set("auto_train_attempt", att)
+                    self._set_sched_outcome("自动训练未启动：%s" % (res.get("error") or "未知原因"))
+                out["autoTrain"] = dec
+                return out
+        except Exception as e:
+            _log("auto train decision failed: %s" % e)
+        if self._offline_worker_running():
+            out["actions"].append("worker_running")
+            out["reason"] = "离线分析任务正在运行"
+            self._set_sched_outcome("满足条件；离线分析任务正在运行")
+            return out
+        waiting = self._count_offline_tasks("waiting")
+        if waiting <= 0:
+            out["reason"] = "满足条件；离线队列为空"
+            self._set_sched_outcome(out["reason"])
+            return out
+        if not self.active_model():
+            out["reason"] = "满足条件；有 %d 个离线任务等待，但还没有训练好的模型" % waiting
+            self._set_sched_outcome(out["reason"])
+            return out
+        started = self._start_offline_worker()
+        out["actions"].append("analysis" if started else "worker_busy")
+        out["reason"] = ("满足条件；已开始处理离线分析队列（%d 个等待）" % waiting) if started else "离线分析任务已在运行"
+        self._set_sched_outcome(out["reason"])
+        return out
+
+    def _auto_train_decision(self, now: Optional[float] = None) -> Dict[str, Any]:
+        if not bool(self._meta_get("auto_train", True)):
+            return {"start": False, "reason": "自动训练已关闭"}
+        if self.training_state().get("running"):
+            return {"start": False, "reason": "训练进行中"}
+        if self._offline_worker_running():
+            return {"start": False, "reason": "离线分析进行中"}
+        labels = self._active_label_rows()
+        if len(labels) < MIN_TRAIN_SAMPLES:
+            return {"start": False, "reason": "评价样本不足"}
+        active = self.active_model()
+        last_train_event = int(self._meta_get("last_train_event_id", 0) or 0)
+        new_since = (sum(1 for l in labels if int(l["event_id"]) > last_train_event)
+                     if active else len(labels))
+        threshold = int(self._meta_get("auto_threshold", 8) or 8)
+        if new_since < threshold:
+            return {"start": False, "reason": "新增样本不足（%d/%d）" % (new_since, threshold)}
+        max_event = max([int(l["event_id"]) for l in labels] or [0])
+        attempt = self._meta_get("auto_train_attempt", {})
+        if isinstance(attempt, dict) and int(attempt.get("eventId") or -1) == max_event and attempt.get("ok") is False:
+            return {"start": False, "reason": "上次相同样本训练失败，等待新增评价后再试"}
+        self._meta_set("auto_train_attempt", {"eventId": max_event, "at": now or time.time(), "ok": None})
+        return {"start": True, "newSince": new_since, "eventId": max_event, "threshold": threshold}
+
+    def _offline_worker_running(self) -> bool:
+        th = self._offline_thread
+        return bool(th is not None and th.is_alive())
+
+    def _count_offline_tasks(self, status: Optional[str] = None) -> int:
+        try:
+            with _conn() as c:
+                if status:
+                    row = c.execute("SELECT COUNT(*) FROM offline_tasks WHERE status=?", (status,)).fetchone()
+                else:
+                    row = c.execute("SELECT COUNT(*) FROM offline_tasks").fetchone()
+                return int(row[0] if row else 0)
+        except Exception:
+            return 0
+
+    def _update_offline_task(self, task_id: int, **fields: Any) -> None:
+        allowed = ("status", "progress_done", "progress_total", "model_id", "model_version",
+                   "error", "started_at", "finished_at")
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return
+        try:
+            with _conn() as c:
+                sets = ", ".join("%s=?" % k for k in cols) + ", updated_at=?"
+                vals = [fields[k] for k in cols] + [time.time(), int(task_id)]
+                c.execute("UPDATE offline_tasks SET " + sets + " WHERE id=?", vals)
+        except Exception as e:
+            _log("offline task update failed: %s" % e)
+
+    def _start_offline_worker(self) -> bool:
+        with self._scheduler_lock:
+            if self._offline_worker_running():
+                return False
+            self._offline_stop.clear()
+            th = threading.Thread(target=self._offline_worker, name="ac2-pref-offline", daemon=True)
+            self._offline_thread = th
+            th.start()
+            return True
+
+    def _offline_worker(self) -> None:
+        """顺序处理等待中的离线分析任务；每个任务开始前复查一次电池门槛。"""
+        try:
+            while not self._offline_stop.is_set():
+                with _conn() as c:
+                    row = c.execute(
+                        "SELECT * FROM offline_tasks WHERE status='waiting' ORDER BY id ASC LIMIT 1"
+                    ).fetchone()
+                if not row:
+                    break
+                cfg = self.scheduler_config()
+                bat = read_battery_state()
+                soc = float(bat.get("percent") or 0.0)
+                if not (bat.get("charging") and soc > cfg["socMin"]):
+                    self._set_sched_outcome("离线分析暂停：充电/电量条件不再满足，剩余任务继续等待")
+                    break
+                tid = int(row["id"])
+                directory = _norm_local_dir(row["dir"])
+                now = time.time()
+                if not directory or not os.path.isdir(directory) or not _allowed_local_path(directory):
+                    self._update_offline_task(tid, status="error", error="目录不存在或不在允许范围内",
+                                              finished_at=now, updated_at=now)
+                    continue
+                model = self.active_model()
+                if not model:
+                    self._set_sched_outcome("离线分析等待模型训练完成")
+                    break
+                files = self._collect_folder(directory, bool(row["include_subdirs"]))
+                self._update_offline_task(tid, status="running", progress_done=0, progress_total=len(files),
+                                          model_id=model["id"], model_version=model["version"],
+                                          error="", started_at=now, finished_at=0, updated_at=now)
+                job_id = "offline-" + uuid.uuid4().hex[:12]
+                job = {
+                    "job": job_id, "dir": local_uri(directory), "includeSubdirs": bool(row["include_subdirs"]),
+                    "modelId": model["id"], "modelVersion": model["version"],
+                    "status": "running", "done": 0, "total": len(files), "current": "",
+                    "error": "", "startedAt": now, "finishedAt": 0, "items": [], "errors": 0,
+                    "offlineTaskId": tid,
+                }
+                with self._lock:
+                    self._jobs[job_id] = job
+                    if len(self._jobs) > 12:
+                        for k in list(self._jobs.keys())[:-12]:
+                            self._jobs.pop(k, None)
+                try:
+                    self._analysis_worker(job, directory, files, model, task_id=tid)
+                except Exception as e:
+                    job["status"] = "error"
+                    job["error"] = str(e)[:240]
+                ok_done = job.get("status") == "done"
+                self._update_offline_task(
+                    tid, status="done" if ok_done else "error",
+                    progress_done=int(job.get("done") or 0), progress_total=len(files),
+                    error="" if ok_done else (job.get("error") or "分析失败"),
+                    finished_at=time.time(), updated_at=time.time(),
+                )
+        except Exception as e:
+            _log("offline worker error: %s" % e)
+        finally:
+            try:
+                left = self._count_offline_tasks("waiting")
+                if left <= 0:
+                    st = self._sched_state()
+                    if "正在运行" in str(st.get("lastOutcome") or "") or "已开始处理" in str(st.get("lastOutcome") or ""):
+                        done = self._count_offline_tasks("done")
+                        self._set_sched_outcome("离线分析队列处理完成（累计完成 %d 项）" % done)
+            except Exception:
+                pass
+
+    def add_offline_task(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
+        p = _norm_local_dir(directory)
+        if not p or not os.path.isdir(p):
+            return {"ok": False, "error": "目录不存在或不是本地目录"}
+        if not _allowed_local_path(p):
+            return {"ok": False, "error": "目录不在允许的本地范围内"}
+        inc = 1 if include_subdirs else 0
+        now = time.time()
+        with self._lock:
+            with _conn() as c:
+                row = c.execute("SELECT id,status FROM offline_tasks WHERE dir=? AND include_subdirs=?",
+                                (p, inc)).fetchone()
+                if row:
+                    tid = int(row["id"])
+                    existing = row["status"] in ("waiting", "running")
+                    if not existing:
+                        c.execute(
+                            "UPDATE offline_tasks SET status='waiting', progress_done=0, progress_total=0, "
+                            "model_id=0, model_version='', error='', created_at=?, updated_at=?, "
+                            "started_at=0, finished_at=0 WHERE id=?",
+                            (now, now, tid),
+                        )
+                else:
+                    total = int(c.execute("SELECT COUNT(*) FROM offline_tasks").fetchone()[0])
+                    if total >= 200:
+                        return {"ok": False, "error": "离线队列已满（最多 200 项）"}
+                    cur = c.execute(
+                        "INSERT INTO offline_tasks(dir,include_subdirs,status,created_at,updated_at) "
+                        "VALUES(?,?,?,?,?)", (p, inc, "waiting", now, now),
+                    )
+                    tid = int(cur.lastrowid)
+                    existing = False
+        return {"ok": True, "id": tid, "existing": bool(existing), "status": self.offline_status()}
+
+    def remove_offline_task(self, task_id: Any) -> Dict[str, Any]:
+        try:
+            tid = int(task_id)
+        except Exception:
+            return {"ok": False, "error": "无效的任务编号"}
+        with self._lock:
+            with _conn() as c:
+                row = c.execute("SELECT id,status FROM offline_tasks WHERE id=?", (tid,)).fetchone()
+                if not row:
+                    return {"ok": False, "error": "离线任务不存在"}
+                if row["status"] == "running":
+                    return {"ok": False, "error": "任务正在运行，暂时不能移除"}
+                c.execute("DELETE FROM offline_tasks WHERE id=?", (tid,))
+        return {"ok": True, "status": self.offline_status()}
+
+    def clear_done_offline_tasks(self) -> Dict[str, Any]:
+        with self._lock:
+            with _conn() as c:
+                c.execute("DELETE FROM offline_tasks WHERE status IN ('done','error')")
+        return {"ok": True, "status": self.offline_status()}
+
+    def offline_status(self) -> Dict[str, Any]:
+        """离线任务与调度器状态（只读缓存/DB，不探测电池）。"""
+        cfg = self.scheduler_config()
+        st = self._sched_state()
+        last = st.get("lastCheck") if isinstance(st.get("lastCheck"), dict) else None
+        tasks: List[Dict[str, Any]] = []
+        counts = {"waiting": 0, "running": 0, "done": 0, "error": 0}
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT * FROM offline_tasks ORDER BY CASE status WHEN 'running' THEN 0 "
+                    "WHEN 'waiting' THEN 1 WHEN 'error' THEN 2 ELSE 3 END, id ASC"
+                ).fetchall()
+                for r in rows:
+                    status = str(r["status"] or "waiting")
+                    if status in counts:
+                        counts[status] += 1
+                    item = {
+                        "id": int(r["id"]), "path": r["dir"], "dir": local_uri(r["dir"]),
+                        "includeSubdirs": bool(r["include_subdirs"]), "status": status,
+                        "done": int(r["progress_done"] or 0), "total": int(r["progress_total"] or 0),
+                        "modelId": int(r["model_id"] or 0), "modelVersion": r["model_version"] or "",
+                        "error": r["error"] or "", "createdAt": r["created_at"],
+                        "updatedAt": r["updated_at"], "startedAt": r["started_at"] or 0,
+                        "finishedAt": r["finished_at"] or 0, "counts": None,
+                    }
+                    if status == "done":
+                        try:
+                            row = c.execute(
+                                "SELECT result FROM analysis_cache WHERE dir=? AND include_subdirs=? "
+                                "AND model_id=? ORDER BY updated_at DESC LIMIT 1",
+                                (r["dir"], int(r["include_subdirs"] or 0), int(r["model_id"] or 0)),
+                            ).fetchone()
+                            if row:
+                                data = json.loads(row["result"] or "{}")
+                                item["counts"] = data.get("counts")
+                        except Exception:
+                            pass
+                    tasks.append(item)
+        except Exception as e:
+            _log("offline status read failed: %s" % e)
+        return {
+            "ok": True,
+            "scheduler": {
+                "intervalSec": cfg["intervalSec"], "socMin": cfg["socMin"],
+                "gateText": "正在充电且电量高于 %d%%" % int(cfg["socMin"]),
+                "nextCheckAt": float(st.get("nextCheckAt") or 0),
+                "lastCheckAt": float(st.get("lastCheckAt") or 0),
+                "lastCheck": last,
+                "lastOutcome": st.get("lastOutcome") or "",
+                "lastActionAt": float(st.get("lastActionAt") or 0),
+                "workerRunning": self._offline_worker_running(),
+                "trainingRunning": bool(self.training_state().get("running")),
+                "autoTrain": bool(self._meta_get("auto_train", True)),
+                "autoThreshold": int(self._meta_get("auto_threshold", 8) or 8),
+                "started": bool(self._scheduler_thread is not None and self._scheduler_thread.is_alive()),
+            },
+            "tasks": tasks,
+            "counts": counts,
+        }
+
+    def maybe_auto_train(self) -> None:
+        """兼容旧接口：不再在高频状态/评价请求里探测电池或自动训练。
+
+        自动训练与离线分析统一由每 5 分钟的 scheduler_tick 在“充电且 SOC > 80%”时触发。
+        """
+        return None
 
     # ---------- folder analysis ----------
     def _collect_folder(self, directory: str, include_subdirs: bool) -> List[str]:
@@ -2199,14 +2633,21 @@ class PreferenceStore:
         return {"ok": True, "job": job_id, "state": self.analysis_state(job_id)}
 
     def _analysis_worker(self, job: Dict[str, Any], directory: str,
-                         files: List[str], model: Dict[str, Any]) -> None:
+                         files: List[str], model: Dict[str, Any], task_id: int = 0) -> None:
         weights, meta = model["weights"], model["meta"]
         has_pos, has_neg = bool(meta.get("has_pos")), bool(meta.get("has_neg"))
         conn = _conn()
+        last_progress = [0.0]
         try:
             for idx, path in enumerate(files):
                 job["done"] = idx
                 job["current"] = os.path.basename(path)
+                if task_id:
+                    now_p = time.time()
+                    if now_p - last_progress[0] >= 1.0 or idx == 0 or idx == len(files) - 1:
+                        last_progress[0] = now_p
+                        self._update_offline_task(int(task_id), progress_done=idx,
+                                                  progress_total=len(files), updated_at=now_p)
                 if not os.path.isfile(path):
                     job["errors"] += 1
                     continue
@@ -2261,6 +2702,8 @@ class PreferenceStore:
                     _log("analysis item failed %s: %s" % (os.path.basename(path), e))
             job["done"] = len(files)
             job["finishedAt"] = time.time()
+            if task_id:
+                self._update_offline_task(int(task_id), progress_done=len(files), progress_total=len(files))
             # 先构建并落盘缓存，再把任务标为 done，避免前端刚看到完成就立即关闭重开时读不到缓存。
             result = self._analysis_payload(dict(job, status="done"))
             key = _analysis_cache_key(job["dir"], job["includeSubdirs"], model["id"])
@@ -2312,28 +2755,118 @@ class PreferenceStore:
             return {"ok": False, "error": "分析任务不存在或已过期"}
         return self._analysis_payload(job)
 
+    def analysis_folders(self) -> Dict[str, Any]:
+        """返回已分析过的文件夹结构树（按目录层级组织，最新结果在前，不触发计算）。"""
+        active = self.active_model()
+        active_id = int(active["id"]) if active else 0
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT dir, include_subdirs, result, updated_at, model_id FROM analysis_cache "
+                    "ORDER BY updated_at DESC"
+                ).fetchall()
+        except Exception as e:
+            _log("analysis folders read failed: %s" % e)
+            return {"ok": True, "count": 0, "folders": [], "tree": []}
+        seen = set()
+        folders: List[Dict[str, Any]] = []
+        for r in rows:
+            d = _norm_local_dir(r["dir"])
+            if not d or d in seen:
+                continue
+            seen.add(d)
+            inc = bool(r["include_subdirs"])
+            try:
+                data = json.loads(r["result"] or "{}")
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+            mid = int(r["model_id"] or 0)
+            folders.append({
+                "dir": d, "includeSubdirs": inc,
+                "name": os.path.basename(d) or d,
+                "counts": {"liked": int(counts.get("liked") or 0),
+                           "disliked": int(counts.get("disliked") or 0),
+                           "uncertain": int(counts.get("uncertain") or 0),
+                           "total": int(counts.get("total") or 0)},
+                "updatedAt": float(r["updated_at"] or 0),
+                "modelId": mid,
+                "modelVersion": str(data.get("modelVersion") or ""),
+                "stale": bool(active_id and mid != active_id) or not bool(active_id),
+            })
+        root: Dict[str, Any] = {"children": {}}
+        for f in folders:
+            d = f["dir"].rstrip(os.sep) or os.sep
+            if d == os.sep:
+                parts = []
+            elif d.startswith(os.sep):
+                parts = [x for x in d.split(os.sep) if x]
+            else:
+                parts = [x for x in d.replace("\\", "/").split("/") if x]
+            node = root
+            cur = ""
+            for part in parts:
+                if d.startswith(os.sep):
+                    cur = cur + os.sep + part if cur else os.sep + part
+                else:
+                    cur = (cur + "/" + part) if cur else part
+                ch = node["children"].get(part)
+                if ch is None:
+                    ch = {"name": part, "dir": cur, "cached": False, "children": {}}
+                    node["children"][part] = ch
+                node = ch
+            node.update({"cached": True, "dir": d, "includeSubdirs": f["includeSubdirs"],
+                         "counts": f["counts"], "updatedAt": f["updatedAt"],
+                         "modelVersion": f["modelVersion"], "stale": f["stale"]})
+
+        def finish(node: Dict[str, Any]) -> Dict[str, Any]:
+            kids = [finish(node["children"][k]) for k in sorted(node["children"].keys(), key=_natural_key)]
+            out = {"name": node.get("name", ""), "dir": node.get("dir", ""),
+                   "cached": bool(node.get("cached")), "children": kids}
+            for k in ("includeSubdirs", "counts", "updatedAt", "modelVersion", "stale"):
+                if k in node:
+                    out[k] = node[k]
+            return out
+
+        tree = [finish(root["children"][k]) for k in sorted(root["children"].keys(), key=_natural_key)]
+        return {"ok": True, "count": len(folders), "folders": folders, "tree": tree,
+                "activeModelId": active_id}
+
     def cached_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
-        """读取某目录最近的目录分析结果；用于重新打开视图时直接恢复，不自动重算。"""
+        """读取某目录的分析结果；优先当前模型，没有则回退到该目录最近一次历史结果并标记 stale。"""
         p = _norm_local_dir(directory)
         if not p:
             return {"ok": True, "hit": False}
         active = self.active_model()
-        if not active:
-            return {"ok": True, "hit": False}
-        key = _analysis_cache_key(local_uri(p), bool(include_subdirs), active["id"])
+        active_id = int(active["id"]) if active else 0
+        key = _analysis_cache_key(local_uri(p), bool(include_subdirs), active_id) if active_id else ""
         try:
             with _conn() as c:
-                row = c.execute(
-                    "SELECT result, updated_at FROM analysis_cache WHERE cache_key=? AND model_id=?",
-                    (key, active["id"]),
-                ).fetchone()
+                row = None
+                if active_id and key:
+                    row = c.execute(
+                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE cache_key=? AND model_id=?",
+                        (key, active_id),
+                    ).fetchone()
+                if row is None:
+                    row = c.execute(
+                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE dir=? AND include_subdirs=? "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (p, 1 if include_subdirs else 0),
+                    ).fetchone()
             if not row:
                 return {"ok": True, "hit": False}
             data = json.loads(row["result"] or "{}")
             if not isinstance(data, dict):
                 return {"ok": True, "hit": False}
+            mid = int(row["model_id"] or 0)
+            stale = bool(not active_id or mid != active_id)
             data["ok"] = True
             data["cached"] = True
+            data["stale"] = stale
+            data["cachedModelId"] = mid
             data["running"] = False
             data["status"] = "done"
             data["updatedAt"] = row["updated_at"]
@@ -2341,7 +2874,6 @@ class PreferenceStore:
         except Exception as e:
             _log("cached analysis read failed: %s" % e)
             return {"ok": True, "hit": False}
-
 
 def _analysis_cache_key(directory: str, include_subdirs: bool, model_id: int) -> str:
     return hashlib.sha1((
@@ -2353,30 +2885,67 @@ def _natural_key(s: str):
     return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", str(s or ""))]
 
 
-def is_charging() -> bool:
-    """读取 Android/Linux 电池状态；没有电池信息的环境按接通电源处理。"""
+def read_battery_state(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """读取一次电池状态。只在每 5 分钟的调度判断（或用户手动点“立即检查”）调用。
+
+    优先 Android 原生 BatteryManager（sticky broadcast，读取零功耗），
+    其次 Linux sysfs；PC/测试环境没有电池时按“接通电源、100%”处理。
+    返回 {"charging": bool, "percent": float, "source": str}。
+    """
+    if isinstance(override, dict) and ("charging" in override or "percent" in override):
+        try:
+            pct = float(override.get("percent", 100.0))
+        except Exception:
+            pct = 100.0
+        return {"charging": bool(override.get("charging")), "percent": max(0.0, min(100.0, pct)),
+                "source": "manual"}
+    try:
+        fn = getattr(__import__("backend.native_bridge", fromlist=["battery_status"]), "battery_status", None)
+        if fn is not None:
+            got = fn()
+            if isinstance(got, dict) and got.get("ok", True) and got.get("percent") is not None:
+                return {"charging": bool(got.get("charging")), "percent": max(0.0, min(100.0, float(got.get("percent")))),
+                        "source": "android"}
+    except Exception:
+        pass
     base = "/sys/class/power_supply"
+    found = False
+    charging = False
+    percent: Optional[float] = None
     try:
         names = os.listdir(base)
     except Exception:
-        return True
-    found = False
+        names = []
     for name in names:
         d = os.path.join(base, name)
         try:
             with open(os.path.join(d, "type"), "r", encoding="utf-8") as f:
                 if f.read().strip().lower() != "battery":
                     continue
-            with open(os.path.join(d, "status"), "r", encoding="utf-8") as f:
-                st = f.read().strip().lower()
             found = True
-            if st in ("charging", "full"):
-                return True
-            if st in ("discharging", "not charging"):
-                return False
+            try:
+                with open(os.path.join(d, "status"), "r", encoding="utf-8") as f:
+                    st = f.read().strip().lower()
+                if st in ("charging", "full"):
+                    charging = True
+            except Exception:
+                pass
+            if percent is None:
+                try:
+                    with open(os.path.join(d, "capacity"), "r", encoding="utf-8") as f:
+                        percent = max(0.0, min(100.0, float(f.read().strip())))
+                except Exception:
+                    pass
         except Exception:
             continue
-    return True if not found else False
+    if found:
+        return {"charging": bool(charging), "percent": 100.0 if percent is None else float(percent),
+                "source": "sysfs"}
+    return {"charging": True, "percent": 100.0, "source": "default"}
 
+
+def is_charging() -> bool:
+    """兼容旧调用：单次读取是否在充电。新代码不要在高频接口里调用。"""
+    return bool(read_battery_state().get("charging"))
 
 preference = PreferenceStore()
