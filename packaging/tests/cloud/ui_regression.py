@@ -2674,6 +2674,44 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
                 self.require(page.evaluate("() => App.path") == before_path, "analysis changed App.path")
+                # 5b) 回到文件列表：第一列显示每首曲目自身的分析标签（喜欢/不喜欢/待定）；手动评价仍优先
+                page.wait_for_function("""() => {
+                  const rows = [...document.querySelectorAll('#view1 .item.file')];
+                  if (rows.length < 3) return false;
+                  return rows.every(r => {
+                    const el = r.querySelector('.pref-badge-slot .pref-row-badge');
+                    if (!el) return false;
+                    const t = (el.textContent || '').trim();
+                    const manual = PrefUI.labelOf(el.dataset.prefBadgePath || '');
+                    if (manual.disliked) return t === '不喜欢';
+                    if (Number(manual.rating) > 0) return t === ('★' + manual.rating);
+                    return t === '喜欢' || t === '不喜欢' || t === '待定';
+                  });
+                }""", timeout=8000)
+                badges = page.evaluate("""() => {
+                  const rows = [...document.querySelectorAll('#view1 .item.file')];
+                  return rows.map(r => {
+                    const slot = r.querySelector(':scope > .pref-badge-slot');
+                    const el = r.querySelector('.pref-badge-slot .pref-row-badge');
+                    // 正在播放的行会在最前面插入绝对定位的 .row-wave 背景，不算布局列
+                    const kids = [...r.children].filter(x => !x.classList.contains('row-wave'));
+                    const path = el ? (el.dataset.prefBadgePath || '') : '';
+                    const manual = PrefUI.labelOf(path);
+                    return {path: path.split('/').pop(), slotIndex: slot ? kids.indexOf(slot) : -1,
+                            cls: el ? el.className : '', text: el ? (el.textContent || '').trim() : '',
+                            title: el ? (el.title || '') : '', display: el ? getComputedStyle(el).display : '',
+                            manual: !!(manual.disliked || Number(manual.rating) > 0)};
+                  });
+                }""")
+                self.require(len(badges) >= 3 and all(b["slotIndex"] == 1 for b in badges),
+                             f"file analysis badge should sit in first column: {badges}")
+                analysis_b = [b for b in badges if not b["manual"]]
+                self.require(len(analysis_b) >= 1 and all(b["text"] in ("喜欢", "不喜欢", "待定") and
+                                                          ("like" in b["cls"] or "dislike" in b["cls"] or "uncertain" in b["cls"]) and
+                                                          b["display"] != "none" and "喜好分析" in b["title"] for b in analysis_b),
+                             f"analyzed files should show own analysis badge in first column: {badges}")
+                self.require(all(("手动评价" in b["title"]) for b in badges if b["manual"]),
+                             f"manual ratings should keep priority over analysis badge: {badges}")
                 self.require(page.locator("#view1 .item.file").count() == before_rows, "returning from analysis changed browse rows")
                 self.require(not page.evaluate("() => document.querySelector('#fw-browse .sortbar').classList.contains('hidden')"),
                              "sortbar should return with normal browse view")

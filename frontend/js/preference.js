@@ -21,6 +21,11 @@ const PrefUI = (() => {
   // 目录行分析状态徽标（统一状态机）
   const dirStatusMap = new Map();
   let dirBadgeTimer = 0;
+  // 文件行喜好分析标签（来自 /api/preference/file_badges，只读已分析结果）
+  const fileStatusMap = new Map();
+  let fileBadgeTimer = 0;
+  let fileBadgeForce = false;
+  let fileBadgeSig = '';
   // 文件管理内嵌的当前文件夹喜好视图
   let bprefActive = false;
   let bprefDir = '';
@@ -205,11 +210,21 @@ const PrefUI = (() => {
   }
 
   /* ---------- 列表中的状态标记 ---------- */
+  // 第一列标签优先级：手动评价（★N / 不喜欢）> 喜好分析结果（喜欢 / 不喜欢 / 待定）
   function badgeText(path) {
     const lab = labelOf(path);
-    if (lab.disliked) return {cls: 'dislike', text: '不喜欢'};
-    if (Number(lab.rating) > 0) return {cls: 'like', text: '★' + lab.rating};
-    return null;
+    if (lab.disliked) return {cls: 'dislike', text: '不喜欢', title: '手动评价：不喜欢'};
+    if (Number(lab.rating) > 0) return {cls: 'like', text: '★' + lab.rating, title: '手动评价：' + lab.rating + ' 星'};
+    const info = fileStatusMap.get(keyOf(path));
+    if (!info || info.pending || !info.bucket) return null;
+    const src = (info.inherited && info.sourceName)
+      ? (' · 继承自上层目录「' + info.sourceName + '」的含子目录分析') : ' · 来自当前文件夹的喜好分析';
+    const stale = info.stale ? '（旧模型结果，重新分析后会更新）' : '';
+    const score = info.bucket === 'liked' ? info.likeScore : (info.bucket === 'disliked' ? info.dislikeScore : null);
+    const sc = (score != null && isFinite(Number(score))) ? ' ' + Math.round(Number(score)) : '';
+    if (info.bucket === 'liked') return {cls: 'like', text: '喜欢', title: '喜好分析：可能喜欢（匹配' + sc + '）' + src + stale};
+    if (info.bucket === 'disliked') return {cls: 'dislike', text: '不喜欢', title: '喜好分析：可能不喜欢（排斥' + sc + '）' + src + stale};
+    return {cls: 'uncertain', text: '待定', title: '喜好分析：待定（两组特征边界附近）' + src + stale};
   }
 
   function paintBadges() {
@@ -222,8 +237,44 @@ const PrefUI = (() => {
         const text = b ? b.text : '';
         if (el.className !== cls) el.className = cls;
         if (el.textContent !== text) el.textContent = text;
+        const t = b ? (b.title || '') : '';
+        if (t) { if (el.title !== t) el.title = t; }
+        else if (el.title) el.removeAttribute('title');
       });
     });
+  }
+
+  async function refreshFileBadges(force) {
+    const paths = [];
+    document.querySelectorAll('#view1 [data-pref-badge-path], #lib-list [data-pref-badge-path]').forEach(el => {
+      const p = el.dataset.prefBadgePath || '';
+      if (p && p.indexOf('dav:') !== 0 && paths.indexOf(p) < 0 && paths.length < 600) paths.push(p);
+    });
+    const sig = paths.join('|');
+    if (!force && sig === fileBadgeSig) { paintBadges(); return; }
+    fileBadgeSig = sig;
+    if (!paths.length) { paintBadges(); return; }
+    try {
+      const r = await Api.prefFileBadges(paths);
+      const items = (r && r.items) || {};
+      paths.forEach(p => {
+        const k = keyOf(p);
+        if (items[p]) fileStatusMap.set(k, items[p]);
+        else fileStatusMap.delete(k);
+      });
+    } catch (_) {}
+    paintBadges();
+  }
+
+  function scheduleFileBadges(force) {
+    if (force) fileBadgeForce = true;
+    if (fileBadgeTimer) return;
+    fileBadgeTimer = setTimeout(() => {
+      fileBadgeTimer = 0;
+      const f = fileBadgeForce;
+      fileBadgeForce = false;
+      refreshFileBadges(f);
+    }, 90);
   }
 
   function badgeHtml(path) {
@@ -566,6 +617,7 @@ const PrefUI = (() => {
       for (const it of items) dirStatusMap.set(keyOf(it.path || ''), it);
     } catch (_) {}
     paintDirBadges();
+    scheduleFileBadges(false);
   }
 
   function onDirBadgeClick(path) {
@@ -776,6 +828,7 @@ const PrefUI = (() => {
         } else {
           bprefJob = '';
           refreshDirBadges();
+          scheduleFileBadges(true);
           if (fwAnalysis && fwAnalysis.isOpen()) loadTaskCenter();
           await bprefLoad();
         }
@@ -886,6 +939,9 @@ const PrefUI = (() => {
     if (sortbar) sortbar.classList.remove('hidden');
     setBrowseTab('files');
     try { if (typeof bv !== 'undefined' && bv && bv.render) bv.render(); } catch (_) {}
+    // 回到文件列表时强制刷新第一列的分析标签（分析可能刚刚完成）
+    scheduleFileBadges(true);
+    scheduleDirBadges();
   }
 
   async function bprefStopAnalyze() {
@@ -1401,7 +1457,7 @@ const PrefUI = (() => {
     let timer = 0;
     const schedule = () => {
       if (timer) return;
-      timer = setTimeout(() => { timer = 0; paintBadges(); scheduleDirBadges(); }, 50);
+      timer = setTimeout(() => { timer = 0; paintBadges(); scheduleDirBadges(); scheduleFileBadges(false); }, 50);
     };
     ['view1', 'lib-list'].forEach(id => {
       const el = document.getElementById(id);
@@ -1431,7 +1487,7 @@ const PrefUI = (() => {
     toggleBrowsePrefView, enterBrowsePref: bprefEnter, exitBrowsePref: bprefExit,
     addFolderToOfflineQueue, refreshBrowsePref: bprefLoad,
     browsePrefActive: () => bprefActive, browsePrefDir: () => bprefDir,
-    badgeHtml, paintBadges, labelOf, loadSemanticDebug, refreshDirBadges,
+    badgeHtml, paintBadges, labelOf, loadSemanticDebug, refreshDirBadges, refreshFileBadges,
     get state() { return state; }
   };
 })();

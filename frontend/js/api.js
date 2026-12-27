@@ -106,6 +106,7 @@ const Api = (() => {
     prefAnalysisFolders: () => jfetch('/api/preference/analysis_folders'),
     prefAnalysisTasks: () => jfetch('/api/preference/analysis_tasks'),
     prefFoldersStatus: (dirs) => jpost('/api/preference/folders_status', {dirs: dirs || []}),
+    prefFileBadges: (paths) => jpost('/api/preference/file_badges', {paths: paths || []}),
     prefOfflineStatus: () => jfetch('/api/preference/offline/status'),
     prefOfflineAdd: (dir, includeSubdirs, force) => jpost('/api/preference/offline/add', {dir, includeSubdirs: includeSubdirs !== false, force: !!force}),
     prefOfflineRemove: id => jpost('/api/preference/offline/remove', {id: Number(id) || 0}),

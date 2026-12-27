@@ -147,6 +147,13 @@ async def pref_folders_status(request: Request):
     return _json(out)
 
 
+async def pref_file_badges(request: Request):
+    data = await body(request)
+    paths = data.get("paths") if isinstance(data.get("paths"), list) else []
+    out = await run_in_threadpool(preference.file_badges, paths)
+    return _json(out)
+
+
 async def pref_offline_status(request: Request):
     out = await run_in_threadpool(preference.offline_status)
     return _json(out)
@@ -215,6 +222,7 @@ routes = [
     Route('/api/preference/analysis_folders', pref_analysis_folders, methods=['GET']),
     Route('/api/preference/analysis_tasks', pref_analysis_tasks, methods=['GET']),
     Route('/api/preference/folders_status', pref_folders_status, methods=['POST']),
+    Route('/api/preference/file_badges', pref_file_badges, methods=['POST']),
     Route('/api/preference/offline/status', pref_offline_status, methods=['GET']),
     Route('/api/preference/offline/add', pref_offline_add, methods=['POST']),
     Route('/api/preference/offline/remove', pref_offline_remove, methods=['POST']),

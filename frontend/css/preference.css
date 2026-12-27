@@ -38,6 +38,7 @@
 .pref-row-badge:empty{display:none}
 .pref-row-badge.like{color:#fde68a; background:rgba(251,191,36,.13); border:1px solid rgba(251,191,36,.28)}
 .pref-row-badge.dislike{color:#fecaca; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.26)}
+.pref-row-badge.uncertain{color:#cbd5e1; background:rgba(148,163,184,.14); border:1px solid rgba(148,163,184,.30)}
 
 /* 底部播放条评价面板 / 批量确认：共用模态 */
 .pref-overlay{
@@ -354,6 +355,7 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 }
 .item .pref-badge-slot.head-slot{visibility:hidden}
 .item .pref-badge-slot .pref-dir-badge,.item .pref-badge-slot .pref-row-badge{margin-left:0; max-width:100%}
+.item .pref-badge-slot .pref-row-badge{padding:1px 4px}
 .pref-dir-badge{
   flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center;
   max-width:70px; overflow:hidden; white-space:nowrap; font-size:9.5px; line-height:1.2;
@@ -432,3 +434,9 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .pref-debug-wrap .small{align-self:flex-start}
 .pref-guide{border-color:rgba(253,224,71,.28); background:rgba(253,224,71,.05)}
 .pref-guide .pref-section-title{display:flex; align-items:center; justify-content:space-between}
+
+/* 网格：文件自身的喜好分析标签显示在文件名下方（手机宽度下同样保留） */
+.tile .pref-row-badge{margin:2px 0 0; max-width:100%}
+@media (max-width:560px){
+  .tile .pref-row-badge:not(:empty){display:inline-flex}
+}

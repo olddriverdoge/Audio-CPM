@@ -3282,6 +3282,7 @@ class PreferenceStore:
         if st in ("running", "stopped"):
             try:
                 payload = self._merge_pending_analysis(payload, job.get("_files") or [])
+                payload = self._finalize_payload_rows(payload)
                 payload["running"] = (st == "running")
                 payload["status"] = st
                 payload["stopping"] = bool(job.get("stopRequested")) and st == "running"
@@ -3299,6 +3300,7 @@ class PreferenceStore:
             try:
                 sf = self._collect_folder(sp, False)
                 payload = self._merge_pending_analysis(payload, sf)
+                payload = self._finalize_payload_rows(payload)
                 payload["includeSubdirs"] = False
                 payload["dir"] = local_uri(sp)
                 payload["scopeDir"] = local_uri(sp)
@@ -3802,6 +3804,235 @@ class PreferenceStore:
         out["tagCounts"] = _tag_counts_for_rows(buckets["liked"] + buckets["disliked"] + buckets["uncertain"])
         return out
 
+    def _enrich_analysis_rows(self, rows: Any, active: Optional[Dict[str, Any]] = None) -> int:
+        """给缓存里的分析结果行补齐缺失的风格标签与分类（旧版缓存可能没有这些字段）。
+
+        只复用曲目指纹对应的本地 embedding / 语义缓存（不解码音频，代价很低）：
+        - 缺 styleTags / topConcepts：用已保存的声学画像 + YAMNet 语义概念重新归纳自然语言风格标签；
+        - 缺分类分数（likeScore / dislikeScore / bucket）：用当前模型权重对已保存特征在线打分。
+        没有可用缓存的行保持原样。返回被补齐的行数。
+        """
+        if not isinstance(rows, (list, tuple)) or not rows:
+            return 0
+        items = [r for r in rows if isinstance(r, dict) and not r.get("pending")]
+        if not items:
+            return 0
+
+        def _no_tags(r: Dict[str, Any]) -> bool:
+            return (not isinstance(r.get("styleTags"), list)) or (not _row_style_tags(r))
+
+        def _no_cls(r: Dict[str, Any]) -> bool:
+            return (r.get("bucket") not in ("liked", "disliked", "uncertain")
+                    or r.get("likeScore") is None or r.get("dislikeScore") is None)
+
+        if not any(_no_tags(r) for r in items) and not any(_no_cls(r) for r in items):
+            return 0
+        if active is None:
+            try:
+                active = self.active_model()
+            except Exception:
+                active = None
+        weights = (active.get("weights") or {}) if isinstance(active, dict) else {}
+        meta = (active.get("meta") or {}) if isinstance(active, dict) else {}
+        has_pos = bool(meta.get("has_pos"))
+        has_neg = bool(meta.get("has_neg"))
+        a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or 0)
+        k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or 0)
+        changed = 0
+        try:
+            with _conn() as c:
+                for r in items:
+                    nt, nc = _no_tags(r), _no_cls(r) and bool(weights)
+                    if not nt and not nc:
+                        continue
+                    fp = str(r.get("fingerprint") or "")
+                    if not fp:
+                        np = _norm_local_file(r.get("path") or "")
+                        if np and os.path.isfile(np):
+                            try:
+                                fp = stable_fingerprint(np)
+                                r["fingerprint"] = fp
+                            except Exception:
+                                fp = ""
+                    if not fp:
+                        continue
+                    got = self._get_embedding(c, fp)
+                    vec = got[0] if got is not None else None
+                    prof = got[1] if got is not None else None
+                    sem = self._get_semantic(c, fp)
+                    if vec is None and prof is None and sem is None:
+                        continue
+                    touched = False
+                    if nt:
+                        tags = _style_tags(prof, sem, 6)
+                        if tags:
+                            r["styleTags"] = tags
+                            touched = True
+                        if not r.get("topConcepts") and sem is not None:
+                            try:
+                                tc = semantic_lib.top_concepts(sem, 3)
+                                if tc:
+                                    r["topConcepts"] = tc
+                                    touched = True
+                            except Exception:
+                                pass
+                    if nc and vec is not None:
+                        try:
+                            concepts = semantic_lib.model_concepts_from_profile(sem)
+                            use_a = a_dim or len(vec)
+                            use_k = k_dim or semantic_lib.concept_dim()
+                            mx, mc = _prepare_feature_vec({"vec": vec, "concepts": concepts}, use_a, use_k)
+                            lp, dp = _predict(weights, mx, mc)
+                            r["predictedRating"] = round(5.0 * lp, 2)
+                            r["likeScore"] = round(lp * 100.0, 1)
+                            r["dislikeScore"] = round(dp * 100.0, 1)
+                            r["confidence"] = round(max(lp, dp) * 100.0, 1)
+                            if r.get("bucket") not in ("liked", "disliked", "uncertain"):
+                                b = "uncertain"
+                                if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
+                                    b = "disliked"
+                                elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
+                                    b = "liked"
+                                r["bucket"] = b
+                            touched = True
+                        except Exception:
+                            pass
+                    if touched:
+                        changed += 1
+        except Exception as e:
+            _log("enrich analysis rows failed: %s" % e)
+        return changed
+
+    def _finalize_payload_rows(self, payload: Dict[str, Any], active: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """对即将返回给界面的分析结果行做一次在线补齐，并同步刷新标签计数。
+
+        只有确实存在缺风格标签 / 缺分类分数的行时才读取当前模型权重，
+        正常结果（字段齐全）在这里直接返回，不增加轮询开销。
+        """
+        try:
+            rows: List[Dict[str, Any]] = []
+            for b in ("liked", "disliked", "uncertain"):
+                rows.extend([x for x in (payload.get(b) or []) if isinstance(x, dict)])
+            need = False
+            for r in rows:
+                if r.get("pending"):
+                    continue
+                if (not isinstance(r.get("styleTags"), list)) or (not _row_style_tags(r)):
+                    need = True
+                    break
+                if (r.get("bucket") not in ("liked", "disliked", "uncertain")
+                        or r.get("likeScore") is None or r.get("dislikeScore") is None):
+                    need = True
+                    break
+            if not need:
+                return payload
+            if active is None:
+                active = self.active_model()
+            if self._enrich_analysis_rows(rows, active):
+                payload["tagCounts"] = _tag_counts_for_rows(rows)
+        except Exception as e:
+            _log("finalize payload rows failed: %s" % e)
+        return payload
+
+    def _cache_map_for(self, c: sqlite3.Connection, row: Any) -> Dict[str, Dict[str, Any]]:
+        """把一条 analysis_cache 记录的 result 解析成 归一化路径 → 分类信息 的索引（进程内按 updated_at 缓存）。"""
+        ck = str(row["cache_key"] or "")
+        up = float(row["updated_at"] or 0)
+        store = getattr(self, "_cache_maps", None)
+        if store is None:
+            store = self._cache_maps = {}
+        hit = store.get(ck)
+        if hit is not None and hit[0] == up:
+            return hit[1]
+        mp: Dict[str, Dict[str, Any]] = {}
+        try:
+            data = json.loads(row["result"] or "{}")
+        except Exception:
+            data = {}
+        if isinstance(data, dict):
+            for b in ("liked", "disliked", "uncertain"):
+                for x in (data.get(b) or []):
+                    if not isinstance(x, dict) or x.get("pending"):
+                        continue
+                    np = _norm_local_file(x.get("path") or "")
+                    if not np:
+                        continue
+                    mp[np] = {
+                        "bucket": x.get("bucket") or b,
+                        "likeScore": x.get("likeScore"),
+                        "dislikeScore": x.get("dislikeScore"),
+                        "pending": False,
+                    }
+        if len(store) > 24:
+            store.clear()
+        store[ck] = (up, mp)
+        return mp
+
+    def file_badges(self, paths: Any) -> Dict[str, Any]:
+        """批量查询每个音频文件的喜好分析分类（供文件列表第一列徽标使用，只读不计算）。
+
+        每个文件取其所在目录自己的分析缓存，或祖先目录「含子目录」分析缓存（当前模型优先、
+        目录最近优先、较新优先）；未分析的文件不返回。只读已有结果，不会触发任何计算。
+        """
+        src = [str(x or "") for x in (paths if isinstance(paths, list) else [paths])][:800]
+        active = self.active_model()
+        active_id = int(active["id"]) if active else 0
+        out: Dict[str, Any] = {}
+        if not src:
+            return {"ok": True, "items": out, "activeModelId": active_id}
+        needed: Dict[str, List[Tuple[str, str]]] = {}
+        for raw in src:
+            np = _norm_local_file(raw)
+            if not np:
+                continue
+            needed.setdefault(os.path.dirname(np), []).append((raw, np))
+        if not needed:
+            return {"ok": True, "items": out, "activeModelId": active_id}
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT cache_key,dir,include_subdirs,model_id,result,updated_at FROM analysis_cache "
+                ).fetchall()
+                parsed = []
+                for r in rows:
+                    cd = _norm_local_dir(r["dir"])
+                    if not cd:
+                        continue
+                    parsed.append((cd, bool(r["include_subdirs"]), int(r["model_id"] or 0),
+                                   float(r["updated_at"] or 0), r))
+                for ndir, members in needed.items():
+                    best = None
+                    best_key = None
+                    for cd, inc, mid, up, r in parsed:
+                        own = cd == ndir
+                        if not own and not (inc and _under(ndir, cd)):
+                            continue
+                        fresh = bool(active_id and mid == active_id)
+                        k = (0 if fresh else 1, 0 if own else 1, 0 if inc else 1, -len(cd), -up)
+                        if best is None or k < best_key:
+                            best, best_key = (cd, inc, mid, up, r), k
+                    if best is None:
+                        continue
+                    cd, inc, mid, up, r = best
+                    mp = self._cache_map_for(c, r)
+                    inherited = cd != ndir
+                    for raw, np in members:
+                        info = mp.get(np)
+                        if not info:
+                            continue
+                        item = dict(info)
+                        item["stale"] = bool(not active_id or mid != active_id)
+                        item["modelId"] = mid
+                        item["updatedAt"] = up
+                        if inherited:
+                            item["inherited"] = True
+                            item["sourceDir"] = local_uri(cd)
+                            item["sourceName"] = os.path.basename(cd) or cd
+                        out[raw] = item
+        except Exception as e:
+            _log("file badges failed: %s" % e)
+        return {"ok": True, "items": out, "activeModelId": active_id}
+
     def cached_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
         """读取某目录的分析结果；优先当前模型，没有则回退到该目录最近一次历史结果并标记 stale。
 
@@ -3842,38 +4073,34 @@ class PreferenceStore:
 
         try:
             with _conn() as c:
+                # 候选：本目录自己的分析缓存 + 祖先目录「含子目录」分析缓存。
+                # 统一排序：当前模型优先 → 自己的缓存优先 → 范围匹配优先 / 层级最近的父目录 → 更新时间新
+                cands: List[Tuple[Tuple[int, int, int, int, float], Any, str]] = []
+                orows = c.execute(
+                    "SELECT dir,result,updated_at,model_id,include_subdirs FROM analysis_cache WHERE dir=?",
+                    (p,)).fetchall()
+                for r in orows:
+                    mid_i = int(r["model_id"] or 0)
+                    fresh = bool(active_id and mid_i == active_id)
+                    inc_i = bool(r["include_subdirs"])
+                    k = (0 if fresh else 1, 0, 0 if inc_i == include else 1, 0,
+                         -float(r["updated_at"] or 0))
+                    cands.append((k, r, ""))
+                arows = c.execute(
+                    "SELECT dir,result,updated_at,model_id FROM analysis_cache WHERE include_subdirs=1").fetchall()
+                for r in arows:
+                    ad = _norm_local_dir(r["dir"])
+                    if not ad or ad == p or not _under(p, ad):
+                        continue
+                    mid_i = int(r["model_id"] or 0)
+                    fresh = bool(active_id and mid_i == active_id)
+                    k = (0 if fresh else 1, 1, 0, -len(ad), -float(r["updated_at"] or 0))
+                    cands.append((k, r, ad))
                 row = None
                 anc_dir = ""
-                if active_id and key:
-                    row = c.execute(
-                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE cache_key=? AND model_id=?",
-                        (key, active_id),
-                    ).fetchone()
-                if row is None:
-                    # 旧版本可能只分析过含子目录范围；当前目录视图会再按实际文件过滤，不展示子目录文件
-                    row = c.execute(
-                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE dir=? "
-                        "ORDER BY CASE WHEN include_subdirs=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
-                        (p, 1 if include else 0),
-                    ).fetchone()
-                if row is None:
-                    # 继承父级目录「含子目录」范围的分析缓存：当前模型优先，其次最近更新、层级最深的父目录
-                    arows = c.execute(
-                        "SELECT dir,result,updated_at,model_id FROM analysis_cache WHERE include_subdirs=1 "
-                        "ORDER BY updated_at DESC").fetchall()
-                    best = None
-                    best_key = None
-                    for ar in arows:
-                        ad = _norm_local_dir(ar["dir"])
-                        if not ad or ad == p or not _under(p, ad):
-                            continue
-                        fresh = bool(active_id and int(ar["model_id"] or 0) == active_id)
-                        k = (0 if fresh else 1, -len(ad), -float(ar["updated_at"] or 0))
-                        if best is None or k < best_key:
-                            best, best_key = ar, k
-                    if best is not None:
-                        row = best
-                        anc_dir = _norm_local_dir(best["dir"])
+                if cands:
+                    cands.sort(key=lambda x: x[0])
+                    _, row, anc_dir = cands[0]
             if not row:
                 # 还没有任何缓存：若父级目录正在（或已暂停）分析，则按当前目录范围展示这次运行的进度
                 aj = job_info.get("activeJob") or {}
@@ -3899,6 +4126,8 @@ class PreferenceStore:
             stale = bool(not active_id or mid != active_id)
             partial = bool(data.get("partial"))
             data = self._merge_pending_analysis(data, files)
+            # 旧缓存里可能没有风格标签/分类，按已保存的 embedding + 语义缓存自动补齐
+            data = self._finalize_payload_rows(data, active)
             data["ok"] = True
             data["cached"] = True
             data["stale"] = stale

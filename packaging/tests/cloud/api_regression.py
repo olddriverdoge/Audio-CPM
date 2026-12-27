@@ -1299,6 +1299,127 @@ class ApiRegression:
 
         self.check("preference: folder status and offline dedup (redundant/covered)", analysis_status_and_dedup)
 
+        def analysis_inherit_enrich_and_file_badges():
+            import os as _os, sqlite3 as _sqlite3, json as _json
+            base = Path(fx["pref_dir"].replace("local:", "")).parent
+            work = base / "Enrich Parent"
+            child = work / "Child"
+            deep = child / "Deep"
+            if work.exists():
+                shutil.rmtree(work)
+            deep.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * 1.0)
+            def mk(pth: Path, freq: int):
+                with wave.open(str(pth), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+                    w.writeframes(b"".join(struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * k / rate))) for k in range(n)))
+            mk(work / "P.wav", 220); mk(child / "C.wav", 440); mk(deep / "D.wav", 880)
+            ref = "local:" + str(work); child_ref = "local:" + str(child)
+            f_p, f_c, f_d = str(work / "P.wav"), str(child / "C.wav"), str(deep / "D.wav")
+            try:
+                an = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": True})
+                job = an.get("job")
+                self.require(an.get("ok") is True and job, f"enrich parent analyze failed: {an}")
+                st = {}
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    st = self.jget("/api/preference/analysis_state", params={"job": job})
+                    if not st.get("running"):
+                        break
+                    time.sleep(0.2)
+                self.require(not st.get("running") and int((st.get("counts") or {}).get("total") or 0) == 3,
+                             f"enrich parent should cover 3 files: {st.get('counts')} {st.get('error')}")
+                # 1) 文件徽标接口：返回每个已分析文件的分类与分数，子目录文件标记继承来源，未分析文件不返回
+                fb = self.jpost("/api/preference/file_badges", {"paths": [f_p, f_c, f_d, str(work / "Missing.wav")]})
+                items = fb.get("items") or {}
+                self.require(fb.get("ok") is True and len(items) == 3 and str(work / "Missing.wav") not in items,
+                             f"file_badges should return exactly 3 analyzed files: {fb}")
+                for fpth in (f_p, f_c, f_d):
+                    it = items.get(fpth) or {}
+                    self.require(it.get("bucket") in ("liked", "disliked", "uncertain") and
+                                 it.get("likeScore") is not None and it.get("dislikeScore") is not None,
+                                 f"file badge missing bucket/scores: {fpth} -> {it}")
+                self.require(not (items.get(f_p) or {}).get("inherited") and
+                             (items.get(f_c) or {}).get("inherited") is True and
+                             (items.get(f_c) or {}).get("sourceName") == "Enrich Parent" and
+                             (items.get(f_d) or {}).get("inherited") is True and
+                             (items.get(f_d) or {}).get("sourceName") == "Enrich Parent",
+                             f"file_badges inheritance flags wrong: {items}")
+                active_id = int(fb.get("activeModelId") or 0)
+                self.require(active_id > 0, f"activeModelId missing: {fb}")
+                # 2) 模拟旧版缓存（缺风格标签/概念/分类分数）→ 子目录继承视图应自动补齐标签与分类
+                ov = self.jget("/api/space/overview")
+                dbp = Path(ov["dataDir"]) / "ac2_preference.db"
+                target_dir = _os.path.realpath(str(work))
+                con = _sqlite3.connect(str(dbp), timeout=8)
+                try:
+                    rows = con.execute("SELECT cache_key,dir,result FROM analysis_cache WHERE include_subdirs=1").fetchall()
+                    hit_rows = [r for r in rows if _os.path.realpath(r[1] or "") == target_dir]
+                    self.require(len(hit_rows) >= 1, f"parent include-subdir cache row not found: {[r[1] for r in rows]}")
+                    for ck, cdir, cresult in hit_rows:
+                        try:
+                            data = _json.loads(cresult or "{}")
+                        except Exception:
+                            continue
+                        for b in ("liked", "disliked", "uncertain"):
+                            for x in (data.get(b) or []):
+                                if not isinstance(x, dict):
+                                    continue
+                                x.pop("styleTags", None); x.pop("topConcepts", None)
+                                if (x.get("path") or "").endswith("C.wav"):
+                                    for k2 in ("likeScore", "dislikeScore", "bucket", "confidence", "predictedRating"):
+                                        x.pop(k2, None)
+                        data.pop("tagCounts", None)
+                        con.execute("UPDATE analysis_cache SET result=? WHERE cache_key=?",
+                                    (_json.dumps(data, ensure_ascii=False), ck))
+                    con.commit()
+                    cc = self.jget("/api/preference/analysis_cache", params={"dir": child_ref, "includeSubdirs": "0"})
+                    cst = cc.get("state") or {}
+                    crow = None
+                    for b in ("liked", "disliked", "uncertain"):
+                        for r in (cst.get(b) or []):
+                            if (r.get("path") or "").endswith("C.wav"):
+                                crow = r
+                    self.require(cc.get("hit") is True and cst.get("inheritedName") == "Enrich Parent" and crow is not None,
+                                 f"child view should inherit parent result: {cst.get('counts')} {crow}")
+                    self.require(bool(crow.get("styleTags")) and
+                                 crow.get("bucket") in ("liked", "disliked", "uncertain") and
+                                 crow.get("likeScore") is not None and crow.get("dislikeScore") is not None,
+                                 f"old cached track should be enriched with tags and classification: {crow}")
+                    self.require(len(cst.get("tagCounts") or []) >= 1,
+                                 f"tagCounts should be rebuilt after enrichment: {cst.get('tagCounts')}")
+                    # 3) 子目录自己的旧模型缓存（更新但过期）不应挡住父目录当前模型的新结果
+                    stale_mid = active_id - 1 if active_id > 1 else active_id + 7
+                    stale_key = "test-stale-own-" + str(int(time.time()))
+                    empty = {"liked": [], "disliked": [], "uncertain": [], "partial": False}
+                    con.execute("INSERT OR REPLACE INTO analysis_cache(cache_key,dir,include_subdirs,model_id,result,updated_at) "
+                                "VALUES(?,?,?,?,?,?)",
+                                (stale_key, _os.path.realpath(str(child)), 0, stale_mid,
+                                 _json.dumps(empty), time.time() + 60))
+                    con.commit()
+                    cc2 = self.jget("/api/preference/analysis_cache", params={"dir": child_ref, "includeSubdirs": "0"})
+                    cst2 = cc2.get("state") or {}
+                    crows2 = [r for b in ("liked", "disliked", "uncertain") for r in (cst2.get(b) or [])]
+                    self.require(cc2.get("hit") is True and cst2.get("stale") is False and
+                                 cst2.get("inheritedName") == "Enrich Parent" and
+                                 len(crows2) == 1 and (crows2[0].get("path") or "").endswith("C.wav"),
+                                 f"stale own cache should not shadow fresh parent result: {cst2.get('stale')} {cst2.get('inheritedName')} {len(crows2)}")
+                    # 4) cached 路径补齐标签后，文件徽标对旧缓存同样可用
+                    fb2 = self.jpost("/api/preference/file_badges", {"paths": [f_c]})
+                    it2 = (fb2.get("items") or {}).get(f_c) or {}
+                    self.require(it2.get("bucket") in ("liked", "disliked", "uncertain") and it2.get("inherited") is True,
+                                 f"file_badges should stay available after stale own cache insert: {fb2}")
+                    con.execute("DELETE FROM analysis_cache WHERE cache_key=?", (stale_key,))
+                    con.commit()
+                finally:
+                    con.close()
+                return "file_badges api + old-cache tag/classification enrichment + stale own cache shadowing guard"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("preference: file badges + inherited result enrichment", analysis_inherit_enrich_and_file_badges)
+
         def _make_wav_folder(parent: Path, name: str, count: int, seconds: float = 1.2):
             work = parent / name
             if work.exists():
