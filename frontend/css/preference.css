@@ -163,10 +163,10 @@
   flex:0 0 auto; font-size:9.5px; padding:1px 6px; border-radius:999px;
   border:1px solid rgba(255,255,255,.14); color:var(--muted);
 }
-.pref-offline-chip.waiting{color:#fde68a; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.08)}
-.pref-offline-chip.running{color:#bde7ff; border-color:rgba(86,190,255,.45); background:rgba(86,190,255,.12)}
-.pref-offline-chip.done{color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(74,222,128,.08)}
-.pref-offline-chip.error{color:#fecaca; border-color:rgba(248,113,113,.4); background:rgba(239,68,68,.10)}
+.pref-offline-chip.waiting{color:var(--state-queued); border-color:var(--state-queued-bd); background:var(--state-queued-bg)}
+.pref-offline-chip.running{color:var(--state-running); border-color:var(--state-running-bd); background:var(--state-running-bg)}
+.pref-offline-chip.done{color:var(--state-done); border-color:var(--state-done-bd); background:var(--state-done-bg)}
+.pref-offline-chip.error{color:var(--state-failed); border-color:var(--state-failed-bd); background:var(--state-failed-bg)}
 .pref-offline-actions{display:flex; gap:4px; flex:0 0 auto}
 .pref-offline-actions .small{padding:2px 6px; font-size:10px}
 .pref-analysis-sections{padding-top:8px; padding-bottom:2px; flex:0 0 auto}
@@ -329,7 +329,7 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
   border-radius:8px;
   padding:7px 9px;
 }
-.pref-offline-chip.paused{border-color:rgba(253,230,138,.5); background:rgba(253,230,138,.14); color:#fde68a}
+.pref-offline-chip.paused{border-color:var(--state-stopped-bd); background:var(--state-stopped-bg); color:var(--state-queued)}
 
 /* ---------- 文件管理：分段页签（文件 | 喜好分析） ---------- */
 .browse-seg{
@@ -364,10 +364,10 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 }
 .pref-dir-badge:empty{display:none}
 .pref-dir-badge.unanalyzed{color:#cbd5e1; background:rgba(255,255,255,.04); border-color:var(--border)}
-.pref-dir-badge.queued{color:#fde68a; background:rgba(251,191,36,.12); border-color:rgba(251,191,36,.32)}
-.pref-dir-badge.running{color:#bde7ff; background:rgba(86,190,255,.14); border-color:rgba(86,190,255,.4)}
-.pref-dir-badge.stopped{color:#fcd7b6; background:rgba(251,146,60,.14); border-color:rgba(251,146,60,.4)}
-.pref-dir-badge.done{color:#86efac; background:rgba(74,222,128,.12); border-color:rgba(74,222,128,.32)}
+.pref-dir-badge.queued{color:var(--state-queued); background:var(--state-queued-bg); border-color:var(--state-queued-bd)}
+.pref-dir-badge.running{color:var(--state-running); background:var(--state-running-bg); border-color:var(--state-running-bd)}
+.pref-dir-badge.stopped{color:var(--state-stopped); background:var(--state-stopped-bg); border-color:var(--state-stopped-bd)}
+.pref-dir-badge.done{color:var(--state-done); background:var(--state-done-bg); border-color:var(--state-done-bd)}
 .pref-dir-badge.stale{color:#fcd34d; background:rgba(253,224,71,.10); border-color:rgba(253,224,71,.36)}
 /* 网格：徽标同样放左上第一列位置；进入多选态让位给复选框 */
 .tile .pref-dir-badge{position:absolute; top:4px; left:4px; right:auto; max-width:56px; z-index:2}
@@ -408,11 +408,11 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
   flex:0 0 auto; font-size:10px; padding:2px 7px; border-radius:999px;
   border:1px solid var(--border); color:var(--muted);
 }
-.pref-tc-chip.queued{color:#fde68a; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.08)}
-.pref-tc-chip.running{color:#bde7ff; border-color:rgba(86,190,255,.45); background:rgba(86,190,255,.12)}
-.pref-tc-chip.stopped{color:#fcd7b6; border-color:rgba(251,146,60,.4); background:rgba(251,146,60,.10)}
-.pref-tc-chip.done{color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(74,222,128,.08)}
-.pref-tc-chip.error{color:#fecaca; border-color:rgba(248,113,113,.4); background:rgba(239,68,68,.10)}
+.pref-tc-chip.queued{color:var(--state-queued); border-color:var(--state-queued-bd); background:var(--state-queued-bg)}
+.pref-tc-chip.running{color:var(--state-running); border-color:var(--state-running-bd); background:var(--state-running-bg)}
+.pref-tc-chip.stopped{color:var(--state-stopped); border-color:var(--state-stopped-bd); background:var(--state-stopped-bg)}
+.pref-tc-chip.done{color:var(--state-done); border-color:var(--state-done-bd); background:var(--state-done-bg)}
+.pref-tc-chip.error{color:var(--state-failed); border-color:var(--state-failed-bd); background:var(--state-failed-bg)}
 .pref-tc-main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:1px}
 .pref-tc-path{font-size:11.5px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .pref-tc-sub{font-size:9.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
