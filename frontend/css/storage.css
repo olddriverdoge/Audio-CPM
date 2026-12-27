@@ -53,3 +53,17 @@
 }
 .space-row-policy{font-size:10px; color:#9fdfff; line-height:1.45}
 .space-sec-hint{font-size:10px; color:var(--muted); font-weight:400; letter-spacing:0}
+
+/* 空间管理：缓存自动清理策略配置 */
+.space-policy-box{display:flex; flex-direction:column; gap:5px; padding:7px 8px; margin-bottom:7px;
+  border:1px solid rgba(86,190,255,.20); border-radius:8px; background:rgba(86,190,255,.05); flex:0 0 auto}
+.space-policy-head{display:flex; flex-direction:column; gap:2px; color:#cfe8ff}
+.space-policy-head b{font-size:11.5px; font-weight:600}
+.space-policy-head span{font-size:10px; color:var(--muted); line-height:1.45}
+.space-policy-item{display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap; font-size:10.5px; color:var(--muted)}
+.space-policy-name{min-width:104px; color:var(--txt); font-size:11px}
+.space-policy-field{display:inline-flex; align-items:center; gap:4px; white-space:nowrap}
+.space-policy-field input{width:62px; height:24px; padding:0 5px; border-radius:6px;
+  border:1px solid rgba(255,255,255,.16); background:rgba(0,0,0,.25); color:var(--txt);
+  font-size:11px; font-variant-numeric:tabular-nums; text-align:right}
+.space-policy-field input:focus{outline:none; border-color:rgba(86,190,255,.65); background:rgba(0,0,0,.35)}

@@ -1778,6 +1778,21 @@ class ApiRegression:
             self.require(int((pref.get("tables") or [{}])[0].get("rows") or 0) >= 0, "pref table rows invalid")
             self.require(isinstance(ov.get("chart"), list) and len(ov.get("chart") or []) >= 1,
                          "space chart missing")
+            # 非空数据库表不得再统计成 0 B（安卓 SQLite 可能无 dbstat，需回退到内容估算）
+            table_rows = []
+            for db in dbs:
+                for t in (db.get("tables") or []):
+                    if t.get("id") == "models":
+                        continue
+                    table_rows.append((db.get("id"), t.get("id"), int(t.get("rows") or 0),
+                                       int(t.get("bytes") or 0), bool(t.get("bytesEstimated"))))
+            nonempty = [x for x in table_rows if x[2] > 0]
+            self.require(len(nonempty) >= 4 and all(x[3] > 0 for x in nonempty),
+                         f"non-empty db tables should have non-zero bytes: {table_rows}")
+            for c in caches:
+                if int(c.get("bytes") or 0) == 0 and int(c.get("files") or 0) > 0:
+                    self.require(bool(c.get("zeroHint")),
+                                 f"0-byte cache with files should explain zero-byte temp files: {c}")
             return f"{ov.get('totalBytes')} bytes · {len(caches)} cache groups · models={len(models)}"
 
         self.check("space overview lists caches/databases and protects sealed data", overview_and_protection)
@@ -1867,6 +1882,107 @@ class ApiRegression:
                         pass
 
         self.check("cache policy TTL + size cap + prune endpoint", cache_policy_ttl_and_cap)
+
+
+        def cache_policy_configurable():
+            import os as _os
+            from pathlib import Path as _Path
+            pol = self.jget("/api/space/policy")
+            specs = {p.get("name"): p for p in (pol.get("policies") or [])}
+            self.require(pol.get("ok") is True and set(specs) == {"covers", "aiff", "wave", "coverfx"},
+                         f"space policy specs missing: {pol}")
+            self.require((specs["covers"].get("ttlDays"), specs["covers"].get("capMB")) == (3, 150) and
+                         (specs["aiff"].get("ttlDays"), specs["aiff"].get("capMB")) == (3, 150) and
+                         (specs["wave"].get("ttlDays"), specs["wave"].get("capMB")) == (14, 30) and
+                         (specs["coverfx"].get("ttlDays"), specs["coverfx"].get("capMB")) == (14, 150) and
+                         specs["covers"].get("minTtlDays") == 1 and specs["covers"].get("maxCapMB") >= 4096,
+                         f"default cache policy specs unexpected: {specs}")
+            # 非法值必须被拒绝且不污染现有配置
+            for bad_body, word in (
+                ({"policies": {"covers": {"ttlDays": 0, "capMB": 150}}}, "清理天数"),
+                ({"policies": {"covers": {"ttlDays": 3, "capMB": 0}}}, "上限"),
+                ({"policies": {"covers": {"ttlDays": 3, "capMB": 99999}}}, "上限"),
+                ({"policies": {"covers": {"ttlDays": "abc", "capMB": 150}}}, "清理天数"),
+                ({"policies": {"nope": {"ttlDays": 3, "capMB": 150}}}, "未知"),
+                ({"policies": {}}, "没有需要保存"),
+            ):
+                b = self.jpost("/api/space/policy", bad_body)
+                self.require(b.get("ok") is False and word in (b.get("error") or ""),
+                             f"invalid cache policy should be rejected with {word}: {bad_body} -> {b}")
+            still = self.jget("/api/space/policy")
+            still_map = {p.get("name"): p for p in (still.get("policies") or [])}
+            self.require(still_map["covers"].get("ttlDays") == 3 and still_map["covers"].get("capMB") == 150,
+                         f"invalid policy changed saved values: {still_map.get('covers')}")
+            ov0 = self.jget("/api/space/overview")
+            data_dir = _Path(ov0["dataDir"])
+            covers = data_dir / "cache" / "covers"
+            covers.mkdir(parents=True, exist_ok=True)
+            created = []
+            try:
+                save = self.jpost("/api/space/policy", {"policies": {
+                    "covers": {"ttlDays": 2, "capMB": 4},
+                    "aiff": {"ttlDays": 7, "capMB": 80},
+                }})
+                self.require(save.get("ok") is True and save.get("overview", {}).get("ok") is True,
+                             f"save cache policy failed: {save}")
+                cby = {c.get("id"): c for c in (save["overview"].get("caches") or [])}
+                self.require("2 天" in (cby["cache_covers"].get("policy") or "") and
+                             "4 MB" in (cby["cache_covers"].get("policy") or "") and
+                             "7 天" in (cby["cache_aiff"].get("policy") or "") and
+                             "80 MB" in (cby["cache_aiff"].get("policy") or ""),
+                             f"overview cache policy text did not update: {cby['cache_covers'].get('policy')} / {cby['cache_aiff'].get('policy')}")
+                sv = {p.get("name"): p for p in (save.get("policies") or [])}
+                self.require(sv["covers"]["ttlDays"] == 2 and sv["covers"]["capMB"] == 4 and
+                             sv["aiff"]["ttlDays"] == 7 and sv["aiff"]["capMB"] == 80 and
+                             sv["wave"]["ttlDays"] == 14 and sv["wave"]["capMB"] == 30,
+                             f"saved policy values mismatch: {sv}")
+                pfile = data_dir / "ac2_cache_policy.json"
+                self.require(pfile.is_file(), f"cache policy file not persisted: {pfile}")
+                # 运行时新策略生效：封面 TTL 改成 2 天、上限 4 MB
+                now = time.time()
+                oldc = covers / "cfg-old-ttl.jpg"
+                keep = covers / "cfg-keep.jpg"
+                big_old = covers / "cfg-big-old.jpg"
+                big_new = covers / "cfg-big-new.jpg"
+                oldc.write_bytes(b"old")
+                keep.write_bytes(b"keep")
+                for f, age, sz in ((oldc, 3 * 86400, 0), (big_old, 7200, 3 * 1024 * 1024),
+                                   (big_new, 0, 3 * 1024 * 1024)):
+                    created.append(f)
+                    with open(f, "wb") as fh:
+                        if sz:
+                            fh.truncate(sz)
+                    _os.utime(f, (now - age, now - age))
+                d = self.jpost("/api/space/prune", {})
+                self.require(d.get("ok") is True, f"prune with custom policy failed: {d}")
+                self.require(not oldc.exists(), f"custom TTL 2d did not remove 3d-old cover: {d.get('results')}")
+                self.require(keep.exists() and big_new.exists(), f"recent covers removed by custom cap: {d.get('results')}")
+                self.require(not big_old.exists(), f"oldest big cover should be evicted by custom 4MB cap: {d.get('results')}")
+                cr = d.get("results", {}).get("covers") or {}
+                self.require(cr.get("ttlDays") == 2 and cr.get("capMB") == 4,
+                             f"prune result should report custom policy: {cr}")
+                cc = next((c for c in (d.get("overview", {}).get("caches") or []) if c.get("id") == "cache_covers"), {})
+                self.require(int(cc.get("bytes") or 0) <= 4 * 1024 * 1024,
+                             f"cover cache over custom 4MB cap after prune: {cc}")
+            finally:
+                for f in created:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+                rst = self.jpost("/api/space/policy", {"reset": True})
+                self.require(rst.get("ok") is True, f"reset cache policy failed: {rst}")
+                rmap = {p.get("name"): p for p in (rst.get("policies") or [])}
+                self.require((rmap["covers"].get("ttlDays"), rmap["covers"].get("capMB")) == (3, 150) and
+                             (rmap["aiff"].get("ttlDays"), rmap["aiff"].get("capMB")) == (3, 150) and
+                             (rmap["wave"].get("ttlDays"), rmap["wave"].get("capMB")) == (14, 30) and
+                             (rmap["coverfx"].get("ttlDays"), rmap["coverfx"].get("capMB")) == (14, 150),
+                             f"reset did not restore default policies: {rmap}")
+                self.require(not (data_dir / "ac2_cache_policy.json").exists(),
+                             "reset should remove persisted cache policy file")
+            return "runtime TTL/cap policy config validated, persisted, applied to prune, and reset to defaults"
+
+        self.check("cache policy configurable from space management", cache_policy_configurable)
 
     def run(self):
         self.test_static_and_capabilities()

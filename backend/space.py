@@ -62,6 +62,53 @@ def _conn(path: str) -> sqlite3.Connection:
     return c
 
 
+def _qident(name: str) -> str:
+    return '"%s"' % str(name).replace('"', '""')
+
+
+def _estimate_table_bytes(c: sqlite3.Connection, name: str) -> int:
+    """dbstat 不可用时的表占用估算：按列值实际存储字节 + 行头/页内开销求和。
+
+    只估算表本身的数据页内容（不含索引、空闲页），用于在 SQLite 未编译
+    dbstat 虚拟表的安卓环境里给出有参考意义的非零占用，界面会标「约」。
+    """
+    qn = _qident(name)
+    try:
+        cols = [str(r[1]) for r in c.execute("PRAGMA table_info(%s)" % qn).fetchall()]
+    except Exception:
+        return 0
+    if not cols:
+        return 0
+    parts = []
+    for col in cols:
+        qc = _qident(col)
+        parts.append(
+            "(CASE typeof(%s) "
+            "WHEN 'text' THEN COALESCE(LENGTH(CAST(%s AS BLOB)), 0) "
+            "WHEN 'blob' THEN COALESCE(LENGTH(%s), 0) "
+            "WHEN 'integer' THEN CASE "
+            "WHEN %s BETWEEN -128 AND 127 THEN 1 "
+            "WHEN %s BETWEEN -32768 AND 32767 THEN 2 "
+            "WHEN %s BETWEEN -8388608 AND 8388607 THEN 3 "
+            "WHEN %s BETWEEN -2147483648 AND 2147483647 THEN 4 "
+            "WHEN %s BETWEEN -140737488355328 AND 140737488355327 THEN 6 "
+            "ELSE 8 END "
+            "WHEN 'real' THEN 8 ELSE 0 END)" % (qc, qc, qc, qc, qc, qc, qc, qc)
+        )
+    expr = " + ".join(parts)
+    try:
+        row = c.execute("SELECT COUNT(*), COALESCE(SUM(%s), 0) FROM %s" % (expr, qn)).fetchone()
+        n = int(row[0] or 0)
+        payload = int(row[1] or 0)
+        if n <= 0:
+            return 0
+        # 近似计入每行 rowid/header/指针与页碎片开销
+        overhead = n * (4 + len(cols))
+        return int(payload + overhead + int((payload + overhead) * 0.03))
+    except Exception:
+        return 0
+
+
 def _table_info(db_path: str) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     if not os.path.isfile(db_path):
@@ -72,17 +119,26 @@ def _table_info(db_path: str) -> Dict[str, Dict[str, Any]]:
             names = [r[0] for r in c.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
             dbstat: Dict[str, int] = {}
+            has_dbstat = False
             try:
                 for name, sz in c.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"):
                     dbstat[str(name)] = int(sz or 0)
+                    has_dbstat = True
             except Exception:
                 dbstat = {}
+                has_dbstat = False
             for name in names:
                 try:
-                    rows = int(c.execute('SELECT COUNT(*) FROM "%s"' % name.replace('"', '""')).fetchone()[0])
+                    rows = int(c.execute("SELECT COUNT(*) FROM %s" % _qident(name)).fetchone()[0])
                 except Exception:
                     rows = 0
-                out[name] = {"rows": rows, "bytes": dbstat.get(name)}
+                b = dbstat.get(name)
+                estimated = False
+                # 安卓自带 SQLite 常未启用 dbstat：优先用页统计，拿不到（或非空表返回 0）时按内容估算
+                if (not has_dbstat) or b is None or (int(b or 0) <= 0 and rows > 0):
+                    b = _estimate_table_bytes(c, name) if rows > 0 else 0
+                    estimated = rows > 0
+                out[name] = {"rows": rows, "bytes": int(b or 0), "bytesEstimated": estimated}
         finally:
             c.close()
     except Exception:
@@ -163,6 +219,11 @@ def _table_bytes_known(name: str, tables: Dict[str, Dict[str, Any]], db_total: i
     return int(t.get("bytes") or 0)
 
 
+def _table_estimated(name: str, tables: Dict[str, Dict[str, Any]]) -> bool:
+    t = tables.get(name) or {}
+    return bool(t.get("bytesEstimated"))
+
+
 def overview() -> Dict[str, Any]:
     total_bytes, total_files = _fmt_sizes(DATA_DIR)
     lib_tables = _table_info(LIB_DB)
@@ -173,8 +234,11 @@ def overview() -> Dict[str, Any]:
 
     def _cache_entry(cid, title, desc, rel, full, action, note):
         b, n = _fmt_sizes(full)
-        return {"id": cid, "title": title, "desc": desc, "path": rel,
-                "bytes": b, "files": n, "deletable": True, "action": action, "note": note}
+        entry = {"id": cid, "title": title, "desc": desc, "path": rel,
+                 "bytes": b, "files": n, "deletable": True, "action": action, "note": note}
+        if b == 0 and n > 0:
+            entry["zeroHint"] = "目录内 %d 个文件均为 0 字节（多为下载/转码中断残留的临时文件），清理即可移除" % n
+        return entry
 
     caches = [
         _cache_entry("cache_covers", "封面缓存", "缩略图与专辑封面提取缓存",
@@ -203,20 +267,25 @@ def overview() -> Dict[str, Any]:
     pref_rows = {
         "feedback_events": {"title": "星级评价记录", "rows": int((pref_tables.get("feedback_events") or {}).get("rows") or 0),
                             "bytes": _table_bytes_known("feedback_events", pref_tables, pref_bytes),
+                            "bytesEstimated": _table_estimated("feedback_events", pref_tables),
                             "protected": True, "note": "训练标签，不提供直接删除"},
         "dislike_archive": {"title": "不喜欢永久封存", "rows": int((pref_tables.get("dislike_archive") or {}).get("rows") or 0),
                             "bytes": _table_bytes_known("dislike_archive", pref_tables, pref_bytes),
+                            "bytesEstimated": _table_estimated("dislike_archive", pref_tables),
                             "protected": True, "note": "按你的要求永久保留，不提供删除"},
         "embeddings": {"title": "声学 embedding", "rows": int((pref_tables.get("embeddings") or {}).get("rows") or 0),
                        "bytes": _table_bytes_known("embeddings", pref_tables, pref_bytes),
+                       "bytesEstimated": _table_estimated("embeddings", pref_tables),
                        "protected": False, "deletable": True, "action": "pref_embeddings", "note": "清理后训练/分析时按需重新提取"},
         "semantic_embeddings": {"title": "YAMNet 语义画像", "rows": int((pref_tables.get("semantic_embeddings") or {}).get("rows") or 0),
                                 "bytes": _table_bytes_known("semantic_embeddings", pref_tables, pref_bytes),
+                                "bytesEstimated": _table_estimated("semantic_embeddings", pref_tables),
                                 "protected": False, "deletable": True, "action": "pref_semantic", "note": "清理后首次训练/分析会重新跑 YAMNet"},
         "models": {"title": "偏好模型", "rows": len(models), "bytes": model_bytes,
                    "protected": False, "models": models, "note": "可删除旧版本或指定模型；删除当前模型后需重新训练"},
         "analysis_cache": {"title": "文件夹分析缓存", "rows": int((pref_tables.get("analysis_cache") or {}).get("rows") or 0),
                            "bytes": _table_bytes_known("analysis_cache", pref_tables, pref_bytes),
+                           "bytesEstimated": _table_estimated("analysis_cache", pref_tables),
                            "protected": False, "deletable": True, "action": "pref_analysis_cache", "note": "清理后再次打开分析会重新计算"},
     }
 
@@ -225,12 +294,15 @@ def overview() -> Dict[str, Any]:
          "tables": [
              {"id": "tracks", "title": "曲库索引曲目", "rows": int((lib_tables.get("tracks") or {}).get("rows") or 0),
               "bytes": _table_bytes_known("tracks", lib_tables, lib_bytes),
+              "bytesEstimated": _table_estimated("tracks", lib_tables),
               "deletable": True, "action": "library_tracks", "note": "只清空曲库索引；不会删除音乐文件或目录配置，可重新扫描"},
              {"id": "cover_fx", "title": "封面动效数据库记录", "rows": int((lib_tables.get("cover_fx") or {}).get("rows") or 0),
               "bytes": _table_bytes_known("cover_fx", lib_tables, lib_bytes),
+              "bytesEstimated": _table_estimated("cover_fx", lib_tables),
               "deletable": False, "note": "随“封面动效缓存”一起清理"},
              {"id": "cover_fx_skip", "title": "无需动效的专辑标记", "rows": int((lib_tables.get("cover_fx_skip") or {}).get("rows") or 0),
               "bytes": _table_bytes_known("cover_fx_skip", lib_tables, lib_bytes),
+              "bytesEstimated": _table_estimated("cover_fx_skip", lib_tables),
               "deletable": False, "note": "保留用户标记；随封面动效全部清理"},
          ]},
         {"id": "preference", "title": "个人喜好数据库", "file": "ac2_preference.db", "bytes": pref_bytes,
@@ -255,12 +327,14 @@ def overview() -> Dict[str, Any]:
         "ok": True, "dataDir": DATA_DIR, "totalBytes": total_bytes, "totalFiles": total_files,
         "diskTotal": disk_total, "diskFree": disk_free,
         "chart": chart, "caches": caches, "databases": databases,
+        "policies": cache_policy.policy_specs(),
         "models": models, "modelBytes": model_bytes,
         "prefDbBytes": pref_bytes, "libDbBytes": lib_bytes,
         "protectedNotes": [
             "不喜欢永久封存记录永不提供删除入口；",
             "星级评价是训练标签，只展示占用，不提供直接清空；",
-            "空间统计不包含音乐文件本身。",
+            "空间统计不包含音乐文件本身；",
+            "数据库总大小按文件精确统计；若系统 SQLite 不支持 dbstat 页统计，表占用会按字段内容估算并标「约」。",
         ],
     }
 
@@ -423,6 +497,15 @@ def clean(action: str, model_id: int = 0) -> Dict[str, Any]:
     return {"ok": True, "action": action, "message": msg,
             "freedBytes": actual_freed, "estimatedBytes": freed,
             "overview": overview()}
+
+
+def save_policies(updates: Any = None, reset: bool = False) -> Dict[str, Any]:
+    """保存缓存自动清理的 TTL/上限配置；reset=True 恢复默认策略。"""
+    res = cache_policy.set_policies(updates=updates, reset=bool(reset))
+    if not res.get("ok"):
+        return res
+    return {"ok": True, "message": res.get("message") or "缓存策略已保存",
+            "policies": cache_policy.policy_specs(), "overview": overview()}
 
 
 def prune_all() -> Dict[str, Any]:

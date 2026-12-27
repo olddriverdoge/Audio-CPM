@@ -670,6 +670,18 @@
     <div class="space-status" id="space-status"></div>
     <div class="space-sec-title">应用缓存 <span class="space-sec-hint">可重新生成，清理不影响曲库和评价</span></div>
     <div id="space-caches"></div>
+    <div class="space-sec-title">封面动效维护 <span class="space-sec-hint">开关与调参在「播放管理 → VFX」；这里只保留维护动作</span></div>
+    <div class="space-card fx-maint-card" id="fx-section">
+      <div class="space-row-title" style="font-size:12px">封面动效
+        <span id="fx-badge" class="space-badge" data-i18n-skip></span>
+      </div>
+      <div class="space-row-desc" id="fx-status" data-i18n-skip>未启用。开启后只在播放中且界面可见时动，暂停立即停。</div>
+      <div class="space-actions-row">
+        <button type="button" class="space-btn" id="fx-compute">计算当前</button>
+        <button type="button" class="space-btn" id="fx-skip">此专辑不动效</button>
+        <button type="button" class="space-btn danger" id="fx-clear">清除缓存</button>
+      </div>
+    </div>
     <div class="space-sec-title">数据库与模型 <span class="space-sec-hint">可清理可重算数据，压缩回收磁盘</span></div>
     <div id="space-dbs"></div>
     <div class="space-notes" id="space-notes"></div>
@@ -768,21 +780,6 @@
         <option value="large">宽松</option>
         <option value="xlarge">超大</option>
       </select>
-    </div>
-
-    <div style="border-top:1px solid var(--border);margin:12px 0 0"></div>
-    <div class="upd-section" id="fx-section">
-      <div class="upd-head">
-        <h3>封面动效</h3>
-        <span id="fx-badge" class="upd-badge" data-i18n-skip></span>
-      </div>
-      <div class="hint" data-i18n-skip>开关与全部参数已统一收到「播放管理 → VFX」：效果、元素库、调参三页。这里只保留维护动作。</div>
-      <div class="hint upd-status" id="fx-status" data-i18n-skip>未启用。开启后只在播放中且界面可见时动，暂停立即停。</div>
-      <div class="row upd-actions" style="justify-content:flex-start">
-        <button type="button" class="small primary" id="fx-compute">计算当前</button>
-        <button type="button" class="small" id="fx-skip">此专辑不动效</button>
-        <button type="button" class="small" id="fx-clear">清除缓存</button>
-      </div>
     </div>
 
     <div class="hint lang-hint" data-i18n-skip lang="en">

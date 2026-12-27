@@ -458,9 +458,15 @@ def stats() -> Dict:
                 if mode != 'none':
                     ok_n += 1
             skipped = c.execute("SELECT COUNT(*) FROM cover_fx_skip").fetchone()[0]
+            limit_mb = CACHE_LIMIT_BYTES // 1048576
+            try:
+                from . import cache_policy
+                limit_mb = int(cache_policy.get_policy("coverfx").get("capMB") or limit_mb)
+            except Exception:
+                pass
             return {"ok": True, "rows": n, "active": ok_n, "bytes": total,
                     "mb": round(total / 1048576.0, 1), "skipped_albums": skipped,
-                    "limit_mb": CACHE_LIMIT_BYTES // 1048576}
+                    "limit_mb": limit_mb}
         finally:
             c.close()
 
@@ -527,12 +533,26 @@ def _maybe_prune() -> None:
         pass
 
 
-def prune(limit_bytes: int = CACHE_LIMIT_BYTES, ttl_seconds: int = None,
+def prune(limit_bytes: int = None, ttl_seconds: int = None,
           force: bool = False) -> Dict:
-    """先按未使用时长删除过期项，再按 last_used 淘汰，直到总字节低于上限。"""
+    """先按未使用时长删除过期项，再按 last_used 淘汰，直到总字节低于上限。
+
+    未显式传入时读取「空间管理」里保存的当前策略（cache_policy），
+    环境变量/默认值仅作为缺省策略。"""
     global _last_prune
-    if ttl_seconds is None:
-        ttl_seconds = CACHE_TTL_SECONDS
+    if limit_bytes is None or ttl_seconds is None:
+        cur_cap, cur_ttl = CACHE_LIMIT_BYTES, CACHE_TTL_SECONDS
+        try:
+            from . import cache_policy
+            pol = cache_policy.get_policy("coverfx")
+            cur_cap = int(pol.get("capMB") or 0) * 1024 * 1024 or cur_cap
+            cur_ttl = int(pol.get("ttlDays") or 0) * 86400 or cur_ttl
+        except Exception:
+            pass
+        if limit_bytes is None:
+            limit_bytes = cur_cap
+        if ttl_seconds is None:
+            ttl_seconds = cur_ttl
     now = time.time()
     with LOCK:
         if not force and (now - _last_prune) < PRUNE_INTERVAL:

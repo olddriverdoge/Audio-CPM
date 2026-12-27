@@ -2999,10 +2999,81 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                          f"cache policy text missing: {caches_text[:200]}")
             self.require(page.locator("[data-space-prune]").count() == 1,
                          "prune policy button missing")
+            # 策略参数编辑区：4 类自动缓存都能改 TTL / 上限，校验、保存、恢复默认
+            pol_ui = page.evaluate("""() => {
+              const out = {};
+              for (const inp of document.querySelectorAll('#space-caches [data-policy-ttl]')) {
+                const name = inp.dataset.policyTtl;
+                const cap = document.querySelector('#space-caches [data-policy-cap="' + name + '"]');
+                out[name] = {ttl: inp.value, cap: cap ? cap.value : '', ttlMin: inp.min, ttlMax: inp.max,
+                             capMin: cap ? cap.min : '', capMax: cap ? cap.max : ''};
+              }
+              return out;
+            }""")
+            self.require(set(pol_ui) == {"covers", "aiff", "wave", "coverfx"} and
+                         pol_ui["covers"]["ttl"] == "3" and pol_ui["covers"]["cap"] == "150" and
+                         pol_ui["aiff"]["ttl"] == "3" and pol_ui["aiff"]["cap"] == "150" and
+                         pol_ui["wave"]["ttl"] == "14" and pol_ui["wave"]["cap"] == "30" and
+                         pol_ui["coverfx"]["ttl"] == "14" and pol_ui["coverfx"]["cap"] == "150",
+                         f"policy editor defaults missing: {pol_ui}")
+            # 非法值在界面侧被拦截，不发保存请求
+            sent_policy = []
+            page.on("request", lambda r: sent_policy.append(r.url) if "/api/space/policy" in r.url else None)
+            page.fill('#space-caches [data-policy-ttl="covers"]', "0")
+            page.click("[data-space-policy-save]")
+            page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('清理天数') >= 0", timeout=3000)
+            self.require(not sent_policy, f"invalid policy should be rejected before request: {sent_policy}")
+            bad_status = page.inner_text("#space-status")
+            self.require("1–365" in bad_status, f"invalid policy message missing range: {bad_status}")
+            # 合法值：修改封面缓存 5 天 / 200 MB、AIF 6 天 / 220 MB 并保存
+            page.fill('#space-caches [data-policy-ttl="covers"]', "5")
+            page.fill('#space-caches [data-policy-cap="covers"]', "200")
+            page.fill('#space-caches [data-policy-ttl="aiff"]', "6")
+            page.fill('#space-caches [data-policy-cap="aiff"]', "220")
+            with page.expect_response(lambda r: "/api/space/policy" in r.url and r.request.method == "POST", timeout=8000) as psi:
+                page.click("[data-space-policy-save]")
+            saved_pol = psi.value.json()
+            self.require(psi.value.status == 200 and saved_pol.get("ok") is True,
+                         f"save policy via UI failed: {saved_pol}")
+            page.wait_for_function("""() => {
+              const t = document.getElementById('space-caches').innerText || '';
+              return t.indexOf('5 天未使用自动清理') >= 0 && t.indexOf('上限 200 MB') >= 0 &&
+                     t.indexOf('6 天未使用自动清理') >= 0 && t.indexOf('上限 220 MB') >= 0;
+            }""", timeout=6000)
+            page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('缓存策略已保存') >= 0", timeout=4000)
+            saved_inputs = page.evaluate("""() => ({
+              c: document.querySelector('#space-caches [data-policy-ttl="covers"]').value,
+              cc: document.querySelector('#space-caches [data-policy-cap="covers"]').value,
+              a: document.querySelector('#space-caches [data-policy-ttl="aiff"]').value,
+              ac: document.querySelector('#space-caches [data-policy-cap="aiff"]').value
+            })""")
+            self.require(saved_inputs == {"c": "5", "cc": "200", "a": "6", "ac": "220"},
+                         f"saved policy inputs not refreshed: {saved_inputs}")
+            # 恢复默认
+            with page.expect_response(lambda r: "/api/space/policy" in r.url and r.request.method == "POST", timeout=8000) as pri:
+                page.click("[data-space-policy-reset]")
+            reset_pol = pri.value.json()
+            self.require(pri.value.status == 200 and reset_pol.get("ok") is True,
+                         f"reset policy via UI failed: {reset_pol}")
+            page.wait_for_function("""() => {
+              const t = document.getElementById('space-caches').innerText || '';
+              return t.indexOf('3 天未使用自动清理') >= 0 && t.indexOf('上限 150 MB') >= 0 &&
+                     document.querySelector('#space-caches [data-policy-ttl="covers"]').value === '3';
+            }""", timeout=6000)
+            page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('已恢复默认缓存策略') >= 0", timeout=4000)
             dbs_text = page.inner_text("#space-dbs")
             for need in ("曲库索引数据库", "个人喜好数据库", "不喜欢永久封存", "星级评价记录",
                          "YAMNet 语义画像", "声学 embedding", "文件夹分析缓存", "压缩数据库"):
                 self.require(need in dbs_text, f"space db card missing text {need}: {dbs_text[:300]}")
+            # 非空表不得显示 0 B：若无 dbstat 则以「约 X」估算展示
+            tbl_stats = page.evaluate("""() => [...document.querySelectorAll('#space-dbs .space-row')].map(r => ({
+              title: ((r.querySelector('.space-row-title') || {}).textContent || '').trim(),
+              meta: ((r.querySelector('.space-row-meta') || {}).textContent || '').trim()
+            })).filter(x => x.meta.indexOf(' 行 · ') >= 0)""")
+            nonempty_ui = [x for x in tbl_stats if not x["meta"].startswith("0 行") and "个模型" not in x["meta"]]
+            self.require(len(nonempty_ui) >= 4 and
+                         all("· 0 B" not in x["meta"] for x in nonempty_ui),
+                         f"non-empty db tables should not display 0 B: {nonempty_ui[:8]}")
             # 受保护行没有清理按钮
             prot_btns = page.evaluate("""() => {
               const rows = [...document.querySelectorAll('#space-dbs .space-row')];
@@ -3021,6 +3092,26 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             menu_text = page.locator("#module-menu").text_content() or ""
             self.require("space" in menus and "空间管理" in menu_text,
                          f"space module menu entry missing: {menus}")
+            # 封面动效维护区块已从设置页迁入空间管理（保留计算当前/此专辑不动效/清除缓存）
+            fx_dom = page.evaluate("""() => ({
+              inSpace: !!document.querySelector('#fw-space #fx-section'),
+              outsideCount: document.querySelectorAll('#fx-section').length,
+              buttons: ['fx-compute', 'fx-skip', 'fx-clear'].every(id => !!document.querySelector('#fw-space #' + id)),
+              badge: (document.getElementById('fx-badge') || {}).textContent || '',
+              status: (document.getElementById('fx-status') || {}).textContent || ''
+            })""")
+            self.require(fx_dom["inSpace"] and fx_dom["outsideCount"] == 1 and fx_dom["buttons"] and
+                         fx_dom["badge"] in ("已开启", "已关闭"),
+                         f"coverfx maintenance block should live only in space management: {fx_dom}")
+            page.wait_for_function("() => (document.getElementById('fx-status').textContent || '').indexOf('已缓存') >= 0 && (document.getElementById('fx-status').textContent || '').indexOf('上限') >= 0",
+                                   timeout=6000)
+            page.evaluate("() => { if (typeof Player !== 'undefined') Player.meta = {}; }")
+            page.click("#fx-skip")
+            page.wait_for_function("() => (document.getElementById('fx-status').textContent || '').indexOf('没有专辑标签') >= 0", timeout=4000)
+            with page.expect_response(lambda r: "/api/coverfx/clear" in r.url and r.request.method == "POST", timeout=8000) as fcr:
+                page.click("#fx-clear")
+            self.require(fcr.value.status == 200, f"space coverfx clear HTTP {fcr.value.status}")
+            page.wait_for_function("() => (document.getElementById('fx-status').textContent || '').indexOf('动效缓存已清除') >= 0", timeout=6000)
 
             # 取消确认时不得发送清理请求
             sent = []

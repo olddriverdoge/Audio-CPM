@@ -5,7 +5,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.routing import Route
 
-from .. import space
+from .. import cache_policy, space
 from ..simple import J, body
 from ..storage import get_dav_client, get_source, load_sources, roots, save_sources
 
@@ -138,3 +138,21 @@ async def api_space_prune(request: Request):
     out = await run_in_threadpool(space.prune_all)
     return J(out)
 routes.append(Route('/api/space/prune', api_space_prune, methods=['POST']))
+
+
+async def api_space_policy_get(request: Request):
+    return J({"ok": True, "policies": cache_policy.policy_specs()})
+
+
+async def api_space_policy_save(request: Request):
+    data = await body(request)
+    reset = bool(data.get('reset'))
+    updates = data.get('policies')
+    if not isinstance(updates, dict):
+        updates = data.get('updates')
+    out = await run_in_threadpool(space.save_policies, updates, reset)
+    return J(out)
+
+
+routes.append(Route('/api/space/policy', api_space_policy_get))
+routes.append(Route('/api/space/policy', api_space_policy_save, methods=['POST']))
