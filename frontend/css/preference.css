@@ -292,3 +292,40 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 /* 文件管理内嵌列表同样固定展示 5 行（行高 70px × 5 = 350px），可在列表内上下滑动浏览全部 */
 .browse-pref-view .pref-result-row{height:70px; min-height:70px; max-height:70px}
 .browse-pref-view .pref-result-list{max-height:350px}
+
+/* 文件管理入口按钮：让「喜好分析」在工具条和浮窗标题栏都足够显眼 */
+.pref-folder-btn,
+.pref-head-btn{
+  border-color:rgba(86,190,255,.5);
+  background:rgba(86,190,255,.14);
+  color:#e6f6ff;
+  font-weight:600;
+}
+.pref-folder-btn:hover,
+.pref-head-btn:hover{background:rgba(86,190,255,.24); border-color:rgba(86,190,255,.8)}
+.pref-folder-btn.on,
+.pref-head-btn.on{
+  border-color:rgba(253,230,138,.72);
+  background:rgba(253,230,138,.18);
+  color:#fff;
+}
+.pref-head-btn{white-space:nowrap; padding:0 8px; font-size:11px; flex:0 0 auto}
+.mf-head .pref-head-btn{background:rgba(86,190,255,.18)}
+.mf-head .pref-head-btn:hover{background:rgba(86,190,255,.30)}
+.bpv-actions .small.primary,
+.pref-analysis-tools .small.primary{
+  border-color:rgba(86,190,255,.62);
+  background:rgba(86,190,255,.22);
+  color:#fff;
+  font-weight:600;
+}
+.pref-analysis-manage-hint{
+  font-size:11px;
+  line-height:1.55;
+  color:#cbd5e1;
+  background:rgba(86,190,255,.07);
+  border:1px solid rgba(86,190,255,.20);
+  border-radius:8px;
+  padding:7px 9px;
+}
+.pref-offline-chip.paused{border-color:rgba(253,230,138,.5); background:rgba(253,230,138,.14); color:#fde68a}

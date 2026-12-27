@@ -98,6 +98,8 @@ const Api = (() => {
     prefRollback: () => jpost('/api/preference/rollback', {}),
     prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
     prefAnalysisState: job => jfetch('/api/preference/analysis_state?job=' + enc(job || '')),
+    prefAnalysisStop: (opts) => jpost('/api/preference/analysis_stop', opts || {}),
+    prefAnalysisResume: (opts) => jpost('/api/preference/analysis_resume', opts || {}),
     prefAnalysisCache: (dir, includeSubdirs) => jfetch('/api/preference/analysis_cache?dir=' + enc(dir || '') +
       '&includeSubdirs=' + (includeSubdirs === false ? '0' : '1')),
     prefAnalysisFolders: () => jfetch('/api/preference/analysis_folders'),
@@ -106,6 +108,8 @@ const Api = (() => {
     prefOfflineRemove: id => jpost('/api/preference/offline/remove', {id: Number(id) || 0}),
     prefOfflineClear: () => jpost('/api/preference/offline/clear', {}),
     prefOfflineCheck: () => jpost('/api/preference/offline/check', {}),
+    prefOfflineStop: id => jpost('/api/preference/offline/stop', {id: Number(id) || 0}),
+    prefOfflineResume: id => jpost('/api/preference/offline/resume', {id: Number(id) || 0}),
     libraryAlbum: path => jfetch('/api/library/album?path=' + enc(path)),
     libraryGroups: (field, q) => jfetch('/api/library/groups?field=' + enc(field || 'folder') +
       '&q=' + enc(q || '') + '&limit=800'),

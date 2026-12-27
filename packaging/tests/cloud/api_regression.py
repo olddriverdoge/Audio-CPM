@@ -11,9 +11,12 @@ combinatorial UI state.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
+import struct
 import time
+import wave
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -1180,6 +1183,154 @@ class ApiRegression:
             return "5min/80% gate: rejects off-power & ==80, runs both queued folders, caches results"
 
         self.check("offline queue only runs when charging and SOC > 80", offline_queue_gate)
+
+        def _make_wav_folder(parent: Path, name: str, count: int, seconds: float = 1.2):
+            work = parent / name
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * seconds)
+            for i in range(count):
+                freq = 180 + i * 73
+                path = work / f"Track {i + 1:02d}.wav"
+                with wave.open(str(path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    frames = bytearray()
+                    for k in range(n):
+                        val = int(9000 * math.sin(2 * math.pi * freq * k / rate))
+                        frames += struct.pack("<h", val)
+                    w.writeframes(bytes(frames))
+            return "local:" + str(work), work
+
+        def stop_and_resume_folder_analysis():
+            base = Path(self.local_path(fx["pref_dir"])).parent
+            ref, work = _make_wav_folder(base, "Stop Resume Folder", 18, 1.4)
+            start = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": False})
+            self.require(start.get("ok") is True and start.get("job"), f"stop test start: {start}")
+            job = start["job"]
+            stop = self.jpost("/api/preference/analysis_stop", {"job": job})
+            self.require(stop.get("ok") is True and stop.get("stopped") is True,
+                         f"analysis stop request failed: {stop}")
+            deadline = time.time() + 45
+            state = {}
+            while time.time() < deadline:
+                state = self.jget("/api/preference/analysis_state", params={"job": job})
+                if not state.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(state.get("ok") and state.get("status") == "stopped",
+                         f"analysis did not stop cleanly: status={state.get('status')} done={state.get('done')}/{state.get('total')} err={state.get('error')}")
+            self.require(state.get("canResume") is True and state.get("partial") is True,
+                         f"stopped state should be resumable partial: canResume={state.get('canResume')} partial={state.get('partial')}")
+            total = int(state.get("total") or 0)
+            done = int(state.get("done") or 0)
+            self.require(total == 18 and 0 < done < total, f"stop should keep partial progress: {done}/{total}")
+            cache = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+            cst = cache.get("state") or {}
+            self.require(cache.get("hit") is True and cst.get("partial") is True and cst.get("canResume") is True,
+                         f"partial cache should survive stop: hit={cache.get('hit')} partial={cst.get('partial')} canResume={cst.get('canResume')}")
+            pending = int((cst.get("counts") or {}).get("pending") or 0)
+            self.require(pending == total - done and int((cst.get("counts") or {}).get("analyzed") or 0) == done,
+                         f"partial cache pending mismatch: pending={pending} done={done} counts={cst.get('counts')}")
+            resume = self.jpost("/api/preference/analysis_resume", {"dir": ref, "includeSubdirs": False})
+            self.require(resume.get("ok") is True and resume.get("job"), f"analysis resume failed: {resume}")
+            rjob = resume["job"]
+            deadline = time.time() + 60
+            final = {}
+            while time.time() < deadline:
+                final = self.jget("/api/preference/analysis_state", params={"job": rjob})
+                if not final.get("running"):
+                    break
+                time.sleep(0.15)
+            self.require(final.get("ok") and final.get("status") == "done",
+                         f"resumed analysis not done: status={final.get('status')} err={final.get('error')}")
+            fcounts = final.get("counts") or {}
+            self.require(int(fcounts.get("total") or 0) == 18 and int(fcounts.get("pending") or 0) == 0 and
+                         int(fcounts.get("analyzed") or 0) == 18,
+                         f"resumed analysis counts invalid: {fcounts}")
+            rows = (final.get("liked") or []) + (final.get("disliked") or []) + (final.get("uncertain") or [])
+            self.require(len(rows) == 18 and len({r.get("path") for r in rows}) == 18,
+                         f"resumed analysis duplicated or lost rows: {len(rows)}")
+            full = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+            fst = full.get("state") or {}
+            self.require(full.get("hit") is True and fst.get("partial") is False and
+                         int((fst.get("counts") or {}).get("pending") or 0) == 0,
+                         f"completed cache should be full, not partial: {fst.get('partial')} {fst.get('counts')}")
+            return f"stopped at {done}/{total}, partial cached, resumed to {len(rows)}/{total} without duplicates"
+
+        self.check("running folder analysis can stop with partial progress and resume", stop_and_resume_folder_analysis)
+
+        def offline_task_stop_and_resume():
+            base = Path(self.local_path(fx["pref_dir"])).parent
+            ref, work = _make_wav_folder(base, "Offline Stop Folder", 24, 1.6)
+            add = self.jpost("/api/preference/offline/add", {"dir": ref, "includeSubdirs": False})
+            self.require(add.get("ok") is True and add.get("id"), f"offline stop add failed: {add}")
+            tid = int(add["id"])
+            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 95}})
+            self.require((chk.get("tick") or {}).get("eligible") is True and
+                         "analysis" in ((chk.get("tick") or {}).get("actions") or []),
+                         f"eligible check should start offline worker: {chk.get('tick')}")
+            # 等任务真正进入 running 再点停止，覆盖运行中停止的实际路径
+            deadline = time.time() + 10
+            running = False
+            while time.time() < deadline:
+                st0 = self.jget("/api/preference/offline/status")
+                t0 = next((t for t in (st0.get("tasks") or []) if int(t.get("id") or 0) == tid), None)
+                if t0 and t0.get("status") == "running":
+                    running = True
+                    break
+                time.sleep(0.02)
+            self.require(running, "offline task never entered running state")
+            stop = self.jpost("/api/preference/offline/stop", {"id": tid})
+            self.require(stop.get("ok") is True, f"offline stop failed: {stop}")
+            deadline = time.time() + 45
+            task = None
+            st = {}
+            while time.time() < deadline:
+                st = self.jget("/api/preference/offline/status")
+                task = next((t for t in (st.get("tasks") or []) if int(t.get("id") or 0) == tid), None)
+                if task and task.get("status") == "paused" and not (st.get("scheduler") or {}).get("workerRunning"):
+                    break
+                time.sleep(0.15)
+            self.require(task and task.get("status") == "paused",
+                         f"offline task should become paused: {task} counts={st.get('counts')}")
+            self.require(int((st.get("counts") or {}).get("paused") or 0) == 1,
+                         f"offline status counts should include paused: {st.get('counts')}")
+            done = int(task.get("done") or 0)
+            total = int(task.get("total") or 0)
+            self.require(total == 24 and 0 < done < total, f"offline paused progress invalid: {done}/{total}")
+            cache = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+            cst = cache.get("state") or {}
+            self.require(cst.get("partial") is True and cst.get("canResume") is True,
+                         f"offline paused cache should be partial/resumable: {cst.get('partial')} {cst.get('canResume')}")
+            resume = self.jpost("/api/preference/offline/resume", {"id": tid})
+            self.require(resume.get("ok") is True and resume.get("queued") is True,
+                         f"offline resume failed: {resume}")
+            deadline = time.time() + 60
+            task = None
+            while time.time() < deadline:
+                st = self.jget("/api/preference/offline/status")
+                task = next((t for t in (st.get("tasks") or []) if int(t.get("id") or 0) == tid), None)
+                if task and task.get("status") == "done" and not (st.get("scheduler") or {}).get("workerRunning"):
+                    break
+                time.sleep(0.2)
+            self.require(task and task.get("status") == "done",
+                         f"resumed offline task not done: {task} counts={st.get('counts')}")
+            self.require(int(task.get("done") or 0) == 24 and int(task.get("total") or 0) == 24,
+                         f"resumed offline progress invalid: {task.get('done')}/{task.get('total')}")
+            full = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+            fst = full.get("state") or {}
+            self.require(full.get("hit") is True and fst.get("partial") is False and
+                         int((fst.get("counts") or {}).get("analyzed") or 0) == 24,
+                         f"resumed offline cache incomplete: {fst.get('partial')} {fst.get('counts')}")
+            rem = self.jpost("/api/preference/offline/remove", {"id": tid})
+            self.require(rem.get("ok") is True, f"offline remove failed: {rem}")
+            return f"paused at {done}/{total}, resumed offline to 24/24 with full cache"
+
+        self.check("offline analysis task can stop as paused and resume", offline_task_stop_and_resume)
 
         def history_survives_retrain_and_marks_stale():
             st0 = self.jget("/api/preference/state")

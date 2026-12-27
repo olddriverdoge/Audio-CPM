@@ -8,10 +8,13 @@ real device.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
+import struct
 import time
 import traceback
+import wave
 from pathlib import Path
 from typing import Any, Dict
 
@@ -2607,7 +2610,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.click("#browse-pref-back")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=3000)
 
-                # 6) 曲库入口：仍可打开独立分析浮窗（浮窗不遮挡底部播放条）
+                # 6) 曲库入口「喜好分析」：跳到文件管理的「喜好分析」视图；浮窗仅管理并可点「查看」跳到同一视图
                 page.evaluate("""async (dir) => {
                   const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
                   await post('/api/library/config', {dirs:[dir]});
@@ -2626,15 +2629,57 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=12000)
                 lib_rows_before = page.locator("#lib-list .lib-row[data-path]").count()
                 page.click("#lib-pref-btn")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden') && !document.getElementById('fw-browse').classList.contains('hidden')", timeout=8000)
+                self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
+                             "library analysis entry should jump to browse inline view, not popup results")
+                page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
+                lib_view = page.evaluate("""() => ({
+                  rows: document.querySelectorAll('#browse-pref-view .pref-result-row').length,
+                  headText: (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim(),
+                  headVisible: !!(document.getElementById('fw-browse-pref-head-btn').offsetParent),
+                  tags: document.getElementById('browse-pref-tags').innerText || ''
+                })""")
+                self.require(lib_view["rows"] == 3 and lib_view["headVisible"] and lib_view["headText"] == "返回浏览" and lib_view["tags"].strip(),
+                             f"library jump should show cached tagged inline view with visible head toggle: {lib_view}")
+                # 顶部标题栏入口：返回普通浏览时是「喜好分析」，点击可再次进入
+                page.click("#fw-browse-pref-head-btn")
+                page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
+                head_normal = page.evaluate("""() => ({
+                  text: (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim(),
+                  visible: !!(document.getElementById('fw-browse-pref-head-btn').offsetParent),
+                  sortVisible: !!(document.getElementById('browse-pref-btn').offsetParent)
+                })""")
+                self.require(head_normal["text"] == "喜好分析" and head_normal["visible"] and head_normal["sortVisible"],
+                             f"browse head/sortbar analysis entry should be visible: {head_normal}")
+                with page.expect_response(lambda r: "/api/preference/analysis_cache" in r.url and r.request.method == "GET", timeout=8000):
+                    page.click("#fw-browse-pref-head-btn")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
+                # 浮窗只做管理：没有加入离线队列/曲目结果区，顶部「查看」跳回内嵌视图
+                page.evaluate("App.openModule('analysis')")
                 page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-                layout = page.evaluate("""() => {
-                  const w = document.getElementById('pref-analysis').getBoundingClientRect();
-                  return {fw: document.getElementById('pref-analysis').classList.contains('fw-win'),
-                          resize: !!document.getElementById('pref-analysis-resize'),
-                          w: w.width, h: w.height, vw: innerWidth, vh: innerHeight};
-                }""")
-                self.require(layout["fw"] and layout["resize"] and layout["w"] < layout["vw"] - 4 and layout["h"] < layout["vh"] - 4,
-                             f"analysis popup layout invalid: {layout}")
+                page.wait_for_function("""() => {
+                  const p = document.getElementById('pref-analysis-progress').textContent || '';
+                  return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
+                }""", timeout=8000)
+                manage = page.evaluate("""() => ({
+                  queueAdd: !!document.getElementById('pref-analysis-queue-add'),
+                  likedList: !!document.getElementById('pref-liked-list'),
+                  sections: document.querySelectorAll('#pref-analysis .pref-result-list').length,
+                  viewText: (document.getElementById('pref-analysis-view').textContent || '').trim(),
+                  hint: (document.getElementById('pref-analysis-manage-hint').textContent || ''),
+                  stopHidden: document.getElementById('browse-pref-stop').classList.contains('hidden'),
+                  resumeHidden: document.getElementById('browse-pref-resume').classList.contains('hidden')
+                })""")
+                self.require(not manage["queueAdd"] and not manage["likedList"] and manage["sections"] == 0,
+                             f"analysis popup should be management-only, no result lists/queue-add: {manage}")
+                self.require(manage["viewText"] == "查看" and "文件管理" in manage["hint"] and
+                             manage["stopHidden"] and manage["resumeHidden"],
+                             f"analysis popup management hints/buttons invalid: {manage}")
+                with page.expect_response(lambda r: "/api/preference/analysis_cache" in r.url and r.request.method == "GET", timeout=8000):
+                    page.click("#pref-analysis-view")
+                page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden') && !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=6000)
+                page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=6000)
+                # 底栏播放条不被文件管理浮窗遮挡
                 page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_pref_one"]))
                 page.wait_for_timeout(650)
                 page.evaluate("App.setPlayViewMode('bar-wave')")
@@ -2644,30 +2689,14 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                   return {visible: !document.getElementById('player-bar').classList.contains('hidden'),
                           inBar: !!(hit && hit.closest('#player-bar'))};
                 }""")
-                self.require(bar_hit["visible"] and bar_hit["inBar"], f"float analysis blocked bottom playback bar: {bar_hit}")
-                page.wait_for_function("""() => {
-                  const p = document.getElementById('pref-analysis-progress').textContent || '';
-                  return p.indexOf('分析完成') >= 0 || p.indexOf('已恢复上次分析结果') >= 0;
-                }""", timeout=45000)
-                self.require(page.locator("#pref-liked-list .pref-result-row").count() +
-                             page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
-                             "library analysis produced no result rows")
-                cols = page.evaluate("""() => {
-                  const sec = document.getElementById('pref-sec-liked');
-                  const list = sec && sec.querySelector('.pref-result-list');
-                  const row = list && list.querySelector('.pref-result-row');
-                  const st = list ? getComputedStyle(list) : null;
-                  return {overflowY: st ? st.overflowY : '', maxH: st ? st.maxHeight : '',
-                          rowH: row ? Math.round(row.getBoundingClientRect().height) : 0};
-                }""")
-                self.require(cols["overflowY"] == "auto" and cols["maxH"] in ("286px", "286.0px") and 50 <= int(cols["rowH"] or 0) <= 60,
-                             f"popup analysis 5-row sizing wrong: {cols}")
-                page.click("#pref-analysis-close")
-                page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
+                self.require(bar_hit["visible"] and bar_hit["inBar"], f"browse analysis float blocked bottom playback bar: {bar_hit}")
+                page.click("#browse-pref-back")
+                page.evaluate("App.openModule('library')")
+                page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=4000)
                 page.wait_for_timeout(250)
                 self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
-                             "library list changed after closing analysis")
-                return f"browse inline analysis: pending 3 → analyzed 3 with style tags/filter; current-dir only; queue add direct; popup retained"
+                             "library list changed after jumping to browse analysis view")
+                return "browse inline analysis: pending 3 → analyzed 3 with tags/filter; head+sortbar entries; popup management-only; view jumps to inline"
             finally:
                 shutil.rmtree(nested_dir, ignore_errors=True)
 
@@ -2681,7 +2710,17 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
               const p = document.getElementById('pref-analysis-progress').textContent || '';
               return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
             }""", timeout=15000)
-            # 已分析文件夹：按目录树展示，可点击恢复
+            # 浮窗只做管理：不含结果列表和加入离线队列按钮
+            popup_manage = page.evaluate("""() => ({
+              queueAdd: !!document.getElementById('pref-analysis-queue-add'),
+              resultLists: document.querySelectorAll('#pref-analysis .pref-result-list').length,
+              viewBtn: (document.getElementById('pref-analysis-view').textContent || '').trim(),
+              hint: document.getElementById('pref-analysis-manage-hint').textContent || ''
+            })""")
+            self.require(not popup_manage["queueAdd"] and popup_manage["resultLists"] == 0 and
+                         popup_manage["viewBtn"] == "查看" and "文件管理" in popup_manage["hint"],
+                         f"popup management-only layout invalid: {popup_manage}")
+            # 已分析文件夹：按目录树展示，点击文件夹跳到文件管理内嵌视图
             page.click("#pref-analysis-history-toggle")
             page.wait_for_function("() => !document.getElementById('pref-analysis-history').classList.contains('hidden')", timeout=3000)
             page.wait_for_function("() => document.querySelectorAll('#pref-analysis-tree [data-tree-dir]').length >= 1", timeout=8000)
@@ -2691,23 +2730,25 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             tree_dir = first.get_attribute("data-tree-dir")
             self.require("Pref Folder" in (tree_dir or ""), f"unexpected tree node: {tree_dir}")
             first.click()
-            page.wait_for_function("""() => {
-              const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('已恢复上次分析结果') >= 0;
-            }""", timeout=8000)
-            self.require(page.locator("#pref-liked-list .pref-result-row").count() +
-                         page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
-                         "history tree click did not restore result rows")
-            page.click("#pref-analysis-history-toggle")
-            page.wait_for_function("() => document.getElementById('pref-analysis-history').classList.contains('hidden')", timeout=3000)
+            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden') && !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=8000)
+            page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
+            self.require(page.locator("#browse-pref-view .pref-result-row").count() == 3,
+                         "history tree click did not open inline result rows")
+            self.require(page.evaluate("() => (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim()") == "返回浏览",
+                         "history jump should expose visible head return button")
 
-            # 离线队列：展示 5 分钟/80% 规则；可从当前分析文件夹加入并移除
+            # 离线队列：在内嵌视图里加入；回到管理浮窗查看 5 分钟/80% 规则并移除
+            with page.expect_response(lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST", timeout=8000) as qai:
+                page.click("#browse-pref-queue")
+            qaj = qai.value.json()
+            self.require(qaj.get("ok") is True and qaj.get("id"), f"inline queue add failed: {qaj}")
+            page.evaluate("App.openModule('analysis')")
+            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
             page.click("#pref-analysis-offline-toggle")
             page.wait_for_function("() => !document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
             page.wait_for_function("() => (document.getElementById('pref-offline-status').textContent || '').indexOf('每 5 分钟') >= 0", timeout=8000)
             status_text = page.inner_text("#pref-offline-status")
             self.require("80%" in status_text and "下次检查" in status_text, f"offline status text incomplete: {status_text}")
-            page.click("#pref-analysis-queue-add")
             page.wait_for_function("() => document.querySelectorAll('#pref-offline-list .pref-offline-row').length >= 1", timeout=8000)
             row_text = page.inner_text("#pref-offline-list")
             self.require("Pref Folder" in row_text and "等待" in row_text, f"queued folder row invalid: {row_text}")
@@ -2718,9 +2759,104 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.wait_for_function("() => document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
             page.click("#pref-analysis-close")
             page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
-            return f"history tree ({hist_count} folders) restores results; offline panel shows 5min/80% gate and queue add/remove"
+            return f"history tree ({hist_count} folders) jumps to inline view; offline panel shows 5min/80% gate and queue remove"
 
         self.check("preference: analysis history tree and offline queue controls", analysis_history_and_offline_ui)
+
+        def analysis_stop_resume_ui():
+            base = Path(fx["pref_dir"].replace("local:", "")).parent
+            work = base / "Stop UI Folder"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * 1.6)
+            try:
+                for i in range(16):
+                    freq = 210 + i * 67
+                    path = work / f"Stop UI {i + 1:02d}.wav"
+                    with wave.open(str(path), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(rate)
+                        frames = bytearray()
+                        for k in range(n):
+                            frames += struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * k / rate)))
+                        w.writeframes(bytes(frames))
+                ref = "local:" + str(work)
+                page.evaluate("App.openModule('browse')")
+                page.evaluate("(p) => App.browse(p)", ref)
+                page.wait_for_function("() => App.path && App.path.indexOf('Stop UI Folder') >= 0", timeout=10000)
+                # 上一个用例可能把文件管理留在分析视图；这里先回到普通浏览，再验证标题栏入口
+                page.evaluate("() => { if (PrefUI.browsePrefActive()) PrefUI.exitBrowsePref(); }")
+                page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=5000)
+                page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 16", timeout=10000)
+                page.wait_for_timeout(300)
+                # 用文件管理标题栏的显眼入口进入
+                page.click("#fw-browse-pref-head-btn")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
+                page.wait_for_function("() => (document.getElementById('browse-pref-status').textContent || '').indexOf('还没有分析结果') >= 0", timeout=10000)
+                initial = page.evaluate("""() => ({
+                  stopHidden: document.getElementById('browse-pref-stop').classList.contains('hidden'),
+                  resumeHidden: document.getElementById('browse-pref-resume').classList.contains('hidden')
+                })""")
+                self.require(initial["stopHidden"] and initial["resumeHidden"],
+                             f"stop/resume should be hidden before analysis starts: {initial}")
+                with page.expect_response(lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST", timeout=10000) as ari:
+                    page.click("#browse-pref-run")
+                self.require(ari.value.status == 200, f"stop/resume analyze start failed: {ari.value.text()[:200]}")
+                page.wait_for_function("() => !document.getElementById('browse-pref-stop').classList.contains('hidden')", timeout=5000)
+                page.click("#browse-pref-stop")
+                page.wait_for_function("""() => !document.getElementById('browse-pref-resume').classList.contains('hidden') &&
+                  !document.getElementById('browse-pref-resume').disabled &&
+                  (document.getElementById('browse-pref-status').textContent || '').indexOf('已停止') >= 0""", timeout=30000)
+                stopped = page.evaluate("""() => {
+                  const rows = document.querySelectorAll('#browse-pref-view .pref-result-row').length;
+                  const pending = document.querySelectorAll('#browse-pref-view .pref-row-pending').length;
+                  return {
+                    rows, pending,
+                    meta: document.getElementById('browse-pref-meta').textContent || '',
+                    status: document.getElementById('browse-pref-status').textContent || '',
+                    stopHidden: document.getElementById('browse-pref-stop').classList.contains('hidden'),
+                    resumeVisible: !document.getElementById('browse-pref-resume').classList.contains('hidden')
+                  };
+                }""")
+                self.require(stopped["stopHidden"] and stopped["resumeVisible"] and stopped["rows"] > 0 and
+                             stopped["pending"] > 0 and "已停止" in stopped["meta"] and "已停止" in stopped["status"],
+                             f"stopped inline view should show partial progress + resume: {stopped}")
+                with page.expect_response(lambda r: "/api/preference/analysis_resume" in r.url and r.request.method == "POST", timeout=10000) as rri:
+                    page.click("#browse-pref-resume")
+                self.require(rri.value.status == 200, f"resume HTTP failed: {rri.value.text()[:200]}")
+                page.wait_for_function("""() => {
+                  const m = document.getElementById('browse-pref-meta').textContent || '';
+                  const s = document.getElementById('browse-pref-status').textContent || '';
+                  const r = document.getElementById('browse-pref-resume');
+                  return m.indexOf('已分析 16/16') >= 0 && s.indexOf('已停止') < 0 && s.indexOf('正在') < 0 &&
+                    r.classList.contains('hidden');
+                }""", timeout=60000)
+                final = page.evaluate("""() => ({
+                  rows: document.querySelectorAll('#browse-pref-view .pref-result-row').length,
+                  pending: document.querySelectorAll('#browse-pref-view .pref-row-pending').length,
+                  meta: document.getElementById('browse-pref-meta').textContent || '',
+                  status: document.getElementById('browse-pref-status').textContent || ''
+                })""")
+                self.require(final["rows"] == 16 and final["pending"] == 0 and "已分析 16/16" in final["meta"],
+                             f"resumed inline view incomplete: {final}")
+                cache = page.evaluate("""async (dir) => {
+                  const r = await fetch('/api/preference/analysis_cache?dir=' + encodeURIComponent(dir) + '&includeSubdirs=0');
+                  return r.json();
+                }""", ref)
+                cst = cache.get("state") or {}
+                self.require(cache.get("hit") is True and cst.get("partial") is False and
+                             int((cst.get("counts") or {}).get("pending") or 0) == 0,
+                             f"resumed UI analysis cache incomplete: {cst.get('partial')} {cst.get('counts')}")
+                page.click("#browse-pref-back")
+                page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=4000)
+                return f"inline stop kept {stopped['rows']} analyzed + {stopped['pending']} pending; resume finished 16/16"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("preference: inline analysis can stop and resume from the UI", analysis_stop_resume_ui)
 
 
     def test_space_ui(self):

@@ -1248,6 +1248,12 @@ const App = (() => {
       if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
       PrefUI.toggleBrowsePrefView(currentPath);
     });
+    const browsePrefHeadBtn = document.getElementById('fw-browse-pref-head-btn');
+    if (browsePrefHeadBtn) browsePrefHeadBtn.addEventListener('click', () => {
+      if (typeof PrefUI === 'undefined') return;
+      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
+      PrefUI.toggleBrowsePrefView(currentPath);
+    });
     /* 文件管理页直接「加入离线队列」：只入队，不立即分析；充电且 SOC>80% 时统一调度 */
     const browsePrefQueueBtn = document.getElementById('browse-pref-queue-btn');
     if (browsePrefQueueBtn) browsePrefQueueBtn.addEventListener('click', () => {

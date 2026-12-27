@@ -82,6 +82,7 @@
   <div class="fw-win hidden" id="fw-browse">
     <div class="mf-head" id="fw-browse-head" title="拖动可移动">
       <span class="mf-title">文件浏览</span>
+      <button type="button" class="sf-btn pref-head-btn" id="fw-browse-pref-head-btn" title="打开当前文件夹的喜好分析视图">喜好分析</button>
       <span class="mf-track" id="browse-track">未选择目录</span>
       <button type="button" class="sf-btn" id="fw-browse-min" title="收起">—</button>
     </div>
@@ -110,7 +111,9 @@
         <div class="bpv-head">
           <div class="bpv-meta" id="browse-pref-meta"></div>
           <div class="bpv-actions">
-            <button type="button" class="small" id="browse-pref-run" title="立即用当前模型分析当前目录（只分析本目录文件，结果按文件夹保存）">立即分析</button>
+            <button type="button" class="small primary" id="browse-pref-run" title="立即用当前模型分析当前目录（只分析本目录文件，结果按文件夹保存）">立即分析</button>
+            <button type="button" class="small hidden" id="browse-pref-stop" title="处理完当前曲目后停止，保留已分析进度">停止</button>
+            <button type="button" class="small hidden" id="browse-pref-resume" title="从上次停止的曲目继续分析">继续</button>
             <button type="button" class="small" id="browse-pref-queue" title="仅把当前目录加入离线分析队列；充电且电量高于 80% 才运行">加入离线队列</button>
             <button type="button" class="small" id="browse-pref-reload" title="重新读取当前文件夹的分析状态">刷新</button>
             <button type="button" class="small" id="browse-pref-back" title="回到正常文件浏览">返回浏览</button>
@@ -957,18 +960,21 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
   <div class="mf-head" id="pref-analysis-head" title="拖动可移动">
     <span class="mf-title">喜好分析</span>
     <span class="mf-track" id="pref-analysis-dir">尚未选择文件夹</span>
-    <button type="button" class="sf-btn" id="pref-analysis-refresh" title="重新分析当前文件夹">刷新</button>
+    <button type="button" class="sf-btn pref-head-btn" id="pref-analysis-view" title="跳到文件管理并打开当前文件夹的喜好分析视图（不自动开始计算）">查看</button>
+    <button type="button" class="sf-btn" id="pref-analysis-refresh" title="刷新分析状态">刷新状态</button>
     <button type="button" class="sf-btn" id="pref-analysis-close" title="收起">—</button>
   </div>
   <div class="fw-body pref-analysis-body" id="pref-analysis-body">
     <div class="pref-analysis-meta" id="pref-analysis-meta"></div>
     <div class="pref-analysis-tools">
-      <button type="button" class="small" id="pref-analysis-queue-add" title="把当前文件夹加入离线队列；充电且电量高于 80% 时每 5 分钟调度一次">加入离线队列</button>
-      <button type="button" class="small" id="pref-analysis-history-toggle" title="按文件夹结构浏览已经分析过的结果">已分析文件夹 <span id="pref-analysis-history-count">0</span></button>
+      <button type="button" class="small hidden" id="pref-analysis-stop" title="处理完当前曲目后停止，保留已分析进度">停止</button>
+      <button type="button" class="small hidden" id="pref-analysis-resume" title="从上次停止的曲目继续分析">继续</button>
+      <button type="button" class="small" id="pref-analysis-history-toggle" title="按文件夹结构浏览已经分析过的文件夹">已分析文件夹 <span id="pref-analysis-history-count">0</span></button>
       <button type="button" class="small" id="pref-analysis-offline-toggle" title="查看离线分析队列与下次检查时间">离线任务 <span id="pref-analysis-offline-count">0</span></button>
     </div>
+    <div class="pref-analysis-manage-hint" id="pref-analysis-manage-hint">这里只管理分析进度、历史记录与离线任务；曲目结果请点顶部「查看」进入文件管理的「喜好分析」视图浏览（仅当前目录，未分析可点「立即分析」）。</div>
     <div class="pref-analysis-panel hidden" id="pref-analysis-history">
-      <div class="pref-panel-head"><b>已分析过的文件夹</b><span class="pref-panel-hint">点击文件夹直接恢复结果，不会重新计算</span><button type="button" class="small" id="pref-analysis-history-reload">刷新</button></div>
+      <div class="pref-panel-head"><b>已分析过的文件夹</b><span class="pref-panel-hint">点击文件夹跳到文件管理查看结果，不会重新计算</span><button type="button" class="small" id="pref-analysis-history-reload">刷新</button></div>
       <div class="pref-analysis-tree" id="pref-analysis-tree"><div class="pref-result-empty">还没有分析记录</div></div>
     </div>
     <div class="pref-analysis-panel hidden" id="pref-analysis-offline">
@@ -981,20 +987,6 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
       <div class="pref-offline-list" id="pref-offline-list"></div>
     </div>
     <div class="pref-analysis-progress" id="pref-analysis-progress"></div>
-    <div class="pref-analysis-sections">
-      <details class="pref-result-sec" id="pref-sec-liked" open>
-        <summary class="pref-result-head"><b>可能喜欢</b><span id="pref-liked-count">0 首</span></summary>
-        <div class="pref-result-list" id="pref-liked-list"><div class="pref-result-empty">等待分析…</div></div>
-      </details>
-      <details class="pref-result-sec" id="pref-sec-disliked" open>
-        <summary class="pref-result-head"><b>可能不喜欢</b><span id="pref-disliked-count">0 首</span></summary>
-        <div class="pref-result-list" id="pref-disliked-list"><div class="pref-result-empty">等待分析…</div></div>
-      </details>
-      <details class="pref-uncertain" id="pref-uncertain">
-        <summary>不确定或尚未分析 <span id="pref-uncertain-count">0 首</span></summary>
-        <div class="pref-result-list" id="pref-uncertain-list"></div>
-      </details>
-    </div>
   </div>
   <b class="fw-resize" id="pref-analysis-resize" title="拖动调整大小"></b>
 </div>

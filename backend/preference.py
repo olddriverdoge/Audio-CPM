@@ -2554,29 +2554,63 @@ class PreferenceStore:
                 if not model:
                     self._set_sched_outcome("离线分析等待模型训练完成")
                     break
-                files = self._collect_folder(directory, bool(row["include_subdirs"]))
+                inc = bool(row["include_subdirs"])
+                files = self._collect_folder(directory, inc)
                 self._update_offline_task(tid, status="running", progress_done=0, progress_total=len(files),
                                           model_id=model["id"], model_version=model["version"],
                                           error="", started_at=now, finished_at=0, updated_at=now)
                 job_id = "offline-" + uuid.uuid4().hex[:12]
+                preload = []
+                try:
+                    valid = {_norm_local_file(f) for f in files}
+                    preload = [x for x in self._partial_cache_items(directory, inc, model["id"])
+                               if _norm_local_file(x.get("path") or "") in valid]
+                except Exception:
+                    preload = []
                 job = {
-                    "job": job_id, "dir": local_uri(directory), "includeSubdirs": bool(row["include_subdirs"]),
+                    "job": job_id, "dir": local_uri(directory), "includeSubdirs": inc,
                     "modelId": model["id"], "modelVersion": model["version"],
                     "status": "running", "done": 0, "total": len(files), "current": "",
-                    "error": "", "startedAt": now, "finishedAt": 0, "items": [], "errors": 0,
-                    "offlineTaskId": tid,
+                    "error": "", "startedAt": now, "finishedAt": 0, "items": preload, "errors": 0,
+                    "partial": False, "stopRequested": False, "offlineTaskId": tid,
+                    "_files": list(files),
                 }
                 with self._lock:
+                    for old in self._jobs.values():
+                        if (isinstance(old, dict) and old.get("status") == "stopped"
+                                and _norm_local_dir(old.get("dir")) == directory
+                                and bool(old.get("includeSubdirs")) == inc):
+                            old["status"] = "superseded"
                     self._jobs[job_id] = job
                     if len(self._jobs) > 12:
                         for k in list(self._jobs.keys())[:-12]:
                             self._jobs.pop(k, None)
+                # 注册任务与停止请求之间可能存在极短竞争窗口：若任务在启动前已被标为暂停，则不再真正跑。
+                try:
+                    with _conn() as c2:
+                        cur_row = c2.execute("SELECT status FROM offline_tasks WHERE id=?", (tid,)).fetchone()
+                    if not cur_row or str(cur_row["status"] or "") != "running":
+                        job["status"] = "stopped"
+                        job["partial"] = True
+                        job["finishedAt"] = time.time()
+                        break
+                except Exception:
+                    pass
                 try:
                     self._analysis_worker(job, directory, files, model, task_id=tid)
                 except Exception as e:
                     job["status"] = "error"
                     job["error"] = str(e)[:240]
-                ok_done = job.get("status") == "done"
+                jst = str(job.get("status") or "")
+                if jst == "stopped":
+                    self._update_offline_task(
+                        tid, status="paused",
+                        progress_done=int(job.get("done") or 0), progress_total=len(files),
+                        error="", finished_at=0, updated_at=time.time(),
+                    )
+                    # 用户主动停止后退出本轮工作线程，避免立刻接着跑下一个排队任务
+                    break
+                ok_done = jst == "done"
                 self._update_offline_task(
                     tid, status="done" if ok_done else "error",
                     progress_done=int(job.get("done") or 0), progress_total=len(files),
@@ -2646,10 +2680,103 @@ class PreferenceStore:
         return {"ok": True, "status": self.offline_status()}
 
     def clear_done_offline_tasks(self) -> Dict[str, Any]:
+        """清理已完成/失败的任务记录（保留运行中、等待中、已停止的任务）。"""
         with self._lock:
             with _conn() as c:
                 c.execute("DELETE FROM offline_tasks WHERE status IN ('done','error')")
         return {"ok": True, "status": self.offline_status()}
+
+    def stop_offline_task(self, task_id: Any) -> Dict[str, Any]:
+        """停止正在运行的离线分析任务，保留已分析进度，标记为 paused（可继续）。"""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            tid = 0
+        if tid <= 0:
+            return {"ok": False, "error": "无效的任务编号"}
+        row = None
+        try:
+            with _conn() as c:
+                row = c.execute("SELECT id,status FROM offline_tasks WHERE id=?", (tid,)).fetchone()
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:160]}
+        if not row:
+            return {"ok": False, "error": "离线任务不存在"}
+        status = str(row["status"] or "")
+        if status == "waiting":
+            self._update_offline_task(tid, status="paused", error="", finished_at=0)
+            return {"ok": True, "stopping": False, "message": "任务尚未开始，已转为已停止，可随时继续",
+                    "status": self.offline_status()}
+        if status != "running":
+            return {"ok": True, "stopping": False, "message": "任务不在运行中",
+                    "status": self.offline_status()}
+        out = self.stop_folder_analysis(task_id=tid)
+        if not out.get("stopped"):
+            self._update_offline_task(tid, status="paused", error="", finished_at=0)
+        return {"ok": True, "stopping": bool(out.get("stopped")),
+                "message": "正在停止：处理完当前曲目后停下并保留进度" if out.get("stopped") else "已停止",
+                "status": self.offline_status()}
+
+    def resume_offline_task(self, task_id: Any) -> Dict[str, Any]:
+        """继续已停止的离线任务：回到等待队列；若当前满足充电且 SOC>80% 则立即启动。"""
+        try:
+            tid = int(task_id or 0)
+        except Exception:
+            tid = 0
+        if tid <= 0:
+            return {"ok": False, "error": "无效的任务编号"}
+        row = None
+        try:
+            with _conn() as c:
+                row = c.execute("SELECT id,status FROM offline_tasks WHERE id=?", (tid,)).fetchone()
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:160]}
+        if not row:
+            return {"ok": False, "error": "离线任务不存在"}
+        status = str(row["status"] or "")
+        if status == "running":
+            return {"ok": True, "queued": False, "started": True, "eligible": True,
+                    "message": "任务正在运行", "status": self.offline_status()}
+        if status not in ("paused", "error"):
+            return {"ok": True, "queued": bool(status == "waiting"),
+                    "started": False, "eligible": False,
+                    "message": "已完成的任务无需继续", "status": self.offline_status()}
+        if not self.active_model():
+            return {"ok": False, "error": "还没有训练好的本地模型，请先完成一次训练"}
+        self._update_offline_task(tid, status="waiting", error="", finished_at=0)
+        cfg = self.scheduler_config()
+        bat = read_battery_state()
+        soc = float(bat.get("percent") or 0.0)
+        eligible = bool(bat.get("charging") and soc > cfg["socMin"])
+        started = False
+        if eligible:
+            started = self._start_offline_worker()
+            if not started and self._offline_worker_running():
+                # 上一个停止请求正在收尾、工作线程即将退出：等它退出后再拉起，避免任务卡到下一次 5 分钟检查。
+                old_th = self._offline_thread
+
+                def _kick_after_worker():
+                    try:
+                        if old_th is not None:
+                            old_th.join(timeout=20)
+                        with _conn() as c2:
+                            r2 = c2.execute("SELECT status FROM offline_tasks WHERE id=?", (tid,)).fetchone()
+                        if not r2 or str(r2["status"] or "") != "waiting":
+                            return
+                        cfg2 = self.scheduler_config()
+                        b2 = read_battery_state()
+                        if b2.get("charging") and float(b2.get("percent") or 0.0) > cfg2["socMin"]:
+                            self._start_offline_worker()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_kick_after_worker, daemon=True).start()
+        msg = ("已继续离线分析" if started else
+               ("已恢复排队：离线分析正在运行，稍后继续" if eligible else
+                "已恢复排队：%s 时自动继续" % (cfg.get("gateText") or "正在充电且电量高于 80%")))
+        return {"ok": True, "queued": True, "started": started, "eligible": eligible,
+                "message": msg, "status": self.offline_status()}
+
 
     def offline_status(self) -> Dict[str, Any]:
         """离线任务与调度器状态（只读缓存/DB，不探测电池）。"""
@@ -2657,12 +2784,12 @@ class PreferenceStore:
         st = self._sched_state()
         last = st.get("lastCheck") if isinstance(st.get("lastCheck"), dict) else None
         tasks: List[Dict[str, Any]] = []
-        counts = {"waiting": 0, "running": 0, "done": 0, "error": 0}
+        counts = {"waiting": 0, "running": 0, "paused": 0, "done": 0, "error": 0}
         try:
             with _conn() as c:
                 rows = c.execute(
                     "SELECT * FROM offline_tasks ORDER BY CASE status WHEN 'running' THEN 0 "
-                    "WHEN 'waiting' THEN 1 WHEN 'error' THEN 2 ELSE 3 END, id ASC"
+                    "WHEN 'paused' THEN 1 WHEN 'waiting' THEN 2 WHEN 'error' THEN 3 ELSE 4 END, id ASC"
                 ).fetchall()
                 for r in rows:
                     status = str(r["status"] or "waiting")
@@ -2742,6 +2869,99 @@ class PreferenceStore:
                 pass
         return out
 
+    def _partial_cache_items(self, directory: str, include_subdirs: bool,
+                             model_id: int) -> List[Dict[str, Any]]:
+        """读取“已停止但保留进度”的部分分析结果行，用于继续分析时跳过已处理曲目。"""
+        try:
+            key = _analysis_cache_key(local_uri(_norm_local_dir(directory)), bool(include_subdirs), int(model_id))
+            with _conn() as c:
+                row = c.execute("SELECT result FROM analysis_cache WHERE cache_key=?", (key,)).fetchone()
+            if not row:
+                return []
+            data = json.loads(row["result"] or "{}")
+            if not isinstance(data, dict) or not data.get("partial"):
+                return []
+            out: List[Dict[str, Any]] = []
+            seen = set()
+            for b in ("liked", "disliked", "uncertain"):
+                for x in data.get(b) or []:
+                    if not isinstance(x, dict) or x.get("pending"):
+                        continue
+                    np = _norm_local_file(x.get("path") or "")
+                    if not np or np in seen:
+                        continue
+                    seen.add(np)
+                    out.append(dict(x))
+            return out
+        except Exception as e:
+            _log("partial cache read failed: %s" % e)
+            return []
+
+    def _save_analysis_result(self, directory: str, job: Dict[str, Any], model_id: int,
+                              partial: bool = False) -> None:
+        """写入分析结果缓存；停止时标记 partial=True 保留进度，完成后覆盖为完整结果。"""
+        try:
+            result = self._analysis_payload(dict(job, status=("stopped" if partial else "done")))
+            result["partial"] = bool(partial)
+            if partial:
+                result["stopped"] = True
+            key = _analysis_cache_key(job["dir"], job["includeSubdirs"], model_id)
+            with _conn() as c:
+                c.execute(
+                    "INSERT INTO analysis_cache(cache_key,dir,include_subdirs,model_id,result,updated_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET "
+                    "result=excluded.result, updated_at=excluded.updated_at",
+                    (key, directory, 1 if job["includeSubdirs"] else 0, model_id,
+                     json.dumps(result, ensure_ascii=False), time.time()),
+                )
+        except Exception as e:
+            _log("analysis cache save failed: %s" % e)
+
+    def _job_meta(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        st = str(job.get("status") or "")
+        return {
+            "job": job.get("job"), "status": st, "running": st == "running",
+            "stopping": bool(job.get("stopRequested")) and st == "running",
+            "done": int(job.get("done") or 0), "total": int(job.get("total") or 0),
+            "current": job.get("current") or "",
+            "partial": bool(job.get("partial")) or st == "stopped",
+            "canResume": st == "stopped",
+            "offlineTaskId": int(job.get("offlineTaskId") or 0),
+        }
+
+    def _folder_job_info(self, directory: str, include_subdirs: bool = True) -> Dict[str, Any]:
+        """查某个文件夹当前的运行中/已停止分析任务，供缓存状态接口向界面暴露停止/继续入口。"""
+        target = _norm_local_dir(directory)
+        inc = bool(include_subdirs)
+        running: List[Dict[str, Any]] = []
+        stopped: List[Dict[str, Any]] = []
+        try:
+            with self._lock:
+                for j in self._jobs.values():
+                    if not isinstance(j, dict):
+                        continue
+                    if _norm_local_dir(j.get("dir")) != target:
+                        continue
+                    if bool(j.get("includeSubdirs")) != inc:
+                        continue
+                    st = j.get("status")
+                    if st == "running":
+                        running.append(j)
+                    elif st == "stopped":
+                        stopped.append(j)
+        except Exception:
+            pass
+        if running:
+            j = max(running, key=lambda x: float(x.get("startedAt") or 0))
+            meta = self._job_meta(j)
+            return {"activeJob": meta, "canResume": False}
+        if stopped:
+            j = max(stopped, key=lambda x: float(x.get("finishedAt") or x.get("startedAt") or 0))
+            meta = self._job_meta(j)
+            meta["canResume"] = True
+            return {"activeJob": meta, "canResume": True}
+        return {"activeJob": None, "canResume": False}
+
     def start_folder_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
         p = _norm_local_dir(directory)
         if not p or not os.path.isdir(p):
@@ -2751,21 +2971,32 @@ class PreferenceStore:
         active = self.active_model()
         if not active:
             return {"ok": False, "error": "还没有训练好的本地模型，请先到「个人喜好」模块完成一次训练"}
-        files = self._collect_folder(p, bool(include_subdirs))
+        inc = bool(include_subdirs)
+        files = self._collect_folder(p, inc)
         job_id = uuid.uuid4().hex[:16]
         job = {
-            "job": job_id, "dir": local_uri(p), "includeSubdirs": bool(include_subdirs),
+            "job": job_id, "dir": local_uri(p), "includeSubdirs": inc,
             "modelId": active["id"], "modelVersion": active["version"],
             "status": "running", "done": 0, "total": len(files), "current": "",
             "error": "", "startedAt": time.time(), "finishedAt": 0,
-            "items": [], "errors": 0,
+            "items": [], "errors": 0, "partial": False, "stopRequested": False,
         }
-        # 仅用于运行中把尚未处理的曲目补成「不确定（待分析）」，不写入缓存结果。
         try:
             job["_files"] = list(files)
+            valid = {_norm_local_file(f) for f in files}
+            preload = [x for x in self._partial_cache_items(p, inc, active["id"])
+                       if _norm_local_file(x.get("path") or "") in valid]
         except Exception:
-            job["_files"] = []
+            job["_files"] = list(files)
+            preload = []
+        job["items"] = preload
         with self._lock:
+            # 同一文件夹重新开始新任务后，旧的中断任务不再作为可继续任务暴露
+            for old in self._jobs.values():
+                if (isinstance(old, dict) and old.get("status") == "stopped"
+                        and _norm_local_dir(old.get("dir")) == p
+                        and bool(old.get("includeSubdirs")) == inc):
+                    old["status"] = "superseded"
             self._jobs[job_id] = job
             # 只保留最近 12 个任务，避免内存无限增长
             if len(self._jobs) > 12:
@@ -2773,7 +3004,7 @@ class PreferenceStore:
                     self._jobs.pop(k, None)
         th = threading.Thread(target=self._analysis_worker, args=(job, p, files, active), daemon=True)
         th.start()
-        return {"ok": True, "job": job_id, "state": self.analysis_state(job_id)}
+        return {"ok": True, "job": job_id, "resumed": bool(preload), "state": self.analysis_state(job_id)}
 
     def _analysis_worker(self, job: Dict[str, Any], directory: str,
                          files: List[str], model: Dict[str, Any], task_id: int = 0) -> None:
@@ -2781,8 +3012,39 @@ class PreferenceStore:
         has_pos, has_neg = bool(meta.get("has_pos")), bool(meta.get("has_neg"))
         conn = _conn()
         last_progress = [0.0]
+        files = list(files or [])
         try:
+            job["_files"] = list(files)
+            job["total"] = len(files)
+            job["stopRequested"] = False if job.get("status") != "running" else bool(job.get("stopRequested"))
+            valid = {_norm_local_file(f) for f in files}
+            # 保留已处理曲目（可能是上次停止前的结果），过滤已删除的旧项并去重
+            kept: List[Dict[str, Any]] = []
+            processed = set()
+            for x in list(job.get("items") or []):
+                if not isinstance(x, dict):
+                    continue
+                np = _norm_local_file(x.get("path") or "")
+                if not np or np not in valid or np in processed:
+                    continue
+                processed.add(np)
+                kept.append(x)
+            job["items"] = kept
+            stopped_now = False
             for idx, path in enumerate(files):
+                if job.get("stopRequested"):
+                    job["done"] = idx
+                    job["current"] = ""
+                    job["status"] = "stopped"
+                    job["partial"] = True
+                    job["stopRequested"] = False
+                    job["finishedAt"] = time.time()
+                    stopped_now = True
+                    break
+                np = _norm_local_file(path)
+                if np in processed:
+                    job["done"] = idx + 1
+                    continue
                 job["done"] = idx
                 job["current"] = os.path.basename(path)
                 if task_id:
@@ -2791,82 +3053,88 @@ class PreferenceStore:
                         last_progress[0] = now_p
                         self._update_offline_task(int(task_id), progress_done=idx,
                                                   progress_total=len(files), updated_at=now_p)
-                if not os.path.isfile(path):
-                    job["errors"] += 1
-                    continue
-                try:
-                    fp = stable_fingerprint(path)
-                    got = self._get_embedding(conn, fp)
-                    if got is None:
-                        try:
-                            vec, prof = extract_embedding(path)
-                            self._save_embedding(conn, fp, vec, prof)
-                            conn.commit()
-                            got = (vec, prof)
-                        except Exception as e:
-                            _log("analysis embed failed %s: %s" % (os.path.basename(path), e))
-                            job["errors"] += 1
-                            continue
-                    vec, prof = got
-                    sem = self._get_semantic(conn, fp)
-                    if sem is None and semantic_lib.available():
-                        try:
-                            sem_new = semantic_lib.analyze_file(path)
-                            if sem_new:
-                                self._save_semantic(conn, fp, sem_new)
+                job["done"] = idx
+                proceeded = False
+                if os.path.isfile(path):
+                    try:
+                        fp = stable_fingerprint(path)
+                        got = self._get_embedding(conn, fp)
+                        if got is None:
+                            try:
+                                vec, prof = extract_embedding(path)
+                                self._save_embedding(conn, fp, vec, prof)
                                 conn.commit()
-                                sem = sem_new
-                        except Exception as e:
-                            _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
-                    concepts = semantic_lib.model_concepts_from_profile(sem)
-                    a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or len(vec))
-                    k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or semantic_lib.concept_dim())
-                    model_x, model_c = _prepare_feature_vec({"vec": vec, "concepts": concepts}, a_dim, k_dim)
-                    lp, dp = _predict(weights, model_x, model_c)
-                    pred_rating = round(5.0 * lp, 2)
-                    bucket = "uncertain"
-                    if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
-                        bucket = "disliked"
-                    elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
-                        bucket = "liked"
-                    row = _track_snapshot(path)
-                    row.update({
-                        "fingerprint": fp,
-                        "predictedRating": pred_rating,
-                        "likeScore": round(lp * 100.0, 1),
-                        "dislikeScore": round(dp * 100.0, 1),
-                        "confidence": round(max(lp, dp) * 100.0, 1),
-                        "bucket": bucket,
-                        "topConcepts": semantic_lib.top_concepts(sem, 3),
-                        "styleTags": _style_tags(prof, sem, 6),
-                    })
-                    job["items"].append(row)
-                except Exception as e:
+                                got = (vec, prof)
+                            except Exception as e:
+                                _log("analysis embed failed %s: %s" % (os.path.basename(path), e))
+                                job["errors"] += 1
+                        if got is not None:
+                            vec, prof = got
+                            sem = self._get_semantic(conn, fp)
+                            if sem is None and semantic_lib.available():
+                                try:
+                                    sem_new = semantic_lib.analyze_file(path)
+                                    if sem_new:
+                                        self._save_semantic(conn, fp, sem_new)
+                                        conn.commit()
+                                        sem = sem_new
+                                except Exception as e:
+                                    _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
+                            concepts = semantic_lib.model_concepts_from_profile(sem)
+                            a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or len(vec))
+                            k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or semantic_lib.concept_dim())
+                            model_x, model_c = _prepare_feature_vec({"vec": vec, "concepts": concepts}, a_dim, k_dim)
+                            lp, dp = _predict(weights, model_x, model_c)
+                            pred_rating = round(5.0 * lp, 2)
+                            bucket = "uncertain"
+                            if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
+                                bucket = "disliked"
+                            elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
+                                bucket = "liked"
+                            row = _track_snapshot(path)
+                            row.update({
+                                "fingerprint": fp,
+                                "predictedRating": pred_rating,
+                                "likeScore": round(lp * 100.0, 1),
+                                "dislikeScore": round(dp * 100.0, 1),
+                                "confidence": round(max(lp, dp) * 100.0, 1),
+                                "bucket": bucket,
+                                "topConcepts": semantic_lib.top_concepts(sem, 3),
+                                "styleTags": _style_tags(prof, sem, 6),
+                            })
+                            job["items"].append(row)
+                            processed.add(np)
+                            proceeded = True
+                    except Exception as e:
+                        job["errors"] += 1
+                        _log("analysis item failed %s: %s" % (os.path.basename(path), e))
+                else:
                     job["errors"] += 1
-                    _log("analysis item failed %s: %s" % (os.path.basename(path), e))
+                job["done"] = idx + 1
+                if proceeded:
+                    job["current"] = ""
+            if stopped_now:
+                self._save_analysis_result(directory, job, model["id"], partial=True)
+                if task_id:
+                    self._update_offline_task(int(task_id), status="paused",
+                                              progress_done=int(job.get("done") or 0),
+                                              progress_total=len(files), error="", finished_at=0)
+                return
             job["done"] = len(files)
+            job["current"] = ""
             job["finishedAt"] = time.time()
+            job["partial"] = False
+            job["stopRequested"] = False
+            # 先构建并落盘缓存，再把任务标为 done，避免前端刚看到完成就立即关闭重开时读不到缓存。
+            self._save_analysis_result(directory, job, model["id"], partial=False)
+            job["status"] = "done"
             if task_id:
                 self._update_offline_task(int(task_id), progress_done=len(files), progress_total=len(files))
-            # 先构建并落盘缓存，再把任务标为 done，避免前端刚看到完成就立即关闭重开时读不到缓存。
-            result = self._analysis_payload(dict(job, status="done"))
-            key = _analysis_cache_key(job["dir"], job["includeSubdirs"], model["id"])
-            try:
-                with _conn() as c:
-                    c.execute(
-                        "INSERT INTO analysis_cache(cache_key,dir,include_subdirs,model_id,result,updated_at) "
-                        "VALUES(?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET "
-                        "result=excluded.result, updated_at=excluded.updated_at",
-                        (key, directory, 1 if job["includeSubdirs"] else 0, model["id"],
-                         json.dumps(result, ensure_ascii=False), time.time()),
-                    )
-            except Exception:
-                pass
-            job["status"] = "done"
         except Exception as e:
             job["status"] = "error"
             job["error"] = str(e)[:240]
             job["finishedAt"] = time.time()
+            job["current"] = ""
         finally:
             try:
                 conn.close()
@@ -2886,16 +3154,22 @@ class PreferenceStore:
                     row["styleTags"] = _row_style_tags(row)
             except Exception:
                 pass
+        st = str(job.get("status") or "")
         return {
-            "ok": True, "job": job["job"], "status": job["status"],
-            "running": job["status"] == "running",
+            "ok": True, "job": job["job"], "status": st,
+            "running": st == "running",
+            "stopping": bool(job.get("stopRequested")) and st == "running",
+            "partial": bool(job.get("partial")) or st == "stopped",
+            "canResume": st == "stopped",
             "dir": job["dir"], "includeSubdirs": job["includeSubdirs"],
             "modelVersion": job["modelVersion"], "modelId": job["modelId"],
             "done": job["done"], "total": job["total"], "current": job["current"],
             "error": job["error"], "errors": job["errors"],
             "liked": liked, "disliked": disliked, "uncertain": uncertain,
             "counts": {"liked": len(liked), "disliked": len(disliked),
-                       "uncertain": len(uncertain), "total": job["total"]},
+                       "uncertain": len(uncertain), "pending": 0,
+                       "analyzed": len(liked) + len(disliked) + len(uncertain),
+                       "total": job["total"]},
             "tagCounts": _tag_counts_for_rows(liked + disliked + uncertain),
         }
 
@@ -2905,17 +3179,116 @@ class PreferenceStore:
         if not job:
             return {"ok": False, "error": "分析任务不存在或已过期"}
         payload = self._analysis_payload(job)
-        if job.get("status") == "running":
+        st = str(job.get("status") or "")
+        if st in ("running", "stopped"):
             try:
                 payload = self._merge_pending_analysis(payload, job.get("_files") or [])
-                payload["running"] = True
-                payload["status"] = "running"
+                payload["running"] = (st == "running")
+                payload["status"] = st
+                payload["stopping"] = bool(job.get("stopRequested")) and st == "running"
+                payload["partial"] = (st == "stopped") or bool(job.get("partial"))
+                payload["canResume"] = (st == "stopped")
                 payload["done"] = int(job.get("done") or 0)
                 payload["total"] = int(job.get("total") or 0)
                 payload["current"] = job.get("current") or ""
             except Exception:
                 pass
         return payload
+
+    def stop_folder_analysis(self, job_id: str = "", directory: str = "",
+                             include_subdirs: Optional[bool] = None,
+                             task_id: Optional[int] = None) -> Dict[str, Any]:
+        """请求停止正在运行的分析任务；工作线程处理完当前曲目后停在断点并保留部分结果。"""
+        targets: List[Dict[str, Any]] = []
+        with self._lock:
+            if job_id:
+                j = self._jobs.get(str(job_id))
+                if j and j.get("status") == "running":
+                    targets = [j]
+            elif task_id is not None:
+                tid = int(task_id or 0)
+                targets = [j for j in self._jobs.values()
+                           if isinstance(j, dict) and j.get("status") == "running"
+                           and int(j.get("offlineTaskId") or 0) == tid]
+            elif directory:
+                p = _norm_local_dir(directory)
+                inc = True if include_subdirs is None else bool(include_subdirs)
+                targets = [j for j in self._jobs.values()
+                           if isinstance(j, dict) and j.get("status") == "running"
+                           and _norm_local_dir(j.get("dir")) == p
+                           and bool(j.get("includeSubdirs")) == inc]
+            else:
+                targets = [j for j in self._jobs.values()
+                           if isinstance(j, dict) and j.get("status") == "running"]
+            for j in targets:
+                j["stopRequested"] = True
+        if not targets:
+            return {"ok": True, "stopped": False, "jobs": [],
+                    "message": "没有正在运行的分析任务"}
+        ids = [j.get("job") for j in targets]
+        first = targets[0]
+        _log("analysis stop requested: %s" % ",".join(str(x) for x in ids))
+        return {"ok": True, "stopped": True, "jobs": ids, "job": first.get("job"),
+                "state": self.analysis_state(str(first.get("job")))}
+
+    def resume_folder_analysis(self, job_id: str = "", directory: Any = "",
+                               include_subdirs: bool = True) -> Dict[str, Any]:
+        """继续已停止的分析任务：优先复用内存中的断点任务，应用重启后从 partial 缓存续跑。"""
+        active = self.active_model()
+        if not active:
+            return {"ok": False, "error": "还没有训练好的本地模型，请先到「个人喜好」模块完成一次训练"}
+        job: Optional[Dict[str, Any]] = None
+        with self._lock:
+            if job_id:
+                job = self._jobs.get(str(job_id))
+            elif directory:
+                p = _norm_local_dir(directory)
+                inc = bool(include_subdirs)
+                cand = [j for j in self._jobs.values()
+                        if isinstance(j, dict) and j.get("status") == "stopped"
+                        and _norm_local_dir(j.get("dir")) == p
+                        and bool(j.get("includeSubdirs")) == inc]
+                if cand:
+                    job = max(cand, key=lambda x: float(x.get("finishedAt") or x.get("startedAt") or 0))
+        if job is not None:
+            st = str(job.get("status") or "")
+            if st == "running":
+                return {"ok": True, "job": job.get("job"), "resumed": False, "running": True,
+                        "state": self.analysis_state(str(job.get("job")))}
+            if st == "done":
+                return {"ok": True, "job": job.get("job"), "resumed": False, "done": True,
+                        "state": self.analysis_state(str(job.get("job")))}
+            if st == "stopped" and int(job.get("modelId") or 0) == int(active["id"]):
+                directory_path = _norm_local_dir(job.get("dir"))
+                if not directory_path or not os.path.isdir(directory_path):
+                    return {"ok": False, "error": "目录不存在或不是本地目录"}
+                files = list(job.get("_files") or self._collect_folder(directory_path, bool(job.get("includeSubdirs"))))
+                tid = int(job.get("offlineTaskId") or 0)
+                now = time.time()
+                with self._lock:
+                    job["stopRequested"] = False
+                    job["status"] = "running"
+                    job["partial"] = False
+                    job["error"] = ""
+                    job["finishedAt"] = 0
+                    job["startedAt"] = now
+                    job["_files"] = list(files)
+                if tid:
+                    self._update_offline_task(tid, status="running",
+                                              progress_done=int(job.get("done") or 0),
+                                              progress_total=len(files), error="",
+                                              started_at=now, finished_at=0, updated_at=now)
+                th = threading.Thread(target=self._analysis_worker,
+                                      args=(job, directory_path, files, active, tid), daemon=True)
+                th.start()
+                return {"ok": True, "job": job.get("job"), "resumed": True,
+                        "state": self.analysis_state(str(job.get("job")))}
+        if directory:
+            out = self.start_folder_analysis(directory, bool(include_subdirs))
+            if out.get("ok"):
+                out["resumed"] = bool(out.get("resumed"))
+            return out
+        return {"ok": False, "error": "没有可继续的分析任务"}
 
     def analysis_folders(self) -> Dict[str, Any]:
         """返回已分析过的文件夹结构树（按目录层级组织，最新结果在前，不触发计算）。"""
@@ -3023,7 +3396,8 @@ class PreferenceStore:
                        "pending": len(pending), "analyzed": 0, "total": len(files)},
             "pendingCount": len(pending), "pendingOnly": bool(pending),
             "cached": False, "stale": False, "hasResult": False, "updatedAt": 0,
-            "tagCounts": [],
+            "partial": False, "canResume": False, "stopping": False,
+            "activeJob": None, "tagCounts": [],
         }
 
     def _merge_pending_analysis(self, data: Dict[str, Any], files: List[str]) -> Dict[str, Any]:
@@ -3094,6 +3468,25 @@ class PreferenceStore:
         active = self.active_model()
         active_id = int(active["id"]) if active else 0
         key = _analysis_cache_key(local_uri(p), include, active_id) if active_id else ""
+        job_info = self._folder_job_info(p, include)
+
+        def _attach_job(st: Dict[str, Any], partial: bool = False) -> Dict[str, Any]:
+            st.update(job_info)
+            aj = st.get("activeJob") or {}
+            running = bool(aj and aj.get("running"))
+            st["partial"] = bool(partial or st.get("partial"))
+            if running:
+                st["canResume"] = False
+                st["stopping"] = bool(aj.get("stopping"))
+            else:
+                st["canResume"] = bool(job_info.get("canResume") or st.get("partial"))
+                st["stopping"] = False
+            if aj and aj.get("status") == "stopped":
+                st["status"] = "stopped"
+                st["partial"] = True
+                st["canResume"] = True
+            return st
+
         try:
             with _conn() as c:
                 row = None
@@ -3103,30 +3496,41 @@ class PreferenceStore:
                         (key, active_id),
                     ).fetchone()
                 if row is None:
+                    # 旧版本可能只分析过含子目录范围；当前目录视图会再按实际文件过滤，不展示子目录文件
                     row = c.execute(
-                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE dir=? AND include_subdirs=? "
-                        "ORDER BY updated_at DESC LIMIT 1",
+                        "SELECT result, updated_at, model_id FROM analysis_cache WHERE dir=? "
+                        "ORDER BY CASE WHEN include_subdirs=? THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
                         (p, 1 if include else 0),
                     ).fetchone()
             if not row:
-                return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
+                st = self._pending_analysis_state(p, include, files)
+                return {"ok": True, "hit": False, "state": _attach_job(st)}
             data = json.loads(row["result"] or "{}")
             if not isinstance(data, dict):
-                return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
+                st = self._pending_analysis_state(p, include, files)
+                return {"ok": True, "hit": False, "state": _attach_job(st)}
             mid = int(row["model_id"] or 0)
             stale = bool(not active_id or mid != active_id)
+            partial = bool(data.get("partial"))
             data = self._merge_pending_analysis(data, files)
             data["ok"] = True
             data["cached"] = True
             data["stale"] = stale
             data["cachedModelId"] = mid
             data["running"] = False
-            data["status"] = "done"
+            data["status"] = "stopped" if partial else "done"
+            data["partial"] = partial
             data["updatedAt"] = row["updated_at"]
+            data = _attach_job(data, partial=partial)
             return {"ok": True, "hit": True, "state": data}
         except Exception as e:
             _log("cached analysis read failed: %s" % e)
-            return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
+            st = self._pending_analysis_state(p, include, files)
+            try:
+                st = _attach_job(st)
+            except Exception:
+                pass
+            return {"ok": True, "hit": False, "state": st}
 
 def _analysis_cache_key(directory: str, include_subdirs: bool, model_id: int) -> str:
     return hashlib.sha1((

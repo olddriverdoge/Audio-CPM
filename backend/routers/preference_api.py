@@ -85,6 +85,37 @@ async def pref_analysis_state(request: Request):
     return _json(out, 200 if out.get("ok") else 404)
 
 
+async def pref_analysis_stop(request: Request):
+    data = await body(request)
+    inc = data.get("includeSubdirs")
+    if inc is None:
+        inc = data.get("include_subdirs")
+    include = None if inc is None else bool(inc)
+    tid = data.get("taskId") if data.get("taskId") is not None else data.get("task_id")
+    out = await run_in_threadpool(
+        preference.stop_folder_analysis,
+        str(data.get("job") or data.get("jobId") or ""),
+        str(data.get("dir") or data.get("path") or ""),
+        include,
+        int(tid) if tid not in (None, "") else None,
+    )
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_analysis_resume(request: Request):
+    data = await body(request)
+    inc = data.get("includeSubdirs")
+    if inc is None:
+        inc = data.get("include_subdirs", True)
+    out = await run_in_threadpool(
+        preference.resume_folder_analysis,
+        str(data.get("job") or data.get("jobId") or ""),
+        data.get("dir") or data.get("path") or "",
+        bool(inc),
+    )
+    return _json(out, 200 if out.get("ok") else 400)
+
+
 async def pref_semantic_debug(request: Request):
     out = await run_in_threadpool(preference.semantic_debug)
     return _json(out)
@@ -130,6 +161,18 @@ async def pref_offline_clear(request: Request):
     return _json(out)
 
 
+async def pref_offline_stop(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.stop_offline_task, data.get("id"))
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_offline_resume(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.resume_offline_task, data.get("id"))
+    return _json(out, 200 if out.get("ok") else 400)
+
+
 async def pref_offline_check(request: Request):
     # 手动“立即检查”只读一次电池并做同样的门槛判断；测试环境可用 AC2_TEST_MODE=1 注入假电池。
     override = None
@@ -153,6 +196,8 @@ routes = [
     Route('/api/preference/train/state', pref_train_state, methods=['GET']),
     Route('/api/preference/analyze', pref_analyze, methods=['POST']),
     Route('/api/preference/analysis_state', pref_analysis_state, methods=['GET']),
+    Route('/api/preference/analysis_stop', pref_analysis_stop, methods=['POST']),
+    Route('/api/preference/analysis_resume', pref_analysis_resume, methods=['POST']),
     Route('/api/preference/analysis_cache', pref_analysis_cache, methods=['GET']),
     Route('/api/preference/analysis_folders', pref_analysis_folders, methods=['GET']),
     Route('/api/preference/offline/status', pref_offline_status, methods=['GET']),
@@ -160,5 +205,7 @@ routes = [
     Route('/api/preference/offline/remove', pref_offline_remove, methods=['POST']),
     Route('/api/preference/offline/clear', pref_offline_clear, methods=['POST']),
     Route('/api/preference/offline/check', pref_offline_check, methods=['POST']),
+    Route('/api/preference/offline/stop', pref_offline_stop, methods=['POST']),
+    Route('/api/preference/offline/resume', pref_offline_resume, methods=['POST']),
     Route('/api/preference/semantic_debug', pref_semantic_debug, methods=['GET']),
 ]
