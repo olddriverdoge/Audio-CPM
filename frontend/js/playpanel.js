@@ -725,10 +725,16 @@ function createPlayPanel() {
   }
   if (sfToggle) {
     sfToggle.addEventListener('click', () => {
-      sfCollapsed = !sfCollapsed;
-      Store.set('ac3_play_sf_collapsed', sfCollapsed);
-      paintSfState();
-      setModeButtonState();
+      // 点「声谱/频谱」展开是一个完整动作：收起播放列表 + 展开声谱区，
+      // 避免用户点了却因列表还占着空间而看不到频谱。
+      if (sfCollapsed) {
+        showSpectrum();
+      } else {
+        sfCollapsed = true;
+        Store.set('ac3_play_sf_collapsed', true);
+        paintSfState();
+        setModeButtonState();
+      }
     });
   }
   document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]').forEach(b => {
@@ -1027,7 +1033,7 @@ function createPlayPanel() {
      不再走 showSpectrum()（那会把列表收起、只剩声谱）。 */
   function showFloatLayout() {
     queueCollapsed = false;
-    sfCollapsed = true;   // 声谱默认收起，只有用户点开、或打开 VFX 面板时才出现
+    sfCollapsed = false;  // 浮窗版：播放列表 + 内嵌声谱同时可见
     // 上次停在专辑页就继续停在专辑页；其余情况回目录（默认入口）。
     if (restoreAlbumOnOpen && Player.current) {
       restoreAlbumOnOpen = false;

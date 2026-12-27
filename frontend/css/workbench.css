@@ -218,10 +218,10 @@
   }
 
   /* 频段/声谱内嵌区 */
-  .pf-sf-sec{display:none;flex:1 1 auto;min-height:150px;flex-direction:column;margin-top:2px}
-  .play-float.queue-collapsed .pf-sf-sec{display:flex}
-  .pf-sf-sec.collapsed{flex:0 0 auto;min-height:0}
-  .pf-sf-sec.collapsed .pf-sf-body{display:none}
+  .pf-sf-sec{display:flex;flex:0 0 auto;min-height:0;flex-direction:column;margin-top:2px}
+  .pf-sf-sec .pf-sf-body{display:none}
+  .play-float.pf-sf-live .pf-sf-sec{flex:1 1 auto;min-height:150px}
+  .play-float.pf-sf-live .pf-sf-sec .pf-sf-body{display:block}
   .pf-sf-head{display:flex;align-items:center;gap:4px;flex:0 0 auto;padding:2px;
     background:rgba(8,13,19,.30);border-radius:7px;
     -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
