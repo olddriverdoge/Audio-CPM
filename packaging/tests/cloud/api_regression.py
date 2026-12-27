@@ -915,6 +915,19 @@ class ApiRegression:
                          f"diagnostic top tags missing: {d.get('topTags')}")
             self.require(len(d.get("concepts") or []) >= 15 and "语义模型" in (d.get("text") or ""),
                          f"diagnostic concept table missing: {str(d.get('text'))[:200]}")
+            generic_names = {"Music", "Musical instrument", "Silence", "Sound effect",
+                             "Background music", "Theme music"}
+            for g in ("like", "dislike"):
+                labs = {x.get("label") for x in (d.get("topTags") or {}).get(g) or []}
+                self.require(not (labs & generic_names),
+                             f"generic AudioSet tags leaked into specific top tags ({g}): {labs}")
+                gl = {x.get("label") for x in (d.get("genericTags") or {}).get(g) or []}
+                self.require("Music" in gl, f"generic background tags missing ({g}): {gl}")
+            self.require("占 Music 主类比例" in (d.get("text") or "") and
+                         "已剔除通用标签" in (d.get("text") or ""),
+                         f"diagnostic relative concept explanation missing: {str(d.get('text'))[:260]}")
+            self.require(any(int(x.get("rawLikeMean") is not None) for x in (d.get("concepts") or [])),
+                         f"raw concept means missing: {d.get('concepts')}")
             self.require(int(c.get("allZeroTracks") or 0) == 0,
                          f"semantic inference returned all-zero tracks: {c}")
             return f"debug: sem={c.get('withSemantic')}/{c.get('labeled')} modes={c.get('modes')}"

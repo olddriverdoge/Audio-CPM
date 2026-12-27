@@ -42,7 +42,7 @@ PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
 ENCODER_VERSION = "local-music-v3"
 # 偏好模型特征/网络版本：v4 = 声学 v3 + YAMNet 概念瓶颈。旧 v3 模型不兼容，
 # 但仅作废偏好模型与文件夹分析缓存，不删除 acoustic embeddings / 评价 / 封存记录。
-MODEL_VERSION = "local-music-v4.1-yamnet"
+MODEL_VERSION = "local-music-v4.2-yamnet"
 EMB_DIM_MAX = 128
 EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
 HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
@@ -1587,47 +1587,74 @@ class PreferenceStore:
                 return p.get(k, 0) - other.get(k, 0) if other is not None else 0.0
             beat = p.get("beat", 0)
             tempo = p.get("tempo", 0)
-            if beat >= 0.18 and tempo > 0:
-                out.append("拍速约 %d BPM，节拍脉冲较清楚" % int(round(tempo)))
-            elif other is not None and diff("beat") >= 0.07:
-                out.append("节拍脉冲更明显")
-            elif other is None or diff("beat") <= -0.07:
-                out.append("节拍脉冲不明显、节奏较自由舒缓")
-            if other is not None:
-                if diff("rhythm") >= 0.07:
-                    out.append("节奏密度更高")
-                elif diff("rhythm") <= -0.07:
-                    out.append("节奏密度更低")
-                if diff("percussive") >= 0.07:
-                    out.append("打击乐/鼓点比例更高")
-                elif diff("percussive") <= -0.07:
-                    out.append("打击乐/鼓点比例更低")
-                if diff("speech_mod") >= 0.06:
-                    out.append("中频口语化节奏更突出")
-                elif diff("speech_mod") <= -0.06:
-                    out.append("口语化/短音节节奏更少")
-            else:
+            if other is None:
+                if beat >= 0.18 and tempo > 0:
+                    out.append("拍速约 %d BPM，节拍脉冲较清楚" % int(round(tempo)))
+                elif beat < 0.18:
+                    out.append("节拍脉冲不明显、节奏较自由舒缓")
                 if p.get("rhythm", 0) >= 0.34: out.append("节奏密度偏高")
                 elif p.get("rhythm", 0) <= 0.12: out.append("节奏密度偏低")
                 if p.get("percussive", 0) >= 0.36: out.append("打击乐比例较高")
                 elif p.get("percussive", 0) <= 0.14: out.append("打击乐比例较低")
-            return "，".join(out[:3])
+                return "，".join(out[:3])
+            # 两组对比：只写有相对差异的项，共性的节拍/拍速交给“共同点”单独说明，
+            # 避免喜欢和不喜欢两段都重复“节拍脉冲较清楚”造成方向重叠的错觉。
+            db = diff("beat")
+            if db >= 0.07:
+                out.append("节拍脉冲更明显")
+            elif db <= -0.07:
+                out.append("节拍脉冲更弱")
+            ot = float(other.get("tempo", 0) or 0)
+            if tempo > 0 and ot > 0 and abs(tempo - ot) >= 3.0:
+                out.append("拍速约 %d BPM" % int(round(tempo)))
+            dr = diff("rhythm")
+            if dr >= 0.07:
+                out.append("节奏密度更高")
+            elif dr <= -0.07:
+                out.append("节奏密度更低")
+            dp = diff("percussive")
+            if dp >= 0.07:
+                out.append("打击乐/鼓点比例更高")
+            elif dp <= -0.07:
+                out.append("打击乐/鼓点比例更低")
+            ds = diff("speech_mod")
+            if ds >= 0.06:
+                out.append("中频口语化节奏更突出")
+            elif ds <= -0.06:
+                out.append("口语化/短音节节奏更少")
+            return "，".join(out[:4])
 
         def tonal_phrase(p, other):
             out = []
             ks = p.get("key_strength", 0)
             mm = p.get("mode_major", 0.5)
-            if ks >= 0.42:
-                out.append("调性中心较明确")
-            elif ks <= 0.22:
-                out.append("调性较游离、半音化或噪音化成分较多")
-            if ks >= 0.28:
-                if mm >= 0.58: out.append("偏大调色彩")
-                elif mm <= 0.42: out.append("偏小调/暗色调")
-            if other is not None and abs(p.get("harmonicity", 0) - other.get("harmonicity", 0)) >= 0.06:
-                out.append("和声持续感更强" if p.get("harmonicity", 0) > other.get("harmonicity", 0) else "和声持续感较弱")
-            elif other is None and p.get("harmonicity", 0) >= 0.58:
-                out.append("和声与持续音成分较多")
+            if other is None:
+                if ks >= 0.42:
+                    out.append("调性中心较明确")
+                elif ks <= 0.22:
+                    out.append("调性较游离、半音化或噪音化成分较多")
+                if ks >= 0.28:
+                    if mm >= 0.58: out.append("偏大调色彩")
+                    elif mm <= 0.42: out.append("偏小调/暗色调")
+                if p.get("harmonicity", 0) >= 0.58:
+                    out.append("和声与持续音成分较多")
+                return "，".join(out[:3])
+            # 对比模式：调性/大小调只在两组确有差异时写入方向；相同则归入共同点。
+            dks = ks - other.get("key_strength", 0)
+            if dks >= 0.08:
+                out.append("调性中心更明确")
+            elif dks <= -0.08:
+                out.append("调性中心较弱、更偏游离")
+            dmm = mm - other.get("mode_major", 0.5)
+            if dmm >= 0.08:
+                out.append("大调色彩更明显")
+            elif dmm <= -0.08:
+                out.append("更偏小调/暗色调")
+            dh = p.get("harmonicity", 0) - other.get("harmonicity", 0)
+            if dh >= 0.06:
+                out.append("和声持续感更强")
+            elif dh <= -0.06:
+                out.append("和声持续感较弱")
             return "，".join(out[:3])
 
         def dynamic_phrase(p, other):
@@ -1664,50 +1691,52 @@ class PreferenceStore:
             kdim = semantic_lib.concept_dim()
             labels_c = semantic_lib.concept_labels()
 
-            def mean_concept(items):
+            def mean_concept(items, relative=False):
                 out = [0.0] * kdim
+                items = [s for s in items if s.get("semantic")]
                 if not items:
                     return out
                 for s in items:
-                    c = semantic_lib.concepts_from_profile(s.get("semantic"))
+                    c = semantic_lib.concepts_from_profile(s.get("semantic"), relative=relative)
                     for i in range(min(kdim, len(c))):
                         out[i] += float(c[i] or 0.0)
                 return [v / max(1, len(items)) for v in out]
 
-            pos_c = mean_concept(pos)
-            neg_c = mean_concept(neg)
+            def pct(v):
+                p = float(v) * 100.0
+                return ("约%d%%" % int(round(p))) if p >= 10.0 else ("约%.1f%%" % p)
 
-            def presence(cvec, topn=4, th=0.06):
+            # 原始概念均值（诊断/权重门控）；相对概念均值：除以 Music 主类概率，
+            # 把被父级泛标签 Music 吸收的概率质量还原为具体乐器/曲风占比。
+            pos_raw = mean_concept(pos, relative=False)
+            neg_raw = mean_concept(neg, relative=False)
+            pos_c = mean_concept(pos, relative=True)
+            neg_c = mean_concept(neg, relative=True)
+            pos_sem = [s for s in pos if s.get("semantic")]
+            neg_sem = [s for s in neg if s.get("semantic")]
+
+            def presence(cvec, other=None, topn=4, th=0.008):
                 arr = [(cvec[i], labels_c[i] if i < len(labels_c) else "")
                        for i in range(kdim)]
-                arr = [(v, lab) for v, lab in arr if v >= th and lab]
+                arr = [(v, lab) for i, (v, lab) in enumerate(arr) if v >= th and lab
+                       and (other is None or v > other[i] + 0.0005)]
                 arr.sort(reverse=True)
-                return "、".join("%s（约%d%%）" % (lab, int(round(v * 100))) for v, lab in arr[:topn])
+                return "、".join("%s（%s）" % (lab, pct(v)) for v, lab in arr[:topn])
 
-            p_pres = presence(pos_c)
-            n_pres = presence(neg_c)
-            if not p_pres and not n_pres:
-                # 原始概率门槛较高时，至少展示两组相对最高的概念（明确标注低置信度）。
-                def top_rel(cvec, n=3):
-                    arr = sorted([(cvec[i], labels_c[i]) for i in range(kdim)], reverse=True)
-                    arr = [(v, lab) for v, lab in arr if v > 0.0005]
-                    return "、".join("%s（约%d%%）" % (lab, int(round(v * 100))) for v, lab in arr[:n])
-                pp, nn = top_rel(pos_c), top_rel(neg_c)
-                if pp or nn:
-                    lines.append("预训练 YAMNet 语义置信度偏低；相对最高的概念——喜欢组：%s；不喜欢组：%s。原始标签与置信度可看下方“语义诊断”。" %
-                                 (pp or "无", nn or "无"))
+            p_pres = presence(pos_c, neg_c if neg_sem else None)
+            n_pres = presence(neg_c, pos_c if pos_sem else None)
             if p_pres or n_pres:
-                lines.append("预训练 YAMNet 音乐语义识别：")
+                lines.append("预训练 YAMNet 音乐语义（已按 Music 主类占比校正；Music、Silence 等通用标签已剔除并重新分配权重，原始概率见下方“语义诊断”）：")
                 if p_pres:
                     lines.append("你喜欢组里较常见的音乐元素：" + p_pres + "。")
                 if n_pres:
                     lines.append("你不喜欢组里较常见的音乐元素：" + n_pres + "。")
-                if pos and neg:
+                if pos_sem and neg_sem:
                     diffs = []
                     for i in range(kdim):
                         d = pos_c[i] - neg_c[i]
-                        if max(pos_c[i], neg_c[i]) >= 0.05 and abs(d) >= 0.04:
-                            diffs.append((abs(d), d, labels_c[i]))
+                        if max(pos_c[i], neg_c[i]) >= 0.008 and abs(d) >= 0.006:
+                            diffs.append((abs(d), d, labels_c[i] if i < len(labels_c) else ""))
                     diffs.sort(reverse=True)
                     pos_d = [lab for _, d, lab in diffs if d > 0][:3]
                     neg_d = [lab for _, d, lab in diffs if d < 0][:3]
@@ -1718,6 +1747,8 @@ class PreferenceStore:
                         if neg_d:
                             parts.append("不喜欢组更偏" + "、".join(neg_d))
                         lines.append("两组语义差异最明显：" + "；".join(parts) + "。")
+            else:
+                lines.append("预训练 YAMNet 目前没有识别到足够稳定的乐器/人声/风格概念；原始标签可看下方“语义诊断”。")
             # 概念瓶颈 skip 权重：模型真正学到的偏好/排斥方向，而非仅人工对比均值。
             sl = weights.get("skip_l") or []
             sd = weights.get("skip_d") or []
@@ -1727,7 +1758,7 @@ class PreferenceStore:
                 for i in range(kdim):
                     w = float(sl[i]) - float(sd[i])
                     # 只有概念在样本中有可见信号时才写入报告，避免对全零概念过度解读
-                    if max(pos_c[i], neg_c[i]) < 0.012:
+                    if max(pos_c[i], neg_c[i]) < 0.008:
                         continue
                     if w >= 0.02:
                         favor.append((w, labels_c[i]))
@@ -1755,28 +1786,65 @@ class PreferenceStore:
             desc = describe_group(neg_prof, pos_prof if pos else None)
             lines.append("你不喜欢的方向：" + (desc or "目前还没有形成足够清晰的声音特征倾向") + "。")
         if pos and neg:
+            shared = []
+            def both(fn):
+                return fn(pos_prof) and fn(neg_prof)
+            if both(lambda p: p.get("key_strength", 0) >= 0.42) and \
+                    abs(pos_prof.get("key_strength", 0) - neg_prof.get("key_strength", 0)) < 0.08:
+                shared.append("调性中心都较明确")
+            if both(lambda p: p.get("mode_major", 0.5) >= 0.58) and \
+                    abs(pos_prof.get("mode_major", 0.5) - neg_prof.get("mode_major", 0.5)) < 0.08:
+                shared.append("都偏大调色彩")
+            if both(lambda p: p.get("beat", 0) >= 0.18) and \
+                    abs(pos_prof.get("beat", 0) - neg_prof.get("beat", 0)) < 0.07:
+                shared.append("节拍脉冲都较清楚")
+            if both(lambda p: p.get("harmonicity", 0) >= 0.55) and \
+                    abs(pos_prof.get("harmonicity", 0) - neg_prof.get("harmonicity", 0)) < 0.06:
+                shared.append("和声持续感都较强")
+            tp, tn = pos_prof.get("tempo", 0), neg_prof.get("tempo", 0)
+            if tp > 0 and tn > 0 and abs(tp - tn) <= 12:
+                shared.append("拍速接近（约 %d 与 %d BPM）" % (int(round(tp)), int(round(tn))))
+            if shared:
+                lines.append("两组的共同点：" + "、".join(shared) + "；这些是共性，不作为区分依据。")
             dims = [
                 ("brightness", "音色明暗"), ("bass", "低频厚度"), ("flatness", "音色粗粝度"),
                 ("harmonicity", "持续和声与器乐感"), ("percussive", "打击乐/节奏脉冲"),
                 ("rhythm", "节奏密度"), ("speech_mod", "口语化人声节奏"),
                 ("dynamics", "动态对比"), ("key_strength", "调性清晰度"),
-                ("contrast", "音色层次", 0.5),
+                ("contrast", "音色层次"),
             ]
-            ds = [x for x in dims if isinstance(x, tuple)]
+            def vals(items, k):
+                return [float((x.get("profile") or {}).get(k, 0.0) or 0.0) for x in items]
             scored = []
-            for item in ds:
-                k, label = item[0], item[1]
+            effects = []
+            for k, label in dims:
                 delta = abs(pos_prof.get(k, 0) - neg_prof.get(k, 0))
                 scored.append((delta, label))
+                pv, nv = vals(pos, k), vals(neg, k)
+                if len(pv) >= 2 and len(nv) >= 2:
+                    mp, mn = sum(pv) / len(pv), sum(nv) / len(nv)
+                    vp = sum((v - mp) ** 2 for v in pv) / max(1, len(pv) - 1)
+                    vn = sum((v - mn) ** 2 for v in nv) / max(1, len(nv) - 1)
+                    pooled = math.sqrt(max(1e-6, (vp + vn) / 2.0))
+                    effects.append((abs(mp - mn) / pooled, label, delta))
             scored.sort(reverse=True)
             top = [label for delta, label in scored[:3] if delta >= 0.045]
             if top:
                 lines.append("两组最明显的区别在：" + "、".join(top) + "。")
-            total_delta = sum(d for d, _ in scored[:5])
-            if total_delta >= 0.55:
-                lines.append("当前喜欢与不喜欢两组在声音特征上的区分比较明显，模型给出的分类会相对稳定。")
-            else:
-                lines.append("当前两组在声音特征上仍有较多重叠，边界附近的曲目会被放到“不确定”里。")
+            # 用标准化差异（两组均值差 / 合并标准差）判断重叠程度，避免把“均值有小差异”
+            # 误写成“分类稳定”；同时保留边界不确定区说明。
+            effects.sort(reverse=True)
+            if effects:
+                top_eff = effects[:5]
+                # 只统计本身也有可见均值差的方向，避免标准化差异被极小方差放大。
+                usable = [e for e in top_eff if e[2] >= 0.03]
+                mean_eff = (sum(e[0] for e in usable) / len(usable)) if usable else 0.0
+                if mean_eff >= 0.8:
+                    lines.append("两组在多项声音特征上的差异比较明显，多数曲目的特征偏向较清楚；边界附近的曲目会被放到“不确定”里。")
+                elif mean_eff >= 0.45:
+                    lines.append("两组在声音特征上有中等程度差异，但部分曲目特征会重叠，边界附近的曲目会被放到“不确定”里。")
+                else:
+                    lines.append("两组在声音特征上比较接近、重叠较多，边界附近的曲目会被放到“不确定”里。")
         if not neg:
             lines.append("目前你还没有标记“不喜欢”的曲目，所以现在只能归纳你喜欢的方向，还无法判断你排斥什么。")
         elif n_neg < 4:
@@ -1798,9 +1866,11 @@ class PreferenceStore:
         labels_c = semantic_lib.concept_labels()
         tag_names = semantic_lib.load_labels()
         tag_n = semantic_lib.TAG_COUNT
+        generic_idx = set(semantic_lib.generic_tag_indexes())
         sums = {"like": [0.0] * tag_n, "dislike": [0.0] * tag_n}
         counts = {"like": 0, "dislike": 0}
         csums = {"like": [0.0] * kdim, "dislike": [0.0] * kdim}
+        rsums = {"like": [0.0] * kdim, "dislike": [0.0] * kdim}
         modes: Dict[str, int] = {}
         missing: List[str] = []
         frames: List[int] = []
@@ -1836,21 +1906,25 @@ class PreferenceStore:
                     for i in range(tag_n):
                         sums[kind][i] += scores[i]
                     cv = semantic_lib.concepts_from_profile(sem)
+                    rv = semantic_lib.concepts_from_profile(sem, relative=True)
                     for i in range(kdim):
                         csums[kind][i] += float(cv[i] if i < len(cv) else 0.0)
+                        rsums[kind][i] += float(rv[i] if i < len(rv) else 0.0)
                 parsed.append({"kind": kind, "scores": scores, "sem": sem})
 
-        def top_tags(kind: str, topn: int = 10) -> List[Dict[str, Any]]:
+        def top_tags(kind: str, topn: int = 10, generic: bool = False) -> List[Dict[str, Any]]:
             n = counts.get(kind, 0)
             if not n:
                 return []
             vals = [(sums[kind][i] / n, tag_names[i] if i < len(tag_names) else ("#%d" % i))
-                    for i in range(tag_n)]
+                    for i in range(tag_n) if (i in generic_idx) == bool(generic)]
             vals.sort(reverse=True)
             return [{"label": lab, "score": round(v, 5)} for v, lab in vals[:topn]]
 
-        pos_top = top_tags("like")
-        neg_top = top_tags("dislike")
+        pos_top = top_tags("like", generic=False)
+        neg_top = top_tags("dislike", generic=False)
+        pos_generic = top_tags("like", topn=6, generic=True)
+        neg_generic = top_tags("dislike", topn=6, generic=True)
         active = self.active_model()
         weights = active.get("weights") if active else {}
         meta = active.get("meta") if active else {}
@@ -1858,12 +1932,15 @@ class PreferenceStore:
         skip_d = list((weights or {}).get("skip_d") or [])
         concept_rows = []
         for i in range(kdim):
-            pm = (csums["like"][i] / counts["like"]) if counts["like"] else 0.0
-            nm = (csums["dislike"][i] / counts["dislike"]) if counts["dislike"] else 0.0
+            raw_pm = (csums["like"][i] / counts["like"]) if counts["like"] else 0.0
+            raw_nm = (csums["dislike"][i] / counts["dislike"]) if counts["dislike"] else 0.0
+            pm = (rsums["like"][i] / counts["like"]) if counts["like"] else 0.0
+            nm = (rsums["dislike"][i] / counts["dislike"]) if counts["dislike"] else 0.0
             concept_rows.append({
                 "key": semantic_lib.CONCEPTS[i].get("key", ""),
                 "label": labels_c[i] if i < len(labels_c) else ("#%d" % i),
                 "likeMean": round(pm, 5), "dislikeMean": round(nm, 5),
+                "rawLikeMean": round(raw_pm, 5), "rawDislikeMean": round(raw_nm, 5),
                 "diff": round(pm - nm, 5),
                 "skipLike": round(float(skip_l[i]), 5) if i < len(skip_l) else None,
                 "skipDislike": round(float(skip_d[i]), 5) if i < len(skip_d) else None,
@@ -1907,12 +1984,19 @@ class PreferenceStore:
         if missing:
             lines.append("缺失语义的曲目(前10): " + "、".join(missing[:10]))
         lines.append("")
-        lines.append("喜欢组 YAMNet 原始高分标签 (n=%d):" % counts.get("like", 0))
-        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_top) or "无"))
-        lines.append("不喜欢组 YAMNet 原始高分标签 (n=%d):" % counts.get("dislike", 0))
-        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_top) or "无"))
+        lines.append("通用背景标签（AudioSet 父级/占位标签，已剔除，不参与音乐语义判断；数值为组内均值）:")
+        lines.append("  喜欢: " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_generic) or "无"))
+        lines.append("  不喜欢: " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_generic) or "无"))
         lines.append("")
-        lines.append("音乐概念（原始概念均值 | 模型概念瓶颈权重）:")
+        lines.append("喜欢组 YAMNet 特定高分标签（已剔除通用标签） (n=%d):" % counts.get("like", 0))
+        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_top) or "无"))
+        lines.append("不喜欢组 YAMNet 特定高分标签（已剔除通用标签） (n=%d):" % counts.get("dislike", 0))
+        lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_top) or "无"))
+        lines.append("  （Music 主类原始概率均值：喜欢 %.4f / 不喜欢 %.4f；概念占比 = 原始概念均值 ÷ Music 主类概率）" % (
+            (sums["like"][semantic_lib.label_index("Music")] / counts["like"]) if counts.get("like") and semantic_lib.label_index("Music") >= 0 else 0.0,
+            (sums["dislike"][semantic_lib.label_index("Music")] / counts["dislike"]) if counts.get("dislike") and semantic_lib.label_index("Music") >= 0 else 0.0))
+        lines.append("")
+        lines.append("音乐概念（占 Music 主类比例均值 | 模型概念瓶颈权重；模型输入已按此占比归一化）:")
         lines.append("  %-14s %8s %8s %8s %9s %9s" % ("概念", "喜欢", "不喜欢", "差值", "偏好权重", "排斥权重"))
         for row in concept_rows[:12]:
             sl = "%.4f" % row["skipLike"] if row["skipLike"] is not None else "-"
@@ -1935,6 +2019,7 @@ class PreferenceStore:
             "model": {"version": active.get("version") if active else "",
                       "meta": meta} if active else None,
             "topTags": {"like": pos_top, "dislike": neg_top},
+            "genericTags": {"like": pos_generic, "dislike": neg_generic},
             "concepts": concept_rows,
             "missing": missing[:30],
             "logs": logs,

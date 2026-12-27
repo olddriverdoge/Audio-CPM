@@ -35,8 +35,15 @@ TAG_COUNT = 521
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 15600  # 0.975s @ 16kHz
 MAX_FRAMES = 120       # 最多约 117 秒语义帧，覆盖全曲高密度抽样窗口
-# YAMNet 的具体乐器/人声/曲风类别概率普遍偏低（0.01~0.15），直接送进小网络会被 L2 压到
-# 几乎无贡献；模型输入侧统一放大 4 倍（上限 1），报告和诊断仍展示原始概率。
+# AudioSet 是层级本体：Music / Musical instrument 等父级泛标签会吸收大部分原始概率
+# （Music 常达 0.6~0.9），具体乐器/曲风只有 0.01~0.05。这些泛标签不参与音乐语义判断，
+# 诊断高分标签时需要剔除；概念特征按 Music 主类概率归一化后再送入模型，避免泛标签
+# 占满概率质量、把具体概念压到近乎没有贡献。
+GENERIC_TAGS = ("Music", "Musical instrument", "Silence", "Sound effect",
+                "Background music", "Theme music")
+MUSIC_PROB_FLOOR = 0.15
+# 概念特征（已按 Music 主类占比归一化）仍然偏低，模型输入侧统一放大 4 倍（上限 1），
+# 报告和诊断展示相对占比与原始概率。
 MODEL_CONCEPT_SCALE = 4.0
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -228,20 +235,52 @@ def _scores_to_concepts(scores: List[float], max_scores: Optional[List[float]] =
     return out
 
 
-def concepts_from_profile(profile: Optional[Dict[str, Any]]) -> List[float]:
+def generic_tag_indexes() -> List[int]:
+    load_labels()
+    idx_map = _LABEL_INDEX or {}
+    return [int(idx_map[name]) for name in GENERIC_TAGS if name in idx_map]
+
+
+def music_probability(profile: Optional[Dict[str, Any]]) -> float:
+    """曲目的 AudioSet Music 主类平均概率（用于概念占比归一化/诊断）。"""
+    if not profile:
+        return 0.0
+    scores = profile.get("scores") or []
+    i = label_index("Music")
+    if i < 0 or i >= len(scores):
+        return 0.0
+    try:
+        return max(0.0, min(1.0, float(scores[i] or 0.0)))
+    except Exception:
+        return 0.0
+
+
+def concepts_from_profile(profile: Optional[Dict[str, Any]],
+                          relative: bool = False) -> List[float]:
+    """返回 23 维音乐概念。
+
+    relative=False：原始 YAMNet 概念概率（诊断/原始记录）；
+    relative=True：按 Music 主类概率归一化后的占比（v4.2 模型输入与报告使用），
+    这样具体乐器/曲风不再被 Music 等父级泛标签挤压。
+    """
     if not profile:
         return [0.0] * concept_dim()
     stored = profile.get("concepts")
     if isinstance(stored, dict):
-        return [float(stored.get(c["key"], 0.0) or 0.0) for c in CONCEPTS]
-    return [float(_scores_to_concepts(profile.get("scores") or []).get(c["key"], 0.0))
-            for c in CONCEPTS]
+        raw = [float(stored.get(c["key"], 0.0) or 0.0) for c in CONCEPTS]
+    else:
+        raw = [float(_scores_to_concepts(profile.get("scores") or []).get(c["key"], 0.0))
+               for c in CONCEPTS]
+    if not relative:
+        return raw
+    denom = max(MUSIC_PROB_FLOOR, music_probability(profile))
+    return [max(0.0, min(1.0, float(v) / denom)) for v in raw]
 
 
 def model_concepts_from_profile(profile: Optional[Dict[str, Any]]) -> List[float]:
-    """送进个性化网络的语义概念：把偏低的 YAMNet 概率放大到可用范围。"""
-    raw = concepts_from_profile(profile)
-    return [max(0.0, min(1.0, float(v) * MODEL_CONCEPT_SCALE)) for v in raw]
+    """送进个性化网络的语义概念：Music 主类占比归一化后放大到可用范围。"""
+    rel = concepts_from_profile(profile, relative=True)
+    return [max(0.0, min(1.0, float(v) * MODEL_CONCEPT_SCALE)) for v in rel]
 
 
 def top_concepts(profile: Optional[Dict[str, Any]], k: int = 5) -> List[Dict[str, Any]]:
@@ -254,13 +293,17 @@ def top_concepts(profile: Optional[Dict[str, Any]], k: int = 5) -> List[Dict[str
     return rows[:max(0, int(k))]
 
 
-def top_tags(profile: Optional[Dict[str, Any]], k: int = 8) -> List[Dict[str, Any]]:
+def top_tags(profile: Optional[Dict[str, Any]], k: int = 8,
+             exclude_generic: bool = True) -> List[Dict[str, Any]]:
     if not profile:
         return []
     scores = profile.get("scores") or []
     labels = load_labels()
+    generic = set(generic_tag_indexes()) if exclude_generic else set()
     rows = []
     for i, v in enumerate(scores[:TAG_COUNT]):
+        if i in generic:
+            continue
         if i < len(labels) and labels[i]:
             rows.append({"label": labels[i], "score": float(v or 0.0)})
     rows.sort(key=lambda x: x["score"], reverse=True)
