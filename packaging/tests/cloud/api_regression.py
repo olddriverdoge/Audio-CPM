@@ -973,11 +973,69 @@ class ApiRegression:
 
         self.check("preference settings and validation", settings_and_errors)
 
+
+    def test_space_management(self):
+        def overview_and_protection():
+            ov = self.jget("/api/space/overview")
+            self.require(ov.get("ok") is True and int(ov.get("totalBytes") or 0) > 0,
+                         f"space overview invalid: {ov}")
+            caches = ov.get("caches") or []
+            dbs = ov.get("databases") or []
+            self.require(len(caches) >= 6 and len(dbs) == 2, f"space groups missing: {len(caches)}/{len(dbs)}")
+            ids = {c.get("id") for c in caches}
+            for need in ("cache_covers", "cache_wave", "cache_coverfx", "cache_aiff", "log", "update_cache"):
+                self.require(need in ids, f"cache category missing: {need}")
+            pref = next((d for d in dbs if d.get("id") == "preference"), {})
+            tables = {t.get("id"): t for t in (pref.get("tables") or [])}
+            for prot in ("feedback_events", "dislike_archive"):
+                self.require(tables.get(prot) and tables[prot].get("protected") is True and
+                             not tables[prot].get("action"), f"protected table should not be deletable: {prot}")
+            st = self.jget("/api/preference/state")
+            before_counts = st.get("counts") or {}
+            models = ov.get("models") or []
+            self.require(int((pref.get("tables") or [{}])[0].get("rows") or 0) >= 0, "pref table rows invalid")
+            self.require(isinstance(ov.get("chart"), list) and len(ov.get("chart") or []) >= 1,
+                         "space chart missing")
+            return f"{ov.get('totalBytes')} bytes · {len(caches)} cache groups · models={len(models)}"
+
+        self.check("space overview lists caches/databases and protects sealed data", overview_and_protection)
+
+        def fine_clean_and_vacuum():
+            st0 = self.jget("/api/preference/state")
+            c0 = st0.get("counts") or {}
+            # 清理可重算的分析缓存：不动评价和封存记录
+            d = self.jpost("/api/space/clean", {"action": "pref_analysis_cache"})
+            self.require(d.get("ok") is True and d.get("overview", {}).get("ok") is True,
+                         f"clean analysis cache failed: {d}")
+            st1 = self.jget("/api/preference/state")
+            c1 = st1.get("counts") or {}
+            self.require(c1.get("archiveCount") == c0.get("archiveCount"),
+                         f"sealed dislikes changed after clean: {c0} -> {c1}")
+            self.require(c1.get("labels") == c0.get("labels") or
+                         int((st1.get("feedback") or {}).get("total") or 0) == int((st0.get("feedback") or {}).get("total") or 0),
+                         f"feedback changed after clean: {st0.get('feedback')} -> {st1.get('feedback')}")
+            # 删除旧的/全部模型不能动封存与评价
+            d2 = self.jpost("/api/space/clean", {"action": "pref_models_old"})
+            self.require(d2.get("ok") is True, f"clean old models failed: {d2}")
+            d3 = self.jpost("/api/space/vacuum", {"db": "preference"})
+            self.require(d3.get("ok") is True and d3.get("overview", {}).get("ok") is True,
+                         f"vacuum preference failed: {d3}")
+            st2 = self.jget("/api/preference/state")
+            self.require((st2.get("counts") or {}).get("archiveCount") == c0.get("archiveCount"),
+                         "sealed dislikes changed after model cleanup/vacuum")
+            bad = self.jpost("/api/space/clean", {"action": "not_an_action"})
+            self.require(bad.get("ok") is False and "不支持" in (bad.get("error") or ""),
+                         f"invalid action should be rejected: {bad}")
+            return "pref_analysis_cache clean + old model cleanup + vacuum; sealed labels untouched"
+
+        self.check("space fine cleanup preserves stars and sealed dislikes", fine_clean_and_vacuum)
+
     def run(self):
         self.test_static_and_capabilities()
         self.test_browse_and_metadata()
         self.test_library()
         self.test_preference()
+        self.test_space_management()
         self.test_media()
         self.test_filesystem()
         self.test_storage_sources()

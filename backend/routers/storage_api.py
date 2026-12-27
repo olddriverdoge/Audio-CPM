@@ -5,6 +5,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.routing import Route
 
+from .. import space
 from ..simple import J, body
 from ..storage import get_dav_client, get_source, load_sources, roots, save_sources
 
@@ -101,8 +102,34 @@ def _test_impl(data):
         return J({"ok": False, "error": str(e)[:300]})
 
 
+
+# ---------------- 应用空间管理（缓存/数据库/模型占用） ----------------
+async def api_space_overview(request: Request):
+    return J(await run_in_threadpool(space.overview))
+
+
+async def api_space_clean(request: Request):
+    data = await body(request)
+    action = str(data.get('action') or '').strip()
+    try:
+        model_id = int(data.get('model_id') or data.get('id') or 0)
+    except (TypeError, ValueError):
+        model_id = 0
+    out = await run_in_threadpool(space.clean, action, model_id)
+    return J(out)
+
+
+async def api_space_vacuum(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(space.vacuum_db, str(data.get('db') or 'all'))
+    return J(out)
+
+
 routes.append(Route('/api/roots', api_roots))
 routes.append(Route('/api/storage/sources', api_sources))
 routes.append(Route('/api/storage/sources', api_save_source, methods=['POST']))
 routes.append(Route('/api/storage/sources/delete', api_delete_source, methods=['POST']))
 routes.append(Route('/api/storage/test', api_test_source, methods=['POST']))
+routes.append(Route('/api/space/overview', api_space_overview))
+routes.append(Route('/api/space/clean', api_space_clean, methods=['POST']))
+routes.append(Route('/api/space/vacuum', api_space_vacuum, methods=['POST']))

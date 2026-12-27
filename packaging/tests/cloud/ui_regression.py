@@ -2441,6 +2441,10 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             for bad in ("AUC", "损失值", "准确率"):
                 self.require(bad not in report, f"technical metric leaked: {bad}")
             self.require(page.locator("#pref-rollback-btn").is_visible(), "rollback should appear after second model")
+            page.wait_for_function("""() => {
+              const t = document.getElementById('pref-semantic-debug').textContent || '';
+              return t.indexOf('语义缓存') >= 0 && t.indexOf('音乐概念') >= 0;
+            }""", timeout=8000)
             dbg = page.inner_text("#pref-semantic-debug")
             self.require("语义缓存" in dbg and "音乐概念" in dbg, f"semantic debug text missing: {dbg[:120]}")
             return "module counts + manual train + plain-language report + semantic debug"
@@ -2500,6 +2504,34 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             self.require(before_path == fx["ui_pref_dir"], f"analysis changed App.path: {before_path}")
             self.require(page.locator("#view1 .item.file").count() == before_rows,
                          "analysis changed underlying browse list")
+            cols = page.evaluate("""() => {
+              const out = {};
+              for (const id of ['pref-sec-liked', 'pref-sec-disliked']) {
+                const sec = document.getElementById(id);
+                const list = sec && sec.querySelector('.pref-result-list');
+                const row = list && list.querySelector('.pref-result-row');
+                const sum = sec && sec.querySelector('summary');
+                const wasOpen = sec.open;
+                if (sum) sum.click();
+                const closed = sec.open;
+                if (sum) sum.click();
+                const st = list ? getComputedStyle(list) : null;
+                out[id] = {
+                  tag: sec ? sec.tagName : '', wasOpen, closed, reopened: sec.open,
+                  overflowY: st ? st.overflowY : '', maxH: st ? st.maxHeight : '',
+                  rowH: row ? Math.round(row.getBoundingClientRect().height) : 0,
+                  listH: list ? Math.round(list.getBoundingClientRect().height) : 0
+                };
+              }
+              return out;
+            }""")
+            for sec_id, c in cols.items():
+                self.require(c.get("tag") == "DETAILS" and c.get("wasOpen") and not c.get("closed") and c.get("reopened"),
+                             f"analysis section not collapsible: {sec_id} {c}")
+                self.require(c.get("overflowY") == "auto" and c.get("maxH") in ("286px", "286.0px"),
+                             f"analysis list should scroll inside 5 rows: {sec_id} {c}")
+                self.require(50 <= int(c.get("rowH") or 0) <= 60 and int(c.get("listH") or 0) <= 290,
+                             f"analysis 5-row sizing wrong: {sec_id} {c}")
             page.click("#pref-analysis-close")
             page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
             self.require(page.evaluate("() => App.path") == before_path, "path changed after closing analysis")
@@ -2552,6 +2584,66 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
 
         self.check("preference: folder analysis from browse and library", folder_analysis_both_entries)
 
+
+    def test_space_ui(self):
+        page = self.page
+
+        def space_ui():
+            page.evaluate("App.openModule('space')")
+            page.wait_for_function("() => !document.getElementById('fw-space').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function("""() => {
+              const c = document.querySelectorAll('#space-caches .space-row').length;
+              const d = document.querySelectorAll('#space-dbs .space-card').length;
+              return c >= 6 && d >= 2;
+            }""", timeout=8000)
+            summary = page.inner_text("#space-summary")
+            self.require("应用总占用" in summary and "文件" in summary, f"space summary missing: {summary}")
+            legend = page.inner_text("#space-legend")
+            self.require("封面缓存" in legend or "曲库数据库" in legend or "喜好数据库" in legend,
+                         f"space legend missing: {legend}")
+            dbs_text = page.inner_text("#space-dbs")
+            for need in ("曲库索引数据库", "个人喜好数据库", "不喜欢永久封存", "星级评价记录",
+                         "YAMNet 语义画像", "声学 embedding", "文件夹分析缓存", "压缩数据库"):
+                self.require(need in dbs_text, f"space db card missing text {need}: {dbs_text[:300]}")
+            # 受保护行没有清理按钮
+            prot_btns = page.evaluate("""() => {
+              const rows = [...document.querySelectorAll('#space-dbs .space-row')];
+              const out = {};
+              for (const r of rows) {
+                const title = (r.querySelector('.space-row-title') || {}).textContent || '';
+                if (title.indexOf('不喜欢永久封存') >= 0 || title.indexOf('星级评价记录') >= 0) {
+                  out[title] = r.querySelectorAll('[data-space-action]').length;
+                }
+              }
+              return out;
+            }""")
+            self.require(len(prot_btns) >= 2 and all(v == 0 for v in prot_btns.values()),
+                         f"protected rows must not have delete buttons: {prot_btns}")
+            menus = page.evaluate("() => [...document.querySelectorAll('#module-menu [data-mod]')].map(x => x.dataset.mod)")
+            menu_text = page.locator("#module-menu").text_content() or ""
+            self.require("space" in menus and "空间管理" in menu_text,
+                         f"space module menu entry missing: {menus}")
+
+            # 取消确认时不得发送清理请求
+            sent = []
+            page.on("request", lambda r: sent.append(r.url) if "/api/space/clean" in r.url else None)
+            page.evaluate("() => { window.__origConfirm = window.confirm; window.confirm = () => false; }")
+            page.click('[data-space-action="pref_analysis_cache"]')
+            page.wait_for_timeout(350)
+            self.require(not sent, f"cancelled clean still sent request: {sent}")
+            # 确认后执行清理并刷新卡片
+            page.evaluate("() => { window.confirm = () => true; }")
+            with page.expect_response(lambda r: "/api/space/clean" in r.url and r.request.method == "POST", timeout=8000) as ri:
+                page.click('[data-space-action="pref_analysis_cache"]')
+            self.require(ri.value.status == 200, f"space clean HTTP {ri.value.status}")
+            page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('已清空文件夹分析缓存') >= 0", timeout=6000)
+            status = page.inner_text("#space-status")
+            self.require("已清空" in status or "释放" in status, f"space status missing: {status}")
+            page.evaluate("() => { if (window.__origConfirm) window.confirm = window.__origConfirm; }")
+            return "usage summary + cards + protected rows + confirm-gated clean"
+
+        self.check("space: window cards, protection and confirm-gated cleanup", space_ui)
+
     def run(self):
         with sync_playwright() as p:
             launch_kwargs = {"headless": True}
@@ -2581,6 +2673,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_selection_and_delete()
                 self.fresh_page()
                 self.test_preference_ui()
+                self.fresh_page()
+                self.test_space_ui()
                 self.fresh_page()
                 self.test_play_view_modes_and_immersion()
                 self.fresh_page()

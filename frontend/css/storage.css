@@ -1,0 +1,53 @@
+/* ---------------- 空间管理：缓存 / 数据库 / 模型占用与精细清理 ---------------- */
+.space-win{left:120px; top:96px; width:min(580px,calc(100vw - 24px)); height:min(620px,calc(100vh - 160px))}
+.space-body{padding:10px; gap:9px; overflow:auto; overscroll-behavior:contain; display:flex; flex-direction:column}
+.space-card{
+  border:1px solid rgba(255,255,255,.11); background:rgba(0,0,0,.14);
+  border-radius:9px; padding:9px 10px; display:flex; flex-direction:column; gap:7px; flex:0 0 auto;
+}
+.space-summary{display:flex; align-items:baseline; gap:6px 14px; flex-wrap:wrap; color:var(--muted); font-size:11px}
+.space-summary b{color:var(--txt); font-size:13px; font-weight:600; font-variant-numeric:tabular-nums}
+.space-bar{display:flex; width:100%; height:14px; border-radius:7px; overflow:hidden; background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.08)}
+.space-bar span{display:block; height:100%; min-width:1px; transition:width .25s ease}
+.space-legend{display:flex; flex-wrap:wrap; gap:4px 11px; font-size:10.5px; color:var(--muted)}
+.space-legend i{display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:4px; vertical-align:-1px}
+.space-legend b{color:var(--txt); font-weight:500; font-variant-numeric:tabular-nums}
+.space-sec-title{display:flex; align-items:center; gap:8px; font-size:11.5px; color:#9fdfff; font-weight:600; letter-spacing:.03em; flex:0 0 auto}
+.space-sec-title .space-sec-hint{font-size:10px; color:var(--muted); font-weight:400; letter-spacing:0}
+.space-row{display:flex; align-items:center; gap:8px; padding:6px 7px; border:1px solid rgba(255,255,255,.07); border-radius:8px; background:rgba(0,0,0,.10); flex:0 0 auto}
+.space-row + .space-row{margin-top:1px}
+.space-row-main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:2px}
+.space-row-title{font-size:12px; color:var(--txt); display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.space-row-title .space-badge{font-size:9.5px; padding:0 5px; border-radius:999px; line-height:15px; border:1px solid rgba(86,190,255,.42); color:#9fdfff; background:rgba(86,190,255,.12)}
+.space-row-title .space-badge.lock{border-color:rgba(251,191,36,.38); color:#fde68a; background:rgba(251,191,36,.10)}
+.space-row-desc{font-size:10.5px; color:var(--muted); line-height:1.45; word-break:break-word}
+.space-row-meta{font-size:10.5px; color:rgba(255,255,255,.62); font-variant-numeric:tabular-nums}
+.space-row-side{flex:0 0 auto; display:flex; align-items:center; gap:5px}
+.space-size{font-size:11px; color:#cfe8ff; font-variant-numeric:tabular-nums; white-space:nowrap}
+.space-btn{
+  border:1px solid rgba(255,255,255,.20); background:rgba(255,255,255,.06);
+  color:rgba(255,255,255,.88); border-radius:7px; padding:3px 8px; font-size:10.5px;
+  line-height:1.4; cursor:pointer; font-family:inherit; white-space:nowrap;
+}
+.space-btn:hover{border-color:rgba(86,190,255,.65); color:#fff; background:rgba(86,190,255,.14)}
+.space-btn.danger{border-color:rgba(248,113,113,.38); color:#fecaca}
+.space-btn.danger:hover{border-color:rgba(248,113,113,.8); background:rgba(239,68,68,.18)}
+.space-btn:disabled{opacity:.4; cursor:default}
+.space-btn.wide{padding:5px 10px; font-size:11px}
+.space-models{display:flex; flex-direction:column; gap:4px; margin-top:2px}
+.space-model{display:flex; align-items:center; gap:6px; padding:5px 7px; border:1px dashed rgba(255,255,255,.12); border-radius:7px; background:rgba(0,0,0,.08); flex:0 0 auto}
+.space-model-main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:1px}
+.space-model-title{font-size:11px; color:var(--txt); display:flex; align-items:center; gap:5px; flex-wrap:wrap}
+.space-model-meta{font-size:10px; color:var(--muted); word-break:break-all}
+.space-actions-row{display:flex; flex-wrap:wrap; gap:6px; padding-top:2px}
+.space-status{font-size:11px; color:var(--muted); line-height:1.45; min-height:16px; flex:0 0 auto}
+.space-status.ok{color:#9fe6b0}
+.space-status.err{color:#fecaca}
+.space-notes{font-size:10.5px; color:var(--muted); line-height:1.6; flex:0 0 auto}
+.space-notes b{color:rgba(255,255,255,.75); font-weight:500}
+.space-empty{padding:12px 8px; color:var(--muted); font-size:11px; text-align:center}
+@media (max-width:560px){
+  .space-win{left:8px !important; top:64px !important; width:calc(100vw - 16px) !important; height:calc(100vh - 140px) !important}
+  .space-row{flex-wrap:wrap}
+  .space-row-side{width:100%; justify-content:flex-end}
+}

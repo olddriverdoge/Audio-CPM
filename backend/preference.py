@@ -1022,15 +1022,19 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                 target_l, target_d = 0.0, 1.0
             else:
                 wt = w_pos / max(1.0, n_pos)
-                target_l = max(0.0, min(1.0, float(s.get("rating") or 3) / 5.0))
-                target_d = 0.0
+                rating_v = float(s.get("rating") or 3)
+                target_l = max(0.0, min(1.0, rating_v / 5.0))
+                # 低星只作弱负向信号（1 星 0.25 / 2 星 0.10），明确“不喜欢”仍是强标签
+                target_d = 0.25 if rating_v <= 1 else (0.10 if rating_v <= 2 else 0.0)
             dzl += wt * (pl - target_l) * 2.0
             dzd += wt * (pd - target_d) * 2.0
             loss += wt * ((pl - target_l) ** 2 + (pd - target_d) ** 2)
-            cache.append([s, x, cv, h, zl, dzl, dzd])
-        # 成对排序：已喜欢应当排在不喜欢的之前。这里只对喜好输出加 margin 约束。
+            cache.append([s, x, cv, h, zl, zd, dzl, dzd])
+        # 成对排序：喜好头 z_like > z_like(不喜欢)，排斥头 z_dislike(不喜欢) > z_dislike(喜欢)；
+        # 两个输出头都加 margin 约束，避免排斥头只在“均值回归”附近挤压、区分度不足。
         if pos and neg:
-            pair_grad = [0.0] * len(cache)
+            pair_grad_l = [0.0] * len(cache)
+            pair_grad_d = [0.0] * len(cache)
             for i, ci in enumerate(cache):
                 if ci[0]["kind"] != "like":
                     continue
@@ -1040,13 +1044,20 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                     viol = 0.75 - (ci[4] - cj[4])
                     if viol > 0:
                         g = 0.28 * viol / max(1, n_pos)
-                        # dL/dz_pos = -g, dL/dz_neg = +g
-                        pair_grad[i] -= g
-                        pair_grad[j] += g
+                        pair_grad_l[i] -= g
+                        pair_grad_l[j] += g
                         loss += 0.04 * viol * viol / max(1, n_pos)
+                    viol_d = 0.75 - (cj[5] - ci[5])
+                    if viol_d > 0:
+                        gd = 0.28 * viol_d / max(1, n_neg)
+                        # 不喜欢样本: z_dislike 需升高；喜欢样本: z_dislike 需降低
+                        pair_grad_d[j] -= gd
+                        pair_grad_d[i] += gd
+                        loss += 0.04 * viol_d * viol_d / max(1, n_neg)
             for idx in range(len(cache)):
-                cache[idx][5] += pair_grad[idx]
-        for s, x, cv, h, zl, dzl, dzd in cache:
+                cache[idx][6] += pair_grad_l[idx]
+                cache[idx][7] += pair_grad_d[idx]
+        for s, x, cv, h, zl, zd, dzl, dzd in cache:
             dout = [dzl, dzd]
             for k in range(2):
                 gb2[k] += dout[k]

@@ -4,7 +4,7 @@ const App = (() => {
   let metaFloat = null, tree = null, playPanel = null, audioPanel = null;
   let currentPath = '';
   let currentParent = '';
-  let fwBrowse = null, fwTask = null, fwTree = null, fwLibrary = null, fwPref = null;
+  let fwBrowse = null, fwTask = null, fwTree = null, fwLibrary = null, fwPref = null, fwSpace = null;
   const MODULE_REGISTRY = {};
 
   function viewMode() { return Store.get(K.viewMode, 'list') === 'grid' ? 'grid' : 'list'; }
@@ -1053,6 +1053,17 @@ const App = (() => {
     MODULE_REGISTRY.tree = {win: 'fw-tree', fw: fwTree};
     MODULE_REGISTRY.library = {win: 'fw-library', fw: fwLibrary};
     if (fwPref) MODULE_REGISTRY.pref = {win: 'fw-pref', fw: fwPref};
+    if (typeof StorageUI !== 'undefined') {
+      fwSpace = createFloatWin({
+        winId: 'fw-space', headId: 'fw-space-head', resizeId: 'fw-space-resize',
+        minId: 'fw-space-min', storeKey: 'ac3_win_space',
+        defW: Math.min(580, window.innerWidth - 24),
+        defH: Math.min(620, window.innerHeight - 190),
+        minW: 320, minH: 280,
+        onOpen: () => { try { StorageUI.refresh(); } catch (_) {} }
+      });
+      if (fwSpace) MODULE_REGISTRY.space = {win: 'fw-space', fw: fwSpace};
+    }
     if (typeof PrefUI !== 'undefined' && PrefUI.initAnalysisWindow) {
       try {
         const fa = PrefUI.initAnalysisWindow();
@@ -1089,7 +1100,7 @@ const App = (() => {
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
-      audio: '音频输出', pref: '个人喜好', analysis: '喜好分析', meta: '元数据', log: '日志'
+      audio: '音频输出', pref: '个人喜好', analysis: '喜好分析', space: '空间管理', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
@@ -1340,6 +1351,7 @@ const App = (() => {
     setUiScale(Store.get(K.uiScale, 1), false);
     initMods();
     if (typeof PrefUI !== 'undefined') { try { PrefUI.init(); } catch (_) {} }
+    if (typeof StorageUI !== 'undefined') { try { StorageUI.init(); } catch (_) {} }
     initHandLock();
     if (typeof CoverFx !== 'undefined') CoverFx.init();
     if (typeof SceneStore !== 'undefined') SceneStore.init();

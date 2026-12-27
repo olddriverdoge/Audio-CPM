@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="/css/workbench.css">
 <link rel="stylesheet" href="/css/library.css">
 <link rel="stylesheet" href="/css/preference.css">
+<link rel="stylesheet" href="/css/storage.css">
 <link rel="stylesheet" href="/css/coverfx.css">
 </head>
 <body>
@@ -621,6 +622,28 @@
   <b class="fw-resize" id="pf-resize" title="拖动调整大小（或双指捏合）"></b>
 </div>
 <!-- 个人喜好：独立训练与文本理解模块（与元数据批处理同级） -->
+<div class="fw-win space-win hidden" id="fw-space">
+  <div class="mf-head" id="fw-space-head" title="拖动可移动">
+    <span class="mf-title">空间管理</span>
+    <span class="mf-track" id="space-head-state">本地存储</span>
+    <button type="button" class="sf-btn" id="space-refresh-btn" title="重新统计占用">刷新</button>
+    <button type="button" class="sf-btn" id="fw-space-min" title="收起">—</button>
+  </div>
+  <div class="fw-body space-body" id="fw-space-body">
+    <div class="space-card">
+      <div class="space-summary" id="space-summary">正在统计应用空间占用…</div>
+      <div class="space-bar" id="space-bar"></div>
+      <div class="space-legend" id="space-legend"></div>
+    </div>
+    <div class="space-status" id="space-status"></div>
+    <div class="space-sec-title">应用缓存 <span class="space-sec-hint">可重新生成，清理不影响曲库和评价</span></div>
+    <div id="space-caches"></div>
+    <div class="space-sec-title">数据库与模型 <span class="space-sec-hint">可清理可重算数据，压缩回收磁盘</span></div>
+    <div id="space-dbs"></div>
+    <div class="space-notes" id="space-notes"></div>
+  </div>
+  <b class="fw-resize" id="fw-space-resize" title="拖动调整大小"></b>
+</div>
 <div class="fw-win pref-win hidden" id="fw-pref">
   <div class="mf-head" id="fw-pref-head" title="拖动可移动">
     <span class="mf-title">个人喜好</span>
@@ -912,14 +935,14 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
     <div class="pref-analysis-meta" id="pref-analysis-meta"></div>
     <div class="pref-analysis-progress" id="pref-analysis-progress"></div>
     <div class="pref-analysis-sections">
-      <section class="pref-result-sec" id="pref-sec-liked">
-        <div class="pref-result-head"><b>可能喜欢</b><span id="pref-liked-count">0 首</span></div>
+      <details class="pref-result-sec" id="pref-sec-liked" open>
+        <summary class="pref-result-head"><b>可能喜欢</b><span id="pref-liked-count">0 首</span></summary>
         <div class="pref-result-list" id="pref-liked-list"><div class="pref-result-empty">等待分析…</div></div>
-      </section>
-      <section class="pref-result-sec" id="pref-sec-disliked">
-        <div class="pref-result-head"><b>可能不喜欢</b><span id="pref-disliked-count">0 首</span></div>
+      </details>
+      <details class="pref-result-sec" id="pref-sec-disliked" open>
+        <summary class="pref-result-head"><b>可能不喜欢</b><span id="pref-disliked-count">0 首</span></summary>
         <div class="pref-result-list" id="pref-disliked-list"><div class="pref-result-empty">等待分析…</div></div>
-      </section>
+      </details>
       <details class="pref-uncertain" id="pref-uncertain">
         <summary>不确定或尚未分析 <span id="pref-uncertain-count">0 首</span></summary>
         <div class="pref-result-list" id="pref-uncertain-list"></div>
@@ -955,6 +978,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/player.js"></script>
 <script src="/js/playpanel.js"></script>
 <script src="/js/preference.js"></script>
+<script src="/js/storage.js"></script>
 <script src="/js/vfxtune.js"></script>
 <script src="/js/vfxpanel.js"></script>
 <script src="/js/library.js"></script>

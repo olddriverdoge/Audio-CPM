@@ -1,0 +1,442 @@
+# -*- coding: utf-8 -*-
+"""应用空间管理：统计缓存/数据库/模型占用，提供可重算数据的精细清理与 SQLite 压缩。"""
+import os
+import json
+import shutil
+import sqlite3
+import time
+from typing import Any, Dict, List, Tuple
+
+from .config import (CACHE_DIR, COVER_CACHE_DIR, DATA_DIR, WAVE_CACHE_DIR)
+
+LIB_DB = os.path.join(DATA_DIR, "ac2_library.db")
+PREF_DB = os.path.join(DATA_DIR, "ac2_preference.db")
+LOG_FILE = os.path.join(DATA_DIR, "ac2.log")
+UPDATE_CACHE = os.path.join(DATA_DIR, "ac2_update_cache.json")
+AIFF_DIR = os.path.join(CACHE_DIR, "aiff")
+FX_DIR = os.path.join(CACHE_DIR, "coverfx")
+DAV_DIR = os.path.join(DATA_DIR, "dav_cache")
+DSD_DIR = os.path.join(DATA_DIR, "dsd_cache")
+
+
+def _fmt_sizes(path: str) -> Tuple[int, int]:
+    """返回单个文件或目录的 (bytes, fileCount)，不跟随符号链接。"""
+    try:
+        if os.path.isfile(path) or os.path.islink(path):
+            return (os.path.getsize(path) if os.path.isfile(path) else 0), 1
+        if not os.path.isdir(path):
+            return 0, 0
+        total = 0
+        files = 0
+        for root, dirs, names in os.walk(path):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in names:
+                fp = os.path.join(root, name)
+                try:
+                    if os.path.isfile(fp) and not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                        files += 1
+                except OSError:
+                    pass
+        return total, files
+    except OSError:
+        return 0, 0
+
+
+def _db_files_bytes(path: str) -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        fp = path + suffix
+        try:
+            if os.path.isfile(fp):
+                total += os.path.getsize(fp)
+        except OSError:
+            pass
+    return total
+
+
+def _conn(path: str) -> sqlite3.Connection:
+    c = sqlite3.connect(path, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _table_info(db_path: str) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    if not os.path.isfile(db_path):
+        return out
+    try:
+        c = _conn(db_path)
+        try:
+            names = [r[0] for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            dbstat: Dict[str, int] = {}
+            try:
+                for name, sz in c.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"):
+                    dbstat[str(name)] = int(sz or 0)
+            except Exception:
+                dbstat = {}
+            for name in names:
+                try:
+                    rows = int(c.execute('SELECT COUNT(*) FROM "%s"' % name.replace('"', '""')).fetchone()[0])
+                except Exception:
+                    rows = 0
+                out[name] = {"rows": rows, "bytes": dbstat.get(name)}
+        finally:
+            c.close()
+    except Exception:
+        return out
+    return out
+
+
+def _model_rows() -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not os.path.isfile(PREF_DB):
+        return out
+    try:
+        from .preference import preference
+        active = preference.active_model()
+        active_id = int(active["id"]) if active else 0
+    except Exception:
+        active_id = 0
+    try:
+        c = _conn(PREF_DB)
+        try:
+            rows = c.execute(
+                "SELECT id,version,encoder,created_at,"
+                "LENGTH(weights)+LENGTH(meta)+LENGTH(COALESCE(summary_text,'')) AS bytes "
+                "FROM models ORDER BY id DESC").fetchall()
+            for r in rows:
+                out.append({
+                    "id": int(r["id"]), "version": r["version"] or "",
+                    "encoder": r["encoder"] or "", "createdAt": float(r["created_at"] or 0),
+                    "bytes": int(r["bytes"] or 0), "active": int(r["id"]) == active_id,
+                })
+        finally:
+            c.close()
+    except Exception:
+        pass
+    return out
+
+
+def _rm_contents(path: str) -> Tuple[int, int]:
+    before_b, before_n = _fmt_sizes(path)
+    if not os.path.isdir(path):
+        return 0, 0
+    for name in os.listdir(path):
+        fp = os.path.join(path, name)
+        try:
+            if os.path.isdir(fp) and not os.path.islink(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+            else:
+                os.remove(fp)
+        except OSError:
+            pass
+    after_b, _ = _fmt_sizes(path)
+    return max(0, before_b - after_b), before_n
+
+
+def _vacuum_db(db_path: str) -> Tuple[bool, int, str]:
+    if not os.path.isfile(db_path):
+        return True, 0, ""
+    before = _db_files_bytes(db_path)
+    try:
+        c = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+        try:
+            c.execute("PRAGMA busy_timeout=30000")
+            c.execute("VACUUM")
+            try:
+                c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        finally:
+            c.close()
+        after = _db_files_bytes(db_path)
+        return True, max(0, before - after), ""
+    except Exception as e:
+        return False, 0, str(e)[:200]
+
+
+def _table_bytes_known(name: str, tables: Dict[str, Dict[str, Any]], db_total: int) -> int:
+    t = tables.get(name) or {}
+    return int(t.get("bytes") or 0)
+
+
+def overview() -> Dict[str, Any]:
+    total_bytes, total_files = _fmt_sizes(DATA_DIR)
+    lib_tables = _table_info(LIB_DB)
+    pref_tables = _table_info(PREF_DB)
+    models = _model_rows()
+    lib_bytes = _db_files_bytes(LIB_DB)
+    pref_bytes = _db_files_bytes(PREF_DB)
+
+    def _cache_entry(cid, title, desc, rel, full, action, note):
+        b, n = _fmt_sizes(full)
+        return {"id": cid, "title": title, "desc": desc, "path": rel,
+                "bytes": b, "files": n, "deletable": True, "action": action, "note": note}
+
+    caches = [
+        _cache_entry("cache_covers", "封面缓存", "缩略图与专辑封面提取缓存",
+                     "cache/covers", COVER_CACHE_DIR, "cache_covers", "清理后首次浏览会重新提取封面"),
+        _cache_entry("cache_wave", "波形缓存", "整曲峰值包络缓存，用于进度波形与落幕计划",
+                     "cache/wave", WAVE_CACHE_DIR, "cache_wave", "清理后首次播放会重新解码采样"),
+        _cache_entry("cache_coverfx", "封面动效缓存", "主体/背景分层资产与动效数据库记录",
+                     "cache/coverfx", FX_DIR, "cache_coverfx", "清理后不会丢失收藏/打星，下次播放会按需重新计算"),
+        _cache_entry("cache_aiff", "AIF 中间格式缓存", "DSD/高码率音频转换后的 WAV 中间态",
+                     "cache/aiff", AIFF_DIR, "cache_aiff", "播放 DSD/AIF 时按需重新生成"),
+        _cache_entry("dav_cache", "WebDAV 临时缓存", "远程音频/封面临时下载文件",
+                     "dav_cache", DAV_DIR, "dav_cache", "清理后远程文件再次访问时重新下载"),
+        _cache_entry("dsd_cache", "DSD 解码缓存", "DSD 音频临时解码中间文件",
+                     "dsd_cache", DSD_DIR, "dsd_cache", "清理后再次播放 DSD 时重新解码"),
+        _cache_entry("log", "运行日志", "ac2.log 运行与排查日志",
+                     "ac2.log", LOG_FILE, "log", "清空日志；不影响曲库与偏好数据"),
+        _cache_entry("update_cache", "更新检查缓存", "最近一次版本检查结果",
+                     "ac2_update_cache.json", UPDATE_CACHE, "update_cache", "下次检查更新会重新获取"),
+    ]
+
+    model_bytes = sum(int(m.get("bytes") or 0) for m in models)
+    pref_rows = {
+        "feedback_events": {"title": "星级评价记录", "rows": int((pref_tables.get("feedback_events") or {}).get("rows") or 0),
+                            "bytes": _table_bytes_known("feedback_events", pref_tables, pref_bytes),
+                            "protected": True, "note": "训练标签，不提供直接删除"},
+        "dislike_archive": {"title": "不喜欢永久封存", "rows": int((pref_tables.get("dislike_archive") or {}).get("rows") or 0),
+                            "bytes": _table_bytes_known("dislike_archive", pref_tables, pref_bytes),
+                            "protected": True, "note": "按你的要求永久保留，不提供删除"},
+        "embeddings": {"title": "声学 embedding", "rows": int((pref_tables.get("embeddings") or {}).get("rows") or 0),
+                       "bytes": _table_bytes_known("embeddings", pref_tables, pref_bytes),
+                       "protected": False, "deletable": True, "action": "pref_embeddings", "note": "清理后训练/分析时按需重新提取"},
+        "semantic_embeddings": {"title": "YAMNet 语义画像", "rows": int((pref_tables.get("semantic_embeddings") or {}).get("rows") or 0),
+                                "bytes": _table_bytes_known("semantic_embeddings", pref_tables, pref_bytes),
+                                "protected": False, "deletable": True, "action": "pref_semantic", "note": "清理后首次训练/分析会重新跑 YAMNet"},
+        "models": {"title": "偏好模型", "rows": len(models), "bytes": model_bytes,
+                   "protected": False, "models": models, "note": "可删除旧版本或指定模型；删除当前模型后需重新训练"},
+        "analysis_cache": {"title": "文件夹分析缓存", "rows": int((pref_tables.get("analysis_cache") or {}).get("rows") or 0),
+                           "bytes": _table_bytes_known("analysis_cache", pref_tables, pref_bytes),
+                           "protected": False, "deletable": True, "action": "pref_analysis_cache", "note": "清理后再次打开分析会重新计算"},
+    }
+
+    databases = [
+        {"id": "library", "title": "曲库索引数据库", "file": "ac2_library.db", "bytes": lib_bytes,
+         "tables": [
+             {"id": "tracks", "title": "曲库索引曲目", "rows": int((lib_tables.get("tracks") or {}).get("rows") or 0),
+              "bytes": _table_bytes_known("tracks", lib_tables, lib_bytes),
+              "deletable": True, "action": "library_tracks", "note": "只清空曲库索引；不会删除音乐文件或目录配置，可重新扫描"},
+             {"id": "cover_fx", "title": "封面动效数据库记录", "rows": int((lib_tables.get("cover_fx") or {}).get("rows") or 0),
+              "bytes": _table_bytes_known("cover_fx", lib_tables, lib_bytes),
+              "deletable": False, "note": "随“封面动效缓存”一起清理"},
+             {"id": "cover_fx_skip", "title": "无需动效的专辑标记", "rows": int((lib_tables.get("cover_fx_skip") or {}).get("rows") or 0),
+              "bytes": _table_bytes_known("cover_fx_skip", lib_tables, lib_bytes),
+              "deletable": False, "note": "保留用户标记；随封面动效全部清理"},
+         ]},
+        {"id": "preference", "title": "个人喜好数据库", "file": "ac2_preference.db", "bytes": pref_bytes,
+         "tables": [dict({"id": k}, **v) for k, v in pref_rows.items()]},
+    ]
+
+    # 根级饼/条图分类：缓存 + 两个数据库 + 日志 + 其他（配置/任务/预设）
+    chart = [{"id": c["id"], "label": c["title"], "bytes": c["bytes"]} for c in caches
+             if c["bytes"] > 0]
+    chart.append({"id": "db_library", "label": "曲库数据库", "bytes": lib_bytes})
+    chart.append({"id": "db_preference", "label": "喜好数据库", "bytes": pref_bytes})
+    other = max(0, total_bytes - sum(x["bytes"] for x in chart))
+    if other > 0:
+        chart.append({"id": "other", "label": "其他配置/预设", "bytes": other})
+    disk_total = disk_free = 0
+    try:
+        du = shutil.disk_usage(DATA_DIR)
+        disk_total, disk_free = int(du.total), int(du.free)
+    except Exception:
+        pass
+    return {
+        "ok": True, "dataDir": DATA_DIR, "totalBytes": total_bytes, "totalFiles": total_files,
+        "diskTotal": disk_total, "diskFree": disk_free,
+        "chart": chart, "caches": caches, "databases": databases,
+        "models": models, "modelBytes": model_bytes,
+        "prefDbBytes": pref_bytes, "libDbBytes": lib_bytes,
+        "protectedNotes": [
+            "不喜欢永久封存记录永不提供删除入口；",
+            "星级评价是训练标签，只展示占用，不提供直接清空；",
+            "空间统计不包含音乐文件本身。",
+        ],
+    }
+
+
+def _active_model_id() -> int:
+    try:
+        from .preference import preference
+        m = preference.active_model()
+        return int(m["id"]) if m else 0
+    except Exception:
+        return 0
+
+
+def _training_running() -> bool:
+    try:
+        from .preference import preference
+        return bool(preference.training_state().get("running"))
+    except Exception:
+        return False
+
+
+def _library_scanning() -> bool:
+    try:
+        from .library import library
+        return bool(library.state().get("scanning"))
+    except Exception:
+        return False
+
+
+def clean(action: str, model_id: int = 0) -> Dict[str, Any]:
+    action = str(action or "").strip()
+    freed = 0
+    msg = ""
+    auto_vacuum = False
+    before_total, _ = _fmt_sizes(DATA_DIR)
+
+    cache_actions = {
+        "cache_covers": COVER_CACHE_DIR, "cache_wave": WAVE_CACHE_DIR,
+        "cache_aiff": AIFF_DIR, "dav_cache": DAV_DIR, "dsd_cache": DSD_DIR,
+    }
+    if action in cache_actions:
+        freed, n = _rm_contents(cache_actions[action])
+        msg = "已清理 %d 个缓存文件" % n
+    elif action == "cache_coverfx":
+        try:
+            from . import coverfx
+            res = coverfx.clear("all")
+            freed = int(res.get("removed") or 0)
+            freed = max(freed, 0)
+            # 用清理前后差值统计真实释放（DB 行在压缩后回收）
+            auto_vacuum = True
+            msg = "已清理封面动效缓存"
+        except Exception as e:
+            return {"ok": False, "error": "清理封面动效缓存失败：%s" % str(e)[:160]}
+    elif action == "log":
+        try:
+            before = _fmt_sizes(LOG_FILE)[0]
+            with open(LOG_FILE, "w", encoding="utf-8") as f:
+                f.write("")
+            freed = before
+            msg = "已清空运行日志"
+        except Exception as e:
+            return {"ok": False, "error": "清空日志失败：%s" % str(e)[:160]}
+    elif action == "update_cache":
+        try:
+            if os.path.isfile(UPDATE_CACHE):
+                freed = os.path.getsize(UPDATE_CACHE)
+                os.remove(UPDATE_CACHE)
+            msg = "已删除更新检查缓存"
+        except Exception as e:
+            return {"ok": False, "error": "删除更新缓存失败：%s" % str(e)[:160]}
+    elif action == "library_tracks":
+        if _library_scanning():
+            return {"ok": False, "error": "曲库正在扫描，请稍后再清理曲库索引"}
+        if not os.path.isfile(LIB_DB):
+            msg = "曲库数据库尚不存在"
+        else:
+            try:
+                c = _conn(LIB_DB)
+                try:
+                    c.execute("DELETE FROM tracks")
+                    c.commit()
+                finally:
+                    c.close()
+                ok, freed, err = _vacuum_db(LIB_DB)
+                if not ok:
+                    return {"ok": False, "error": "清空曲库索引后压缩失败：%s" % err}
+                msg = "已清空曲库索引，保留曲库目录配置，可重新扫描"
+            except Exception as e:
+                return {"ok": False, "error": "清理曲库索引失败：%s" % str(e)[:160]}
+    elif action in ("pref_embeddings", "pref_semantic", "pref_analysis_cache",
+                    "pref_models_old", "pref_models_all", "pref_model"):
+        if _training_running():
+            return {"ok": False, "error": "模型正在训练，请等待训练结束后再清理偏好数据"}
+        if not os.path.isfile(PREF_DB):
+            msg = "个人喜好数据库尚不存在"
+        else:
+            try:
+                from .preference import preference
+                with preference._lock:
+                    c = _conn(PREF_DB)
+                    try:
+                        if action == "pref_embeddings":
+                            c.execute("DELETE FROM embeddings")
+                            c.commit(); msg = "已清空声学 embedding；下次训练/分析会按需重算"
+                        elif action == "pref_semantic":
+                            c.execute("DELETE FROM semantic_embeddings")
+                            c.commit(); msg = "已清空 YAMNet 语义画像；下次训练/分析会重新提取"
+                        elif action == "pref_analysis_cache":
+                            c.execute("DELETE FROM analysis_cache")
+                            c.commit(); msg = "已清空文件夹分析缓存"
+                        elif action == "pref_models_old":
+                            aid = _active_model_id()
+                            if aid:
+                                c.execute("DELETE FROM models WHERE id<>?", (aid,))
+                                c.execute("DELETE FROM analysis_cache WHERE model_id<>?", (aid,))
+                            else:
+                                c.execute("DELETE FROM models")
+                                c.execute("DELETE FROM analysis_cache")
+                            c.commit(); msg = "已删除除当前模型外的旧模型版本"
+                        elif action == "pref_models_all":
+                            c.execute("DELETE FROM models")
+                            c.execute("DELETE FROM analysis_cache")
+                            c.commit(); msg = "已删除全部偏好模型与分析缓存；需要重新训练"
+                        elif action == "pref_model":
+                            mid = int(model_id or 0)
+                            aid = _active_model_id()
+                            row = c.execute("SELECT id FROM models WHERE id=?", (mid,)).fetchone()
+                            if not row:
+                                return {"ok": False, "error": "模型版本不存在"}
+                            c.execute("DELETE FROM models WHERE id=?", (mid,))
+                            c.execute("DELETE FROM analysis_cache WHERE model_id=?", (mid,))
+                            if mid == aid:
+                                nxt = c.execute(
+                                    "SELECT id FROM models ORDER BY id DESC LIMIT 1").fetchone()
+                                if nxt:
+                                    c.execute(
+                                        "INSERT INTO pref_meta(key,value) VALUES(?,?) "
+                                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                        ("active_model_id", json.dumps(int(nxt["id"]))),
+                                    )
+                                else:
+                                    c.execute("DELETE FROM pref_meta WHERE key='active_model_id'")
+                            c.commit(); msg = "已删除模型 #%d" % mid
+                    finally:
+                        c.close()
+                ok, freed, err = _vacuum_db(PREF_DB)
+                if not ok:
+                    return {"ok": False, "error": "清理完成但压缩数据库失败：%s" % err}
+            except Exception as e:
+                return {"ok": False, "error": "清理偏好数据失败：%s" % str(e)[:160]}
+    else:
+        return {"ok": False, "error": "不支持的空间清理操作"}
+
+    if action == "cache_coverfx" or auto_vacuum:
+        ok, vf, _ = _vacuum_db(LIB_DB)
+        freed += vf
+    after_total, _ = _fmt_sizes(DATA_DIR)
+    actual_freed = max(0, before_total - after_total)
+    return {"ok": True, "action": action, "message": msg,
+            "freedBytes": actual_freed, "estimatedBytes": freed,
+            "overview": overview()}
+
+
+def vacuum_db(which: str = "all") -> Dict[str, Any]:
+    which = (which or "all").lower()
+    targets = []
+    if which in ("library", "all"):
+        targets.append(("library", LIB_DB))
+    if which in ("preference", "all"):
+        targets.append(("preference", PREF_DB))
+    if not targets:
+        return {"ok": False, "error": "未知数据库"}
+    if which in ("library", "all") and _library_scanning():
+        return {"ok": False, "error": "曲库正在扫描，暂不能压缩曲库数据库"}
+    if which in ("preference", "all") and _training_running():
+        return {"ok": False, "error": "模型正在训练，暂不能压缩偏好数据库"}
+    total_freed = 0
+    for name, path in targets:
+        ok, freed, err = _vacuum_db(path)
+        if not ok:
+            return {"ok": False, "error": "%s 压缩失败：%s" % (name, err)}
+        total_freed += freed
+    return {"ok": True, "message": "数据库已压缩", "freedBytes": total_freed, "overview": overview()}
