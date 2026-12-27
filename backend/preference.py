@@ -268,6 +268,144 @@ def stable_fingerprint(path: str) -> str:
     return h.hexdigest()
 
 
+def _style_tags(profile: Optional[Dict[str, Any]], semantic_profile: Optional[Dict[str, Any]],
+                limit: int = 6) -> List[str]:
+    """把音乐语义概念与声学质感归纳成普通用户看得懂的自然语言风格标签。
+
+    不使用 BPM 等没有情感含义的数字；优先预训练 YAMNet 概念（乐器/曲风/人声），
+    再用声学特征补充质感、动态、节奏疏密和调性色彩。
+    """
+    tags: List[str] = []
+
+    def add(label: Any) -> None:
+        t = str(label or "").strip()
+        if t and t not in tags and len(tags) < limit:
+            tags.append(t)
+
+    # 1) 预训练音乐语义概念（按 Music 主类概率归一化后的相对占比）
+    rel: List[float] = []
+    try:
+        if semantic_profile:
+            rel = list(semantic_lib.concepts_from_profile(semantic_profile, relative=True))
+            concepts = list(getattr(semantic_lib, "CONCEPTS", []) or [])
+            pairs = sorted(
+                [(float(rel[i]) if i < len(rel) else 0.0, concepts[i].get("label"))
+                 for i in range(min(len(rel), len(concepts)))],
+                key=lambda x: x[0], reverse=True,
+            )
+            for score, label in pairs:
+                if score >= 0.02:
+                    add(label)
+                if len(tags) >= 3:
+                    break
+            if not tags and pairs and pairs[0][0] > 0.001:
+                add(pairs[0][1])
+    except Exception:
+        pass
+
+    # 2) 声学质感/动态/节奏/调性色彩（全部为自然语言，不输出 BPM）
+    p = profile or {}
+    def fv(key: str, default: float = 0.0) -> float:
+        try:
+            v = p.get(key, default)
+            return float(default if v is None else v)
+        except Exception:
+            return float(default)
+    energy = fv("energy")
+    bass = fv("bass")
+    brightness = fv("brightness")
+    dynamics = fv("dynamics")
+    rhythm = fv("rhythm")
+    flatness = fv("flatness", 0.45)
+    harmonicity = 1.0 - flatness
+    percussive = fv("percussive")
+    speech_mod = fv("speech_mod")
+    key_strength = fv("key_strength")
+    mode_major = fv("mode_major", 0.5)
+
+    if bass >= 0.40:
+        add("低频厚重")
+    elif bass <= 0.18 and p:
+        add("低频轻盈")
+    if brightness >= 0.30:
+        add("音色明亮")
+    elif brightness <= 0.10 and p:
+        add("音色偏暗柔和")
+    if dynamics >= 0.38:
+        add("动态起伏明显")
+    elif dynamics <= 0.12 and p:
+        add("动态平缓")
+    if rhythm >= 0.55:
+        add("节奏密集")
+    elif rhythm <= 0.18 and p:
+        add("节奏舒缓")
+    if flatness >= 0.55:
+        add("质感粗粝")
+    elif harmonicity >= 0.72 and p:
+        add("质感平滑")
+    if percussive >= 0.42:
+        add("打击感突出")
+    if speech_mod >= 0.32:
+        add("口语化律动")
+    if energy >= 0.48:
+        add("能量充沛")
+    elif energy <= 0.16 and p:
+        add("能量克制")
+    if key_strength >= 0.52:
+        add("调性清晰")
+    elif key_strength and key_strength <= 0.24:
+        add("调性游离")
+    if key_strength >= 0.30:
+        if mode_major >= 0.62:
+            add("偏大调色彩")
+        elif mode_major <= 0.38:
+            add("偏小调色彩")
+
+    # 3) 人声/器乐倾向（能直接回应用户喜欢的“管弦/纯音乐”或排斥的“说唱/人声”）
+    try:
+        concepts = list(getattr(semantic_lib, "CONCEPTS", []) or [])
+        idx = {str(c.get("key")): i for i, c in enumerate(concepts)}
+        vocal_keys = ("singing", "choir", "rapping", "speech")
+        vocal = sum(float(rel[idx[k]]) if k in idx and idx[k] < len(rel) else 0.0 for k in vocal_keys)
+        if rel:
+            if vocal >= 0.03:
+                add("有人声倾向")
+            else:
+                add("器乐/纯音乐倾向")
+    except Exception:
+        pass
+
+    if not tags:
+        add("器乐质感")
+    return tags[:max(1, int(limit))]
+
+
+def _row_style_tags(row: Dict[str, Any]) -> List[str]:
+    """读取已保存的风格标签；旧缓存没有 styleTags 时回退到 topConcepts 的标签。"""
+    tags = row.get("styleTags")
+    if isinstance(tags, list):
+        out = [str(x).strip() for x in tags if str(x or "").strip()]
+        if out:
+            return out
+    out = []
+    for c in row.get("topConcepts") or []:
+        if isinstance(c, dict):
+            label = str(c.get("label") or "").strip()
+            if label and label not in out:
+                out.append(label)
+    return out[:6]
+
+
+def _tag_counts_for_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    counts: Dict[str, int] = {}
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("pending"):
+            continue
+        for tag in _row_style_tags(row):
+            counts[tag] = counts.get(tag, 0) + 1
+    return [{"tag": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
 def _track_snapshot(path: str) -> Dict[str, Any]:
     name = os.path.basename(path)
     out = {
@@ -2622,6 +2760,11 @@ class PreferenceStore:
             "error": "", "startedAt": time.time(), "finishedAt": 0,
             "items": [], "errors": 0,
         }
+        # 仅用于运行中把尚未处理的曲目补成「不确定（待分析）」，不写入缓存结果。
+        try:
+            job["_files"] = list(files)
+        except Exception:
+            job["_files"] = []
         with self._lock:
             self._jobs[job_id] = job
             # 只保留最近 12 个任务，避免内存无限增长
@@ -2695,6 +2838,7 @@ class PreferenceStore:
                         "confidence": round(max(lp, dp) * 100.0, 1),
                         "bucket": bucket,
                         "topConcepts": semantic_lib.top_concepts(sem, 3),
+                        "styleTags": _style_tags(prof, sem, 6),
                     })
                     job["items"].append(row)
                 except Exception as e:
@@ -2736,6 +2880,12 @@ class PreferenceStore:
         disliked = sorted([x for x in items if x.get("bucket") == "disliked"],
                           key=lambda x: x.get("dislikeScore", 0), reverse=True)
         uncertain = [x for x in items if x.get("bucket") == "uncertain"]
+        for row in liked + disliked + uncertain:
+            try:
+                if not row.get("styleTags"):
+                    row["styleTags"] = _row_style_tags(row)
+            except Exception:
+                pass
         return {
             "ok": True, "job": job["job"], "status": job["status"],
             "running": job["status"] == "running",
@@ -2746,6 +2896,7 @@ class PreferenceStore:
             "liked": liked, "disliked": disliked, "uncertain": uncertain,
             "counts": {"liked": len(liked), "disliked": len(disliked),
                        "uncertain": len(uncertain), "total": job["total"]},
+            "tagCounts": _tag_counts_for_rows(liked + disliked + uncertain),
         }
 
     def analysis_state(self, job_id: str) -> Dict[str, Any]:
@@ -2753,7 +2904,18 @@ class PreferenceStore:
             job = self._jobs.get(job_id)
         if not job:
             return {"ok": False, "error": "分析任务不存在或已过期"}
-        return self._analysis_payload(job)
+        payload = self._analysis_payload(job)
+        if job.get("status") == "running":
+            try:
+                payload = self._merge_pending_analysis(payload, job.get("_files") or [])
+                payload["running"] = True
+                payload["status"] = "running"
+                payload["done"] = int(job.get("done") or 0)
+                payload["total"] = int(job.get("total") or 0)
+                payload["current"] = job.get("current") or ""
+            except Exception:
+                pass
+        return payload
 
     def analysis_folders(self) -> Dict[str, Any]:
         """返回已分析过的文件夹结构树（按目录层级组织，最新结果在前，不触发计算）。"""
@@ -2834,14 +2996,104 @@ class PreferenceStore:
         return {"ok": True, "count": len(folders), "folders": folders, "tree": tree,
                 "activeModelId": active_id}
 
+    def _pending_track_row(self, path: str) -> Dict[str, Any]:
+        """未分析曲目的占位行：只读文件名，不探测音频，统一归入不确定。"""
+        name = os.path.basename(path)
+        stem, ext = os.path.splitext(name)
+        return {
+            "path": local_uri(path), "name": name, "title": stem,
+            "artist": "", "album": "", "format": ext.lower().lstrip("."),
+            "folder": os.path.basename(os.path.dirname(path)),
+            "hasCover": False, "indexed": False,
+            "bucket": "uncertain", "pending": True, "analyzed": False,
+            "likeScore": None, "dislikeScore": None, "predictedRating": None,
+            "confidence": None, "topConcepts": [], "styleTags": [],
+        }
+
+    def _pending_analysis_state(self, directory: str, include_subdirs: bool,
+                               files: List[str]) -> Dict[str, Any]:
+        pending = [self._pending_track_row(f) for f in files]
+        return {
+            "ok": True, "job": "", "status": "pending", "running": False,
+            "dir": local_uri(directory), "includeSubdirs": bool(include_subdirs),
+            "modelVersion": "", "modelId": 0, "done": 0, "total": len(files),
+            "current": "", "error": "", "errors": 0,
+            "liked": [], "disliked": [], "uncertain": pending,
+            "counts": {"liked": 0, "disliked": 0, "uncertain": len(pending),
+                       "pending": len(pending), "analyzed": 0, "total": len(files)},
+            "pendingCount": len(pending), "pendingOnly": bool(pending),
+            "cached": False, "stale": False, "hasResult": False, "updatedAt": 0,
+            "tagCounts": [],
+        }
+
+    def _merge_pending_analysis(self, data: Dict[str, Any], files: List[str]) -> Dict[str, Any]:
+        """把缓存结果与当前目录实际音频文件对齐：未分析/新增文件统一放入不确定并计数。"""
+        if not isinstance(data, dict):
+            data = {}
+        current = [f for f in files if f]
+        cur_set = set()
+        for f in current:
+            nf = _norm_local_file(f)
+            if nf:
+                cur_set.add(nf)
+        seen = set()
+        buckets: Dict[str, List[Dict[str, Any]]] = {"liked": [], "disliked": [], "uncertain": []}
+        for b in ("liked", "disliked", "uncertain"):
+            for x in data.get(b) or []:
+                if not isinstance(x, dict):
+                    continue
+                np = _norm_local_file(x.get("path") or "")
+                if not np or np in seen:
+                    continue
+                # 已删除/已移走的曲目不再占用当前文件夹视图
+                if np not in cur_set:
+                    continue
+                seen.add(np)
+                row = dict(x)
+                row["pending"] = False
+                row["analyzed"] = True
+                row["styleTags"] = _row_style_tags(row)
+                buckets[b].append(row)
+        pending_rows = []
+        for f in current:
+            nf = _norm_local_file(f)
+            if nf and nf not in seen:
+                pending_rows.append(self._pending_track_row(f))
+        buckets["uncertain"] = buckets["uncertain"] + pending_rows
+        out = dict(data)
+        out["liked"] = buckets["liked"]
+        out["disliked"] = buckets["disliked"]
+        out["uncertain"] = buckets["uncertain"]
+        out["pendingCount"] = len(pending_rows)
+        out["pendingOnly"] = (not seen) and bool(pending_rows)
+        out["hasResult"] = bool(seen)
+        out["counts"] = {
+            "liked": len(buckets["liked"]), "disliked": len(buckets["disliked"]),
+            "uncertain": len(buckets["uncertain"]), "pending": len(pending_rows),
+            "analyzed": len(seen), "total": len(current),
+        }
+        out["total"] = len(current)
+        out["tagCounts"] = _tag_counts_for_rows(buckets["liked"] + buckets["disliked"] + buckets["uncertain"])
+        return out
+
     def cached_analysis(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
-        """读取某目录的分析结果；优先当前模型，没有则回退到该目录最近一次历史结果并标记 stale。"""
+        """读取某目录的分析结果；优先当前模型，没有则回退到该目录最近一次历史结果并标记 stale。
+
+        始终结合当前目录的实际音频文件返回：未分析过/新增的曲目统一放入 uncertain 并标记
+        pending=True，counts.pending 给出待分析数量；没有任何缓存时 hit=False 但仍返回
+        state（全部为待分析的不确定项），供文件管理直接切换分析视图。
+        """
         p = _norm_local_dir(directory)
-        if not p:
+        if not p or not os.path.isdir(p) or not _allowed_local_path(p):
             return {"ok": True, "hit": False}
+        include = bool(include_subdirs)
+        try:
+            files = self._collect_folder(p, include)
+        except Exception:
+            files = []
         active = self.active_model()
         active_id = int(active["id"]) if active else 0
-        key = _analysis_cache_key(local_uri(p), bool(include_subdirs), active_id) if active_id else ""
+        key = _analysis_cache_key(local_uri(p), include, active_id) if active_id else ""
         try:
             with _conn() as c:
                 row = None
@@ -2854,15 +3106,16 @@ class PreferenceStore:
                     row = c.execute(
                         "SELECT result, updated_at, model_id FROM analysis_cache WHERE dir=? AND include_subdirs=? "
                         "ORDER BY updated_at DESC LIMIT 1",
-                        (p, 1 if include_subdirs else 0),
+                        (p, 1 if include else 0),
                     ).fetchone()
             if not row:
-                return {"ok": True, "hit": False}
+                return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
             data = json.loads(row["result"] or "{}")
             if not isinstance(data, dict):
-                return {"ok": True, "hit": False}
+                return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
             mid = int(row["model_id"] or 0)
             stale = bool(not active_id or mid != active_id)
+            data = self._merge_pending_analysis(data, files)
             data["ok"] = True
             data["cached"] = True
             data["stale"] = stale
@@ -2873,7 +3126,7 @@ class PreferenceStore:
             return {"ok": True, "hit": True, "state": data}
         except Exception as e:
             _log("cached analysis read failed: %s" % e)
-            return {"ok": True, "hit": False}
+            return {"ok": True, "hit": False, "state": self._pending_analysis_state(p, include, files)}
 
 def _analysis_cache_key(directory: str, include_subdirs: bool, model_id: int) -> str:
     return hashlib.sha1((

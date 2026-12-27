@@ -26,6 +26,17 @@ const PrefUI = (() => {
   let offlinePollTimer = 0;
   let offlinePanelOpen = false;
   let historyPanelOpen = false;
+  // 文件管理内嵌的当前文件夹喜好视图
+  let bprefActive = false;
+  let bprefDir = '';
+  let bprefInclude = true;
+  let bprefJob = '';
+  let bprefJobDir = '';
+  let bprefJobInclude = true;
+  let bprefTimer = 0;
+  let bprefSeq = 0;
+  let bprefTag = '';
+  let bprefLast = null;
   const LAST_ANALYSIS_KEY = 'ac3_pref_analysis_last';
 
   function labelOf(path) {
@@ -407,6 +418,22 @@ const PrefUI = (() => {
     if (analysisTimer) { clearTimeout(analysisTimer); analysisTimer = 0; }
   }
 
+  function rowTags(t) {
+    if (!t) return [];
+    const raw = Array.isArray(t.styleTags) ? t.styleTags : [];
+    const out = [];
+    for (const x of raw) {
+      const s = String(x || '').trim();
+      if (s && out.indexOf(s) < 0) out.push(s);
+    }
+    if (out.length) return out;
+    for (const c of (t.topConcepts || [])) {
+      const lab = String((c && c.label) || c || '').trim();
+      if (lab && out.indexOf(lab) < 0) out.push(lab);
+    }
+    return out.slice(0, 6);
+  }
+
   function resultRowHtml(t, bucket) {
     const p = t.path || '';
     const title = t.title || t.name || Utils.basename(p);
@@ -416,21 +443,29 @@ const PrefUI = (() => {
     if (artist) metaParts.push('<span class="lib-row-artist">' + esc(artist) + '</span>');
     if (album) metaParts.push('<span class="lib-row-album">' + esc(album) + '</span>');
     if (!metaParts.length && t.folder) metaParts.push('<span class="lib-row-folder">' + esc(t.folder) + '</span>');
+    const isPending = !!t.pending;
     const side = [];
-    if (bucket === 'liked') side.push('匹配 ' + Math.round(Number(t.likeScore) || 0));
+    if (isPending) side.push('待分析');
+    else if (bucket === 'liked') side.push('匹配 ' + Math.round(Number(t.likeScore) || 0));
     else if (bucket === 'disliked') side.push('排斥 ' + Math.round(Number(t.dislikeScore) || 0));
     else side.push('待定');
     const fmt = String(t.format || '').trim();
     if (fmt) side.push(fmt.toUpperCase());
+    const tags = isPending ? [] : rowTags(t);
     const icon = t.hasCover
       ? '<span class="lib-row-ico thumb"><img class="lib-thumb" data-thumb="' +
         esc(Api.thumbUrl(p, 48)) + '" alt="" onerror="ThumbMgr.onError(this)"></span>'
-      : '<span class="lib-row-ico">' + (bucket === 'liked' ? '♪' : (bucket === 'disliked' ? '×' : '·')) + '</span>';
+      : '<span class="lib-row-ico">' + (isPending ? '…' : (bucket === 'liked' ? '♪' : (bucket === 'disliked' ? '×' : '·'))) + '</span>';
+    const tagsHtml = tags.length
+      ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
+      : '';
     return '<div class="lib-row pref-result-row' + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
-      '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p)) + '">' +
+      (isPending ? ' pref-row-pending' : '') +
+      '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
       icon +
       '<span class="lib-row-main"><span class="lib-row-title">' + esc(title) + '</span>' +
       (metaParts.length ? '<span class="lib-row-meta">' + metaParts.join('') + '</span>' : '') +
+      tagsHtml +
       '</span>' +
       '<span class="lib-row-side"><b>' + esc(side[0]) + '</b>' +
       esc(side.slice(1).join(' · ')) + '</span></div>';
@@ -460,6 +495,8 @@ const PrefUI = (() => {
         ' · 已分析 ' + (data.done || 0) + '/' + (data.total || 0) + ' 首' +
         ((data.errors || 0) ? (' · 跳过 ' + data.errors + ' 首') : '');
     }
+    const counts0 = data.counts || {};
+    const pendingHint = Number(counts0.pending != null ? counts0.pending : (data.pendingCount || 0)) || 0;
     if (prog) {
       if (data.running) {
         prog.textContent = '正在分析' + (data.current ? '：' + data.current : '…');
@@ -469,10 +506,12 @@ const PrefUI = (() => {
         prog.classList.remove('hidden');
       } else if (data.cached && data.stale) {
         prog.textContent = '已恢复上次分析结果（由旧模型 ' + (data.modelVersion || '') +
-          ' 生成，可能已过期）；点右上角「刷新」可用当前模型重新分析。';
+          ' 生成，可能已过期）' + (pendingHint > 0 ? '；还有 ' + pendingHint + ' 首未分析，已放入「不确定（待分析）」' : '') +
+          '；点右上角「刷新」可用当前模型重新分析。';
         prog.classList.remove('hidden');
       } else if (data.cached) {
-        prog.textContent = '已恢复上次分析结果；点右上角「刷新」可重新分析。';
+        prog.textContent = '已恢复上次分析结果' + (pendingHint > 0 ? '；还有 ' + pendingHint + ' 首未分析，已放入「不确定（待分析）」' : '') +
+          '；点右上角「刷新」可重新分析。';
         prog.classList.remove('hidden');
       } else {
         prog.textContent = data.total ? '分析完成，可点击曲目直接播放；窗口可拖动/缩放，不影响其他操作。' : '这个文件夹里没有可分析的音频。';
@@ -485,7 +524,8 @@ const PrefUI = (() => {
     const uc = document.getElementById('pref-uncertain-count');
     if (lc) lc.textContent = (counts.liked || 0) + ' 首';
     if (dc) dc.textContent = (counts.disliked || 0) + ' 首';
-    if (uc) uc.textContent = (counts.uncertain || 0) + ' 首';
+    if (uc) uc.textContent = (counts.uncertain || 0) + ' 首' +
+      (pendingHint > 0 ? '（待分析 ' + pendingHint + ' 首）' : '');
     const running = !!data.running;
     renderResultList(document.getElementById('pref-liked-list'), data.liked || [], 'liked',
       running ? '正在分析中…' : (data.total ? '暂时没有明显可能喜欢的曲目' : '目录里没有音频'));
@@ -657,6 +697,317 @@ const PrefUI = (() => {
       }
     };
     tick();
+  }
+
+  /* ---------- 文件管理内嵌：当前文件夹在「正常浏览」与「喜好分析视图」间切换 ---------- */
+  function bprefStopPoll() {
+    if (bprefTimer) { clearTimeout(bprefTimer); bprefTimer = 0; }
+  }
+
+  function bprefSetStatus(text, cls) {
+    const el = document.getElementById('browse-pref-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'bpv-status' + (cls ? ' ' + cls : '');
+  }
+
+  function renderBrowsePref(data) {
+    const d = data || {};
+    bprefLast = d;
+    const counts = d.counts || {};
+    const running = !!d.running;
+    const cached = !!d.cached;
+    const pending = Number(counts.pending != null ? counts.pending : (d.pendingCount || 0)) || 0;
+    const total = Number(counts.total != null ? counts.total : (d.total || 0)) || 0;
+    const analyzed = Number(counts.analyzed != null ? counts.analyzed :
+      Math.max(0, (counts.liked || 0) + (counts.disliked || 0) + Math.max(0, (counts.uncertain || 0) - pending))) || 0;
+    const allLiked = d.liked || [];
+    const allDisliked = d.disliked || [];
+    const allUncertain = d.uncertain || [];
+    // 风格标签计数：后端已给出展示用统计；旧缓存缺失时前端按行内标签兜底统计
+    let tagRows = [];
+    if (Array.isArray(d.tagCounts) && d.tagCounts.length) {
+      tagRows = d.tagCounts.filter(x => x && x.tag).map(x => ({tag: String(x.tag), count: Number(x.count) || 0}));
+    } else {
+      const map = {};
+      for (const row of allLiked.concat(allDisliked, allUncertain)) {
+        if (!row || row.pending) continue;
+        for (const tag of rowTags(row)) map[tag] = (map[tag] || 0) + 1;
+      }
+      tagRows = Object.keys(map).map(tag => ({tag, count: map[tag]}))
+        .sort((a, b) => (b.count - a.count) || a.tag.localeCompare(b.tag, 'zh'));
+    }
+    if (bprefTag && !tagRows.some(x => x.tag === bprefTag)) bprefTag = '';
+    const filterTag = bprefTag;
+    const matches = row => !filterTag || (rowTags(row).indexOf(filterTag) >= 0);
+    const liked = filterTag ? allLiked.filter(matches) : allLiked;
+    const disliked = filterTag ? allDisliked.filter(matches) : allDisliked;
+    const uncertain = filterTag ? allUncertain.filter(matches) : allUncertain;
+    const meta = document.getElementById('browse-pref-meta');
+    if (meta) {
+      let txt = '范围：' + (d.includeSubdirs === false ? '仅当前目录（不含子目录）' : '含子目录');
+      if (running) txt += ' · 正在分析 ' + (d.done || 0) + '/' + (d.total || 0) + ' 首';
+      else if (d.status === 'error') txt += ' · 分析失败';
+      else if (cached) {
+        txt += ' · 模型 ' + (d.modelVersion || '未知') + ' · 已分析 ' + analyzed + '/' + total + ' 首';
+        if (pending > 0) txt += ' · 待分析 ' + pending + ' 首';
+      } else {
+        txt += ' · 尚未分析 · 共 ' + total + ' 首 · 待分析 ' + pending + ' 首';
+      }
+      meta.textContent = txt;
+    }
+    if (running) {
+      bprefSetStatus('正在分析' + (d.current ? '：' + d.current : '…') +
+        '（' + (d.done || 0) + '/' + (d.total || 0) + ' 首）；结果会按这个文件夹保存。');
+    } else if (d.status === 'error') {
+      bprefSetStatus('分析失败：' + (d.error || '未知错误'), 'err');
+    } else if (cached && d.stale) {
+      bprefSetStatus('已加载该文件夹最近一次分析结果（由旧模型 ' + (d.modelVersion || '') +
+        ' 生成，可能已过期）；未分析或新增的曲目已放入「不确定（待分析）」。可点「立即分析」用当前模型重算。', 'warn');
+    } else if (cached && pending > 0) {
+      bprefSetStatus('已加载该文件夹分析结果；还有 ' + pending +
+        ' 首没有分析，已全部放在「不确定（待分析）」。可点「立即分析」或「加入离线队列」。', 'warn');
+    } else if (cached) {
+      bprefSetStatus('已加载该文件夹的全部分析结果；当前文件夹的 ' + total + ' 首曲目都已分析。');
+    } else if (total === 0) {
+      bprefSetStatus('这个文件夹没有可分析的音频文件。');
+    } else {
+      bprefSetStatus('这个文件夹还没有分析结果：全部 ' + pending +
+        ' 首暂列为「不确定（待分析）」。点「立即分析」立即计算，或点「加入离线队列」等充电且电量>80% 时自动分析。', 'warn');
+    }
+    const tagsEl = document.getElementById('browse-pref-tags');
+    if (tagsEl) {
+      if (!tagRows.length) {
+        tagsEl.innerHTML = '<span class="bpv-tags-empty">' + (running ? '分析完成后可在这里按风格标签筛选' : (analyzed ? '这些曲目还没有可用的风格标签' : '分析完成后这里会出现带数量的风格标签筛选')) + '</span>';
+      } else {
+        const chips = ['<button type="button" class="bpv-tag-btn' + (!filterTag ? ' on' : '') + '" data-bpv-tag="">全部 <em>' + analyzed + '</em></button>'];
+        for (const x of tagRows) {
+          chips.push('<button type="button" class="bpv-tag-btn' + (filterTag === x.tag ? ' on' : '') +
+            '" data-bpv-tag="' + esc(x.tag) + '" title="只看带「' + esc(x.tag) + '」标签的曲目（' + x.count + ' 首）">' +
+            esc(x.tag) + ' <em>' + x.count + '</em></button>');
+        }
+        tagsEl.innerHTML = chips.join('');
+      }
+    }
+    const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+    setText('bpv-liked-count', (filterTag ? liked.length : (counts.liked || 0)) + ' 首');
+    setText('bpv-disliked-count', (filterTag ? disliked.length : (counts.disliked || 0)) + ' 首');
+    setText('bpv-uncertain-count', (filterTag ? uncertain.length : (counts.uncertain || 0)) + ' 首' +
+      (!filterTag && pending > 0 ? '（待分析 ' + pending + ' 首）' : ''));
+    const emptyLiked = filterTag ? ('「' + filterTag + '」下没有可能喜欢的曲目') : (running ? '正在分析中…' : (cached ? '暂时没有明显可能喜欢的曲目' : '尚未分析，暂无喜欢判断'));
+    const emptyDisliked = filterTag ? ('「' + filterTag + '」下没有可能不喜欢的曲目') : (running ? '正在分析中…' : (cached ? '暂时没有明显可能不喜欢的曲目' : '尚未分析，暂无不喜欢判断'));
+    const emptyUncertain = filterTag ? ('「' + filterTag + '」下没有不确定的曲目') : (running ? '正在分析中…' : (total ? '没有不确定的曲目（未分析的曲目会归到这里）' : '这个文件夹没有音频'));
+    renderResultList(document.getElementById('bpv-liked-list'), liked, 'liked', emptyLiked);
+    renderResultList(document.getElementById('bpv-disliked-list'), disliked, 'disliked', emptyDisliked);
+    renderResultList(document.getElementById('bpv-uncertain-list'), uncertain, 'uncertain', emptyUncertain);
+    try { Store.set(LAST_ANALYSIS_KEY, {dir: plain(bprefDir), includeSubdirs: bprefInclude}); } catch (_) {}
+  }
+
+  async function bprefLoad() {
+    if (!bprefActive || !bprefDir) return;
+    if (bprefJob && bprefJobDir === bprefDir && bprefJobInclude === bprefInclude) {
+      if (!bprefTimer) bprefPoll(bprefSeq);
+      return;
+    }
+    const seq = ++bprefSeq;
+    bprefStopPoll();
+    bprefSetStatus('正在读取当前文件夹的分析状态…');
+    try {
+      const cached = await Api.prefAnalysisCache(bprefDir, bprefInclude);
+      if (seq !== bprefSeq || !bprefActive) return;
+      if (cached && cached.state) {
+        renderBrowsePref(cached.state);
+      } else {
+        renderBrowsePref({dir: bprefDir, includeSubdirs: bprefInclude, cached: false,
+          liked: [], disliked: [], uncertain: [], counts: {liked: 0, disliked: 0, uncertain: 0, pending: 0, analyzed: 0, total: 0}});
+      }
+    } catch (e) {
+      if (seq === bprefSeq) bprefSetStatus('读取分析状态失败：' + (e.message || e), 'err');
+    }
+  }
+
+  function bprefPoll(seq) {
+    if (seq !== bprefSeq || !bprefJob) return;
+    const tick = async () => {
+      bprefTimer = 0;
+      if (seq !== bprefSeq || !bprefJob) return;
+      try {
+        const d = await Api.prefAnalysisState(bprefJob);
+        if (seq !== bprefSeq) return;
+        if (!d || !d.ok) {
+          bprefJob = '';
+          await bprefLoad();
+          return;
+        }
+        renderBrowsePref(d);
+        if (d.running) {
+          bprefTimer = setTimeout(tick, 1000);
+        } else {
+          bprefJob = '';
+          loadAnalysisTree();
+          if (offlinePanelOpen) loadOfflineStatus();
+          await bprefLoad();
+        }
+      } catch (e) {
+        if (seq === bprefSeq) bprefSetStatus('分析失败：' + (e.message || e), 'err');
+      }
+    };
+    tick();
+  }
+
+  async function bprefStartAnalyze() {
+    if (!bprefActive || !bprefDir) return;
+    const seq = ++bprefSeq;
+    bprefStopPoll();
+    bprefJob = '';
+    bprefSetStatus('正在启动分析…');
+    try {
+      const r = await Api.prefAnalyze(bprefDir, bprefInclude);
+      if (seq !== bprefSeq) return;
+      if (!r || !r.ok) throw new Error((r && r.error) || '无法开始分析');
+      bprefJob = r.job;
+      bprefJobDir = bprefDir;
+      bprefJobInclude = bprefInclude;
+      if (r.state) renderBrowsePref(r.state);
+      bprefPoll(seq);
+    } catch (e) {
+      if (seq === bprefSeq) {
+        bprefSetStatus('无法开始分析：' + (e.message || e), 'err');
+        Utils.toast((e.message || String(e)), 'err');
+      }
+    }
+  }
+
+  async function addFolderToOfflineQueue(dir, includeSubdirs) {
+    const rawDir = String(dir || '');
+    if (!plain(rawDir) || rawDir.indexOf('dav:') === 0) {
+      Utils.toast('先进入一个本地文件夹再添加离线任务', 'warn');
+      return null;
+    }
+    try {
+      const r = await Api.prefOfflineAdd(plain(rawDir), includeSubdirs !== false);
+      if (!r || !r.ok) throw new Error((r && r.error) || '加入队列失败');
+      if (r.existing) Utils.toast('这个文件夹已经在离线队列中');
+      else Utils.toast('已加入离线队列（仅当前目录）：充电且电量>80% 时每 5 分钟调度一次');
+      if (bprefActive && plain(rawDir) === bprefDir) {
+        const st = document.getElementById('browse-pref-status');
+        if (st) {
+          const old = st.textContent || '';
+          const tip = r.existing ? '已在离线队列中等待调度。' : '已加入离线队列，等待充电且电量>80% 时自动分析。';
+          bprefSetStatus(old ? (tip + ' ' + old) : tip, 'warn');
+        }
+      }
+      if (offlinePanelOpen) loadOfflineStatus();
+      return r;
+    } catch (e) {
+      Utils.toast('加入离线队列失败：' + (e.message || String(e)), 'err');
+      return null;
+    }
+  }
+
+  function bprefEnter(dir) {
+    const plainDir = plain(dir || '');
+    if (!plainDir || String(dir || '').indexOf('dav:') === 0) {
+      Utils.toast('当前不是本地目录', 'warn');
+      return false;
+    }
+    if (bprefActive && bprefDir === plainDir) {
+      if (!bprefJob) bprefLoad();
+      return true;
+    }
+    bprefStopPoll();
+    bprefActive = true;
+    bprefDir = plainDir;
+    bprefInclude = false;  // 分析视图只呈现当前目录下的文件，不纳入任何子目录，与曲库文件夹视图一致
+    bprefTag = '';
+    bprefLast = null;
+    bprefJob = '';
+    bprefJobDir = '';
+    bprefJobInclude = bprefInclude;
+    bprefSeq++;
+    const view1 = document.getElementById('view1');
+    const pv = document.getElementById('browse-pref-view');
+    const sortbar = document.querySelector('#fw-browse .sortbar');
+    if (view1) view1.classList.add('hidden');
+    if (sortbar) sortbar.classList.add('hidden');
+    if (pv) pv.classList.remove('hidden');
+    const btn = document.getElementById('browse-pref-btn');
+    if (btn) btn.classList.add('on');
+    const meta = document.getElementById('browse-pref-meta');
+    if (meta) meta.textContent = plainDir;
+    bprefSetStatus('正在读取当前文件夹的分析状态…');
+    bprefLoad();
+    return true;
+  }
+
+  function bprefExit() {
+    bprefActive = false;
+    bprefSeq++;
+    bprefStopPoll();
+    bprefJob = '';
+    bprefJobDir = '';
+    const pv = document.getElementById('browse-pref-view');
+    const view1 = document.getElementById('view1');
+    const sortbar = document.querySelector('#fw-browse .sortbar');
+    if (pv) pv.classList.add('hidden');
+    if (view1) view1.classList.remove('hidden');
+    if (sortbar) sortbar.classList.remove('hidden');
+    const btn = document.getElementById('browse-pref-btn');
+    if (btn) btn.classList.remove('on');
+    try { if (typeof bv !== 'undefined' && bv && bv.render) bv.render(); } catch (_) {}
+  }
+
+  function toggleBrowsePrefView(dir) {
+    if (bprefActive) {
+      if (plain(dir || '') === bprefDir) { bprefExit(); return false; }
+      bprefExit();
+    }
+    return bprefEnter(dir);
+  }
+
+  function bindBrowsePref() {
+    const byId = id => document.getElementById(id);
+    const back = byId('browse-pref-back');
+    if (back) back.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); bprefExit(); });
+    const reload = byId('browse-pref-reload');
+    if (reload) reload.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); bprefLoad(); });
+    const run = byId('browse-pref-run');
+    if (run) run.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); bprefStartAnalyze(); });
+    const queue = byId('browse-pref-queue');
+    if (queue) queue.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      addFolderToOfflineQueue(bprefDir, bprefInclude);
+    });
+    const tagsEl = byId('browse-pref-tags');
+    if (tagsEl) tagsEl.addEventListener('click', e => {
+      const btn = e.target.closest('[data-bpv-tag]');
+      if (!btn || !tagsEl.contains(btn)) return;
+      e.preventDefault(); e.stopPropagation();
+      bprefTag = btn.dataset.bpvTag || '';
+      if (bprefLast) renderBrowsePref(bprefLast);
+    });
+    const pv = byId('browse-pref-view');
+    if (pv) pv.addEventListener('click', e => {
+      const tagBtn = e.target.closest('[data-row-tag]');
+      if (tagBtn && pv.contains(tagBtn)) {
+        e.preventDefault(); e.stopPropagation();
+        bprefTag = (bprefTag === tagBtn.dataset.rowTag) ? '' : tagBtn.dataset.rowTag;
+        if (bprefLast) renderBrowsePref(bprefLast);
+        return;
+      }
+      const row = e.target.closest('[data-pref-result-path]');
+      if (!row) return;
+      try {
+        if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(row.dataset.prefResultPath);
+      } catch (_) {}
+    });
+    document.addEventListener('ac2:browse-changed', e => {
+      if (!bprefActive) return;
+      const p = e && e.detail && e.detail.path;
+      if (!p || p.indexOf('dav:') === 0) return;
+      if (plain(p) === bprefDir && !bprefJob) return;
+      bprefEnter(p);
+    });
   }
 
   /* ---------- 已分析文件夹：按目录层级浏览历史结果 ---------- */
@@ -861,7 +1212,7 @@ const PrefUI = (() => {
       if (!r || !r.ok) throw new Error((r && r.error) || '加入队列失败');
       if (r.status) renderOffline(r.status);
       setOfflinePanel(true);
-      Utils.toast(r.existing ? '这个文件夹已经在离线队列中' : '已加入离线队列：充电且电量>80% 时每 5 分钟调度一次');
+      Utils.toast(r.existing ? '这个文件夹已经在离线队列中' : '已加入离线队列（仅当前目录）：充电且电量>80% 时每 5 分钟调度一次');
     } catch (e) {
       Utils.toast((e.message || String(e)), 'err');
     }
@@ -1112,6 +1463,7 @@ const PrefUI = (() => {
     bindTraining();
     if (!fwAnalysis) initAnalysisWindow();
     bindAnalysisGlobal();
+    bindBrowsePref();
     observeBadges();
     refresh();
     loadSemanticDebug();
@@ -1123,6 +1475,9 @@ const PrefUI = (() => {
   return {
     init, refresh, applyState, openBatch, openRateSheet, openFolderAnalysis,
     closeAnalysis, initAnalysisWindow, analysisFloat: () => fwAnalysis,
+    toggleBrowsePrefView, enterBrowsePref: bprefEnter, exitBrowsePref: bprefExit,
+    addFolderToOfflineQueue, refreshBrowsePref: bprefLoad,
+    browsePrefActive: () => bprefActive, browsePrefDir: () => bprefDir,
     restoreLastAnalysis, badgeHtml, paintBadges, labelOf, loadSemanticDebug,
     get state() { return state; }
   };

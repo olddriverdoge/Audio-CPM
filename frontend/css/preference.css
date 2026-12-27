@@ -224,3 +224,71 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
   max-height:220px; overflow:auto;
 }
 #pref-debug-btn{margin-left:8px}
+
+/* ---------- 文件管理内嵌「喜好分析视图」：与正常文件列表互换 ---------- */
+.browse-pref-view{
+  flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain;
+  display:flex; flex-direction:column; gap:8px; padding:8px 9px 10px;
+  border:1px solid var(--border); border-radius:7px; background:var(--panel2);
+}
+.browse-pref-view.hidden{display:none!important}
+.bpv-head{display:flex; flex-direction:column; gap:6px; flex:0 0 auto}
+.bpv-meta{font-size:11px; color:var(--muted); line-height:1.5; word-break:break-all}
+.bpv-actions{display:flex; gap:6px; flex-wrap:wrap; align-items:center}
+.bpv-actions .small{white-space:nowrap}
+.bpv-actions .small.on{border-color:rgba(86,190,255,.65); background:rgba(86,190,255,.16); color:#fff}
+.bpv-status{
+  padding:5px 8px; border-radius:7px; flex:0 0 auto;
+  border:1px solid rgba(86,190,255,.22); background:rgba(86,190,255,.09);
+  color:#bde7ff; font-size:11px; line-height:1.5; white-space:pre-wrap;
+}
+.bpv-status.warn{border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.09); color:#fde68a}
+.bpv-status.err{border-color:rgba(248,113,113,.4); background:rgba(239,68,68,.10); color:#fecaca}
+.bpv-sections{padding-top:0; flex:0 0 auto}
+#bpv-sec-uncertain{border:1px solid rgba(255,255,255,.09); border-radius:9px; overflow:hidden; padding:0; background:rgba(0,0,0,.13)}
+#bpv-sec-uncertain > summary.pref-result-head{padding:7px 10px; color:#fff; font-size:12.5px}
+#bpv-sec-uncertain > summary.pref-result-head b{color:#cbd5e1}
+#bpv-sec-uncertain > summary.pref-result-head::before{content:'▾'; color:#9fdfff; font-size:11px; width:12px; text-align:center}
+#bpv-sec-uncertain:not([open]) > summary.pref-result-head::before{content:'▸'}
+#bpv-sec-uncertain > summary.pref-result-head span{margin-left:auto; color:var(--muted); font-size:10.5px}
+#bpv-sec-uncertain .pref-result-list{padding:3px}
+.pref-result-row.pref-row-pending .lib-row-ico{color:#fde68a; background:rgba(251,191,36,.10)}
+.pref-result-row.pref-row-pending .lib-row-side b{color:#fde68a}
+.bpv-pending-hint{color:#fde68a!important}
+
+/* 风格标签筛选按钮（视图顶部，带数量） */
+.bpv-tags{display:flex; flex-wrap:wrap; gap:5px; align-items:center; flex:0 0 auto; min-height:24px}
+.bpv-tags-empty{font-size:10.5px; color:var(--muted); line-height:1.4}
+.bpv-tag-btn{
+  display:inline-flex; align-items:center; gap:4px; padding:3px 8px;
+  border-radius:999px; border:1px solid rgba(86,190,255,.24);
+  background:rgba(86,190,255,.07); color:#cfe8ff; font-size:10.5px; line-height:1.25;
+  cursor:pointer; user-select:none; white-space:nowrap;
+}
+.bpv-tag-btn em{
+  font-style:normal; font-size:9.5px; color:#9fdfff; font-weight:600;
+  background:rgba(86,190,255,.16); border-radius:999px; padding:0 4px;
+}
+.bpv-tag-btn:hover{border-color:rgba(86,190,255,.55); background:rgba(86,190,255,.16)}
+.bpv-tag-btn.on{
+  border-color:rgba(253,230,138,.7); background:rgba(253,230,138,.16); color:#fff;
+}
+.bpv-tag-btn.on em{color:#fde68a; background:rgba(253,230,138,.18)}
+/* 行内自然语言风格标签：只在文件管理内嵌视图中展示 */
+.pref-result-tags{display:none}
+.browse-pref-view .pref-result-row{height:auto; min-height:64px; align-items:flex-start; padding:7px 8px; gap:7px}
+.browse-pref-view .pref-result-row .lib-row-ico{margin-top:1px}
+.browse-pref-view .pref-result-tags{
+  display:flex; flex-wrap:wrap; gap:3px; margin-top:4px; max-height:38px; overflow:hidden;
+}
+.pref-tag{
+  display:inline-flex; align-items:center; padding:1px 5px; border-radius:999px;
+  font-size:9.5px; line-height:1.35; white-space:nowrap; cursor:pointer;
+  color:#cfe8ff; background:rgba(86,190,255,.10); border:1px solid rgba(86,190,255,.20);
+}
+.pref-tag:hover{background:rgba(86,190,255,.22); border-color:rgba(86,190,255,.50)}
+.browse-pref-view .pref-result-empty{padding:20px 10px}
+
+/* 文件管理内嵌列表同样固定展示 5 行（行高 70px × 5 = 350px），可在列表内上下滑动浏览全部 */
+.browse-pref-view .pref-result-row{height:70px; min-height:70px; max-height:70px}
+.browse-pref-view .pref-result-list{max-height:350px}

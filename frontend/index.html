@@ -94,7 +94,8 @@
         <input type="search" id="search-input" placeholder="搜索当前目录">
         <button id="s1-view-btn" type="button" class="small" title="切换视图：列表 / 网格">列表</button>
         <button id="s1-size-btn" type="button" class="small hidden" title="封面尺寸：S / M / L">M</button>
-        <button id="browse-pref-btn" type="button" class="small pref-folder-btn" title="用当前模型分析当前文件夹的喜好">喜好分析</button>
+        <button id="browse-pref-btn" type="button" class="small pref-folder-btn" title="将当前文件夹切换到喜好分析视图（只看当前目录文件，不自动计算）">喜好分析</button>
+        <button id="browse-pref-queue-btn" type="button" class="small pref-folder-btn" title="把当前文件夹（仅当前目录，不含子目录）加入离线分析队列；充电且电量高于 80% 时每 5 分钟调度">加入离线队列</button>
         <span class="spacer"></span>
         <span class="sel-tools hidden" id="sel-tools">
           <span class="status" id="sel-info">未选择</span>
@@ -105,6 +106,33 @@
         </span>
       </div>
       <div class="view-wrap" id="view1"><div class="empty">加载中...</div></div>
+      <div class="browse-pref-view hidden" id="browse-pref-view">
+        <div class="bpv-head">
+          <div class="bpv-meta" id="browse-pref-meta"></div>
+          <div class="bpv-actions">
+            <button type="button" class="small" id="browse-pref-run" title="立即用当前模型分析当前目录（只分析本目录文件，结果按文件夹保存）">立即分析</button>
+            <button type="button" class="small" id="browse-pref-queue" title="仅把当前目录加入离线分析队列；充电且电量高于 80% 才运行">加入离线队列</button>
+            <button type="button" class="small" id="browse-pref-reload" title="重新读取当前文件夹的分析状态">刷新</button>
+            <button type="button" class="small" id="browse-pref-back" title="回到正常文件浏览">返回浏览</button>
+          </div>
+        </div>
+        <div class="bpv-status" id="browse-pref-status"></div>
+        <div class="bpv-tags" id="browse-pref-tags"></div>
+        <div class="pref-analysis-sections bpv-sections">
+          <details class="pref-result-sec" id="bpv-sec-liked" open>
+            <summary class="pref-result-head"><b>可能喜欢</b><span id="bpv-liked-count">0 首</span></summary>
+            <div class="pref-result-list" id="bpv-liked-list"><div class="pref-result-empty">暂无分析结果</div></div>
+          </details>
+          <details class="pref-result-sec" id="bpv-sec-disliked" open>
+            <summary class="pref-result-head"><b>可能不喜欢</b><span id="bpv-disliked-count">0 首</span></summary>
+            <div class="pref-result-list" id="bpv-disliked-list"><div class="pref-result-empty">暂无分析结果</div></div>
+          </details>
+          <details class="pref-uncertain" id="bpv-sec-uncertain" open>
+            <summary class="pref-result-head"><b>不确定</b><span id="bpv-uncertain-count">0 首</span></summary>
+            <div class="pref-result-list" id="bpv-uncertain-list"><div class="pref-result-empty">暂无分析结果</div></div>
+          </details>
+        </div>
+      </div>
     </div>
     <b class="fw-resize" id="fw-browse-resize" title="拖动调整大小"></b>
   </div>

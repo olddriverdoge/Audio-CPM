@@ -963,13 +963,30 @@ class ApiRegression:
             self.require(all(x.get("bucket") == "disliked" for x in disliked), "disliked bucket mismatch")
             self.require(all(x.get("topConcepts") for x in (liked + disliked)),
                          "semantic topConcepts missing from analysis rows")
+            self.require(all(isinstance(x.get("styleTags"), list) and len(x.get("styleTags") or []) >= 1
+                             for x in (liked + disliked)),
+                         f"natural-language styleTags missing from analysis rows: {[x.get('styleTags') for x in liked[:2]]}")
+            all_tags = [str(t) for x in (liked + disliked + (out.get("uncertain") or []))
+                        for t in (x.get("styleTags") or [])]
+            self.require(all("bpm" not in t.lower() and not any(ch.isdigit() for ch in t) for t in all_tags),
+                         f"styleTags must be natural language without BPM/numbers: {all_tags[:12]}")
+            tc = out.get("tagCounts") or []
+            self.require(bool(tc) and all(x.get("tag") and int(x.get("count") or 0) >= 1 for x in tc),
+                         f"tagCounts missing/invalid: {tc}")
+            counts_by_tag = {}
+            for x in (liked + disliked + (out.get("uncertain") or [])):
+                for t in (x.get("styleTags") or []):
+                    counts_by_tag[t] = counts_by_tag.get(t, 0) + 1
+            self.require({x["tag"]: x["count"] for x in tc} == counts_by_tag,
+                         f"tagCounts mismatch: {tc} vs {counts_by_tag}")
             cache = self.jget("/api/preference/analysis_cache", params={
                 "dir": fx["pref_dir"], "includeSubdirs": "1"})
             self.require(cache.get("hit") is True and (cache.get("state") or {}).get("cached") is True,
                          f"analysis cache should be restorable: {cache}")
             self.require(len((cache["state"].get("liked") or [])) == len(liked),
                          "cached analysis result count differs")
-            return f"liked={len(liked)} disliked={len(disliked)} uncertain={len(out.get('uncertain') or [])} + cache"
+            self.require(bool((cache["state"].get("tagCounts") or [])), "cached result lost tagCounts")
+            return f"liked={len(liked)} disliked={len(disliked)} uncertain={len(out.get('uncertain') or [])} tags={len(tc)} + cache"
 
         self.check("folder analysis returns ranked liked + disliked", analyze_folder)
 
@@ -986,6 +1003,84 @@ class ApiRegression:
                 time.sleep(0.15)
             self.require(out.get("ok") and out.get("status") == "done", f"analysis not done: {out}")
             return out
+
+        def cached_analysis_merges_pending():
+            src = Path(self.local_path(fx["ui_pref_dir"]))
+            work = src.parent / "Pending Merge Folder"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            try:
+                names = ["Pref One.flac", "Pref Two.flac", "Pref Three.flac"]
+                for name in names[:2]:
+                    shutil.copy2(src / name, work / name)
+                ref = "local:" + str(work)
+                empty = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+                st = empty.get("state") or {}
+                self.require(empty.get("hit") is False and st.get("pendingOnly") is True and
+                             int(st.get("pendingCount") or 0) == 2 and
+                             len(st.get("uncertain") or []) == 2 and not (st.get("liked") or []) and
+                             not (st.get("disliked") or []) and
+                             (st.get("counts") or {}).get("pending") == 2 and
+                             (st.get("counts") or {}).get("total") == 2,
+                             f"uncached folder should return all pending rows in uncertain: {st}")
+                self.require(all(x.get("pending") is True and x.get("analyzed") is False and
+                                 x.get("bucket") == "uncertain" and x.get("likeScore") is None
+                                 for x in (st.get("uncertain") or [])),
+                             f"pending placeholders malformed: {st.get('uncertain')}")
+                _wait_analysis(ref, False)
+                cache = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+                st = cache.get("state") or {}
+                self.require(cache.get("hit") is True and st.get("pendingCount") == 0 and
+                             st.get("pendingOnly") is False and st.get("hasResult") is True and
+                             (st.get("counts") or {}).get("analyzed") == 2 and
+                             (st.get("counts") or {}).get("total") == 2,
+                             f"fully analyzed folder should have no pending rows: {st}")
+                self.require(all(not x.get("pending") and x.get("analyzed") is True
+                                 for b in ("liked", "disliked", "uncertain") for x in (st.get(b) or [])),
+                             "analyzed rows should be marked analyzed")
+                shutil.copy2(src / names[2], work / names[2])
+                cache2 = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+                st = cache2.get("state") or {}
+                unc = st.get("uncertain") or []
+                pend = [x for x in unc if x.get("pending") is True]
+                self.require(cache2.get("hit") is True and st.get("pendingCount") == 1 and
+                             (st.get("counts") or {}).get("pending") == 1 and
+                             (st.get("counts") or {}).get("analyzed") == 2 and
+                             (st.get("counts") or {}).get("total") == 3 and
+                             unc and unc[-1].get("pending") is True and len(pend) == 1 and
+                             pend[0].get("title") == "Pref Three" and
+                             int((st.get("counts") or {}).get("uncertain") or 0) == len(unc),
+                             f"new unanalyzed file should append pending row in uncertain: {st.get('counts')} {unc[-1:]}")
+                self.require((st.get("counts") or {}).get("liked") == len(st.get("liked") or []) and
+                             (st.get("counts") or {}).get("disliked") == len(st.get("disliked") or []),
+                             "bucket counts inconsistent after merge")
+                # 分析视图仅看当前目录：子目录里的音频不能进入这个目录的结果/待分析列表
+                nested = work / "Sub Folder"
+                nested.mkdir()
+                shutil.copy2(src / names[1], nested / "Nested.flac")
+                cache_nested = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+                stn = cache_nested.get("state") or {}
+                self.require((stn.get("counts") or {}).get("total") == 3 and
+                             int(stn.get("pendingCount") or 0) == 1 and
+                             all("Sub Folder" not in (x.get("path") or "") or "Nested" not in (x.get("path") or "")
+                                 for b in ("liked", "disliked", "uncertain") for x in (stn.get(b) or [])),
+                             f"includeSubdirs=false must ignore nested files: {stn.get('counts')}")
+                shutil.rmtree(nested)
+                (work / names[0]).unlink()
+                cache3 = self.jget("/api/preference/analysis_cache", params={"dir": ref, "includeSubdirs": "0"})
+                st = cache3.get("state") or {}
+                allpaths = [x.get("path") for b in ("liked", "disliked", "uncertain") for x in (st.get(b) or [])]
+                self.require((st.get("counts") or {}).get("total") == 2 and
+                             (st.get("counts") or {}).get("analyzed") == 1 and
+                             (st.get("counts") or {}).get("pending") == 1 and
+                             all(names[0] not in (p or "") for p in allpaths),
+                             f"deleted analyzed file should leave view and missing one stays pending: {st.get('counts')} {allpaths}")
+                return "uncached→2 pending in uncertain; analyzed→0 pending; +1 file→pending row; -1 analyzed→removed"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("cached analysis merges current folder files and puts unanalyzed tracks in uncertain", cached_analysis_merges_pending)
 
         def _find_tree_node_by_dir(nodes, target):
             target = target.replace("local:", "")

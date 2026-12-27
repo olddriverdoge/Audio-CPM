@@ -1246,7 +1246,14 @@ const App = (() => {
     if (browsePrefBtn) browsePrefBtn.addEventListener('click', () => {
       if (typeof PrefUI === 'undefined') return;
       if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
-      PrefUI.openFolderAnalysis(currentPath, 'browse');
+      PrefUI.toggleBrowsePrefView(currentPath);
+    });
+    /* 文件管理页直接「加入离线队列」：只入队，不立即分析；充电且 SOC>80% 时统一调度 */
+    const browsePrefQueueBtn = document.getElementById('browse-pref-queue-btn');
+    if (browsePrefQueueBtn) browsePrefQueueBtn.addEventListener('click', () => {
+      if (typeof PrefUI === 'undefined') return;
+      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
+      PrefUI.addFolderToOfflineQueue(currentPath, false);
     });
     /* 目标目录树头部的“展开/收起”：之前只有函数没有绑定按钮，点了完全没反应 */
     const treeExpand = document.getElementById('tree-expand-one');

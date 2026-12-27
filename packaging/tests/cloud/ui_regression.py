@@ -2452,135 +2452,224 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
         self.check("preference: standalone training module", training_module)
 
         def folder_analysis_both_entries():
-            # 1) 文件管理入口：App.browse 当前目录 → 点击“喜好分析”
-            page.evaluate("App.openModule('browse')")
-            page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_pref_dir"]))
-            page.wait_for_function("() => App.path && App.path.indexOf('Pref Folder') >= 0", timeout=10000)
-            page.wait_for_timeout(500)
-            before_path = page.evaluate("() => App.path")
-            before_rows = page.locator("#view1 .item.file").count()
-            page.click("#browse-pref-btn")
-            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-            layout = page.evaluate("""() => {
-              const w = document.getElementById('pref-analysis').getBoundingClientRect();
-              return {fw: document.getElementById('pref-analysis').classList.contains('fw-win'),
-                      w: w.width, h: w.height, vw: innerWidth, vh: innerHeight,
-                      resize: !!document.getElementById('pref-analysis-resize')};
-            }""")
-            self.require(layout["fw"] and layout["resize"], f"analysis should be a float window: {layout}")
-            self.require(layout["w"] < layout["vw"] - 4 and layout["h"] < layout["vh"] - 4,
-                         f"analysis window must not take full screen: {layout}")
-            page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_pref_one"]))
-            page.wait_for_timeout(650)
-            page.evaluate("App.setPlayViewMode('bar-wave')")
-            page.wait_for_timeout(350)
-            bar_hit = page.evaluate("""() => {
-              const hit = document.elementFromPoint(innerWidth / 2, innerHeight - 20);
-              return {visible: !document.getElementById('player-bar').classList.contains('hidden'),
-                      inBar: !!(hit && hit.closest('#player-bar'))};
-            }""")
-            self.require(bar_hit["visible"] and bar_hit["inBar"],
-                         f"float analysis blocked bottom playback bar: {bar_hit}")
-            page.wait_for_function("""() => {
-              const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('分析完成') >= 0 || p.indexOf('已恢复上次分析结果') >= 0;
-            }""", timeout=40000)
-            info = page.evaluate("""() => {
-              const num = id => parseInt(((document.getElementById(id) || {}).textContent || '0').replace(/[^0-9]/g, ''), 10) || 0;
-              return {
-                likedRows: document.querySelectorAll('#pref-liked-list .pref-result-row').length,
-                dislikedRows: document.querySelectorAll('#pref-disliked-list .pref-result-row').length,
-                uncertainRows: document.querySelectorAll('#pref-uncertain-list .pref-result-row').length,
-                likedText: num('pref-liked-count'), dislikedText: num('pref-disliked-count'), uncertainText: num('pref-uncertain-count')
-              };
-            }""")
-            liked = int(info["likedRows"])
-            disliked = int(info["dislikedRows"])
-            total_rows = liked + disliked + int(info["uncertainRows"])
-            total_text = int(info["likedText"]) + int(info["dislikedText"]) + int(info["uncertainText"])
-            self.require(liked >= 1, f"expected at least one liked result: {info}")
-            self.require(total_rows >= 3 and total_text == total_rows,
-                         f"analysis counts inconsistent: {info}")
-            self.require(before_path == fx["ui_pref_dir"], f"analysis changed App.path: {before_path}")
-            self.require(page.locator("#view1 .item.file").count() == before_rows,
-                         "analysis changed underlying browse list")
-            cols = page.evaluate("""() => {
-              const out = {};
-              for (const id of ['pref-sec-liked', 'pref-sec-disliked']) {
-                const sec = document.getElementById(id);
-                const list = sec && sec.querySelector('.pref-result-list');
-                const row = list && list.querySelector('.pref-result-row');
-                const sum = sec && sec.querySelector('summary');
-                const wasOpen = sec.open;
-                if (sum) sum.click();
-                const closed = sec.open;
-                if (sum) sum.click();
-                const st = list ? getComputedStyle(list) : null;
-                out[id] = {
-                  tag: sec ? sec.tagName : '', wasOpen, closed, reopened: sec.open,
-                  overflowY: st ? st.overflowY : '', maxH: st ? st.maxHeight : '',
-                  rowH: row ? Math.round(row.getBoundingClientRect().height) : 0,
-                  listH: list ? Math.round(list.getBoundingClientRect().height) : 0
-                };
-              }
-              return out;
-            }""")
-            for sec_id, c in cols.items():
-                self.require(c.get("tag") == "DETAILS" and c.get("wasOpen") and not c.get("closed") and c.get("reopened"),
-                             f"analysis section not collapsible: {sec_id} {c}")
-                self.require(c.get("overflowY") == "auto" and c.get("maxH") in ("286px", "286.0px"),
-                             f"analysis list should scroll inside 5 rows: {sec_id} {c}")
-                self.require(50 <= int(c.get("rowH") or 0) <= 60 and int(c.get("listH") or 0) <= 290,
-                             f"analysis 5-row sizing wrong: {sec_id} {c}")
-            page.click("#pref-analysis-close")
-            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
-            self.require(page.evaluate("() => App.path") == before_path, "path changed after closing analysis")
-            # 从模块坞重新打开：按该文件夹保存的结果直接恢复，不重跑分析。
-            page.evaluate("App.openModule('analysis')")
-            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-            page.wait_for_function("""() => {
-              const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('已恢复上次分析结果') >= 0;
-            }""", timeout=6000)
-            self.require(page.locator("#pref-liked-list .pref-result-row").count() == liked,
-                         "reopened analysis window did not restore saved result")
-            page.click("#pref-analysis-close")
+            src_dir = Path(fx["ui_pref_dir"].replace("local:", ""))
+            nested_dir = src_dir / "Sub Folder"
+            nested_dir.mkdir(exist_ok=True)
+            shutil.copy2(src_dir / "Pref One.flac", nested_dir / "Nested Deep.flac")
+            try:
+                page.evaluate("App.openModule('browse')")
+                page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_pref_dir"]))
+                page.wait_for_function("() => App.path && App.path.indexOf('Pref Folder') >= 0", timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 3", timeout=10000)
+                page.wait_for_timeout(400)
+                before_path = page.evaluate("() => App.path")
+                before_rows = page.locator("#view1 .item.file").count()
 
-            # 2) 曲库入口：配置单个曲库目录后自动进入，再点“喜好分析”
-            page.evaluate("""async (dir) => {
-              const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
-              await post('/api/library/config', {dirs:[dir]});
-              await post('/api/library/scan', {force: false});
-              for (let i = 0; i < 80; i++) {
-                const st = await (await fetch('/api/library/state')).json();
-                if (!st.scanning) break;
-                await new Promise(r => setTimeout(r, 150));
-              }
-            }""", fx["ui_pref_dir"].replace("local:", ""))
-            page.reload(wait_until="load", timeout=20000)
-            page.wait_for_function("typeof App !== 'undefined' && typeof PrefUI !== 'undefined'", timeout=15000)
-            page.wait_for_timeout(800)
-            page.evaluate("App.openModule('library')")
-            page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=4000)
-            page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=12000)
-            lib_rows_before = page.locator("#lib-list .lib-row[data-path]").count()
-            page.click("#lib-pref-btn")
-            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-            page.wait_for_function("""() => {
-              const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
-            }""", timeout=40000)
-            lib_prog = page.inner_text("#pref-analysis-progress")
-            self.require("已恢复上次分析结果" in lib_prog,
-                         f"library entry should restore saved folder analysis directly: {lib_prog}")
-            self.require(page.locator("#pref-liked-list .pref-result-row").count() +
-                         page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
-                         "library analysis produced no result rows")
-            page.click("#pref-analysis-close")
-            page.wait_for_timeout(250)
-            self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
-                         "library list changed after closing analysis")
-            return f"file manager liked={liked}, library entry works, original lists preserved"
+                # 1) 文件管理页直接「加入离线队列」：只入队（仅当前目录），不弹窗、不立即分析
+                with page.expect_response(
+                        lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST",
+                        timeout=10000) as qi:
+                    page.click("#browse-pref-queue-btn")
+                qr = qi.value
+                qj = qr.json()
+                self.require(qr.status == 200 and qj.get("ok") is True, f"browse queue add failed: {qj}")
+                qtasks = (qj.get("status") or {}).get("tasks") or []
+                qtask = next((t for t in qtasks if t.get("id") == qj.get("id")), {})
+                self.require(qtask.get("status") == "waiting" and qtask.get("includeSubdirs") is False and
+                             "Pref Folder" in (qtask.get("dir") or ""),
+                             f"browse queue should add current folder only without running: {qtask}")
+                self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
+                             "join queue should not open analysis popup")
+                rem = page.evaluate("""async id => {
+                  const r = await fetch('/api/preference/offline/remove', {method:'POST',
+                    headers:{'Content-Type':'application/json'}, body: JSON.stringify({id})});
+                  return r.json();
+                }""", qj.get("id"))
+                self.require(rem.get("ok") is True, f"cleanup offline task failed: {rem}")
+
+                # 2) 点击「喜好分析」：在文件管理内联切换，不弹独立浮窗、不自动分析；只列当前目录
+                page.click("#browse-pref-btn")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
+                page.wait_for_function("() => document.getElementById('view1').classList.contains('hidden')", timeout=3000)
+                self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
+                             "browse analysis should be inline view, not popup")
+                page.wait_for_function("""() => {
+                  const s = document.getElementById('browse-pref-status').textContent || '';
+                  return s.indexOf('还没有分析结果') >= 0 || s.indexOf('已加载该文件夹') >= 0;
+                }""", timeout=10000)
+                info = page.evaluate("""() => {
+                  const num = id => parseInt((((document.getElementById(id) || {}).textContent || '0').match(/[0-9]+/) || ['0'])[0], 10) || 0;
+                  const rows = sel => [...document.querySelectorAll(sel)];
+                  return {
+                    meta: document.getElementById('browse-pref-meta').textContent || '',
+                    status: document.getElementById('browse-pref-status').textContent || '',
+                    liked: num('bpv-liked-count'), disliked: num('bpv-disliked-count'), uncertain: num('bpv-uncertain-count'),
+                    likedRows: rows('#bpv-liked-list .pref-result-row').length,
+                    dislikedRows: rows('#bpv-disliked-list .pref-result-row').length,
+                    uncertainRows: rows('#bpv-uncertain-list .pref-result-row').length,
+                    pendingRows: rows('#bpv-uncertain-list .pref-row-pending').length,
+                    nestedRows: rows('#browse-pref-view .pref-result-row').filter(r => (r.title || '').indexOf('Nested Deep') >= 0).length,
+                    uncertainText: document.getElementById('bpv-uncertain-list').innerText || '',
+                    tagsText: document.getElementById('browse-pref-tags').innerText || '',
+                    sortHidden: document.querySelector('#fw-browse .sortbar').classList.contains('hidden')
+                  };
+                }""")
+                self.require(info["sortHidden"] and "仅当前目录" in info["meta"] and "不含子目录" in info["meta"],
+                             f"analysis view should replace browse list and stay current-folder only: {info}")
+                self.require(info["liked"] == 0 and info["disliked"] == 0 and info["uncertain"] == 3 and
+                             info["likedRows"] == 0 and info["dislikedRows"] == 0 and
+                             info["uncertainRows"] == 3 and info["pendingRows"] == 3 and info["nestedRows"] == 0,
+                             f"unanalyzed current folder files should all sit in uncertain as pending (no subdir files): {info}")
+                self.require("待分析" in info["uncertainText"] and "待分析" in info["status"] and "3" in info["status"],
+                             f"pending hint missing: {info}")
+                self.require("分析完成后" in info["tagsText"] or "风格标签" in info["tagsText"],
+                             f"empty style tag hint missing: {info['tagsText']}")
+
+                # 3) 显式点「立即分析」才计算，完成后按文件夹保存结果
+                with page.expect_response(
+                        lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST",
+                        timeout=10000) as ari:
+                    page.click("#browse-pref-run")
+                self.require(ari.value.status == 200, f"inline analyze HTTP {ari.value.status}: {ari.value.text()[:200]}")
+                page.wait_for_function("""() => {
+                  const m = document.getElementById('browse-pref-meta').textContent || '';
+                  const s = document.getElementById('browse-pref-status').textContent || '';
+                  return m.indexOf('已分析 3/3') >= 0 && s.indexOf('正在') < 0 && s.indexOf('读取') < 0;
+                }""", timeout=45000)
+                res = page.evaluate("""() => {
+                  const num = id => parseInt((((document.getElementById(id) || {}).textContent || '0').match(/[0-9]+/) || ['0'])[0], 10) || 0;
+                  const rows = sel => [...document.querySelectorAll(sel)];
+                  const all = rows('#browse-pref-view .pref-result-row');
+                  return {
+                    likedRows: rows('#bpv-liked-list .pref-result-row').length,
+                    dislikedRows: rows('#bpv-disliked-list .pref-result-row').length,
+                    uncertainRows: rows('#bpv-uncertain-list .pref-result-row').length,
+                    pendingRows: rows('#bpv-uncertain-list .pref-row-pending').length,
+                    likedText: num('bpv-liked-count'), dislikedText: num('bpv-disliked-count'), uncertainText: num('bpv-uncertain-count'),
+                    tagButtons: [...document.querySelectorAll('#browse-pref-tags [data-bpv-tag]')].map(b => ({
+                      tag: b.dataset.bpvTag || '', text: b.textContent || '', on: b.classList.contains('on')})),
+                    rowTagCounts: all.map(r => r.querySelectorAll('.pref-tag').length),
+                    hasBpm: /bpm/i.test(document.getElementById('browse-pref-view').innerText || ''),
+                    listMaxH: [...document.querySelectorAll('#browse-pref-view .pref-result-list')].map(el => getComputedStyle(el).maxHeight),
+                    rowH: all.length ? Math.round(all[0].getBoundingClientRect().height) : 0,
+                    tagsBar: document.getElementById('browse-pref-tags').innerText || ''
+                  };
+                }""")
+                total_rows = res["likedRows"] + res["dislikedRows"] + res["uncertainRows"]
+                total_text = res["likedText"] + res["dislikedText"] + res["uncertainText"]
+                self.require(total_rows == 3 and total_text == 3 and res["pendingRows"] == 0 and res["likedRows"] >= 1,
+                             f"analyzed inline result mismatch: {res}")
+                self.require(len(res["tagButtons"]) >= 2 and res["tagButtons"][0].get("tag") == "" and
+                             all(any(ch.isdigit() for ch in b["text"]) for b in res["tagButtons"]),
+                             f"tag filter buttons with counts missing: {res['tagButtons']}")
+                self.require(all(n >= 1 for n in res["rowTagCounts"]),
+                             f"result rows should show natural-language style tags: {res['rowTagCounts']}")
+                self.require(not res["hasBpm"], "analysis view must not show BPM")
+                self.require(all(h in ("350px", "350.0px") for h in res["listMaxH"]) and 65 <= res["rowH"] <= 74,
+                             f"inline lists should stay 5 rows high: {res['listMaxH']} rowH={res['rowH']}")
+
+                # 4) 顶部风格标签按钮筛选 + 取消筛选
+                real_btn = next(b for b in res["tagButtons"] if b.get("tag"))
+                active_tag = real_btn["tag"]
+                page.locator('#browse-pref-tags [data-bpv-tag]').filter(has_text=active_tag).first.click()
+                page.wait_for_function("(tag) => { const b = document.querySelector('#browse-pref-tags [data-bpv-tag].on'); return !!(b && b.dataset.bpvTag === tag); }",
+                                       arg=active_tag, timeout=3000)
+                filt = page.evaluate("""tag => {
+                  const rows = [...document.querySelectorAll('#browse-pref-view .pref-result-row')];
+                  return {n: rows.length,
+                          allMatch: rows.every(r => [...r.querySelectorAll('.pref-tag')].some(x => (x.textContent || '') === tag))};
+                }""", active_tag)
+                self.require(filt["n"] >= 1 and filt["allMatch"], f"tag filter mismatch for {active_tag}: {filt}")
+                page.locator('#browse-pref-tags [data-bpv-tag=""]').click()
+                page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=3000)
+
+                # 5) 返回正常浏览：不改变当前路径/文件列表，可再次切回且直接读缓存不重算
+                page.click("#browse-pref-back")
+                page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
+                self.require(page.evaluate("() => App.path") == before_path, "analysis changed App.path")
+                self.require(page.locator("#view1 .item.file").count() == before_rows, "returning from analysis changed browse rows")
+                self.require(not page.evaluate("() => document.querySelector('#fw-browse .sortbar').classList.contains('hidden')"),
+                             "sortbar should return with normal browse view")
+                page.evaluate("""() => {
+                  window.__bpvAnalyzeCalls = 0;
+                  if (!window.__bpvOrigAnalyze) {
+                    window.__bpvOrigAnalyze = Api.prefAnalyze;
+                    Api.prefAnalyze = function() { window.__bpvAnalyzeCalls++; return window.__bpvOrigAnalyze.apply(this, arguments); };
+                  }
+                }""")
+                page.click("#browse-pref-btn")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
+                page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
+                self.require(page.evaluate("() => window.__bpvAnalyzeCalls") == 0,
+                             "re-entering analysis view should restore cached folder result without re-analyzing")
+                self.require(page.locator("#browse-pref-view .pref-result-row").count() == 3,
+                             "cached inline analysis rows missing")
+                page.click("#browse-pref-back")
+                page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=3000)
+
+                # 6) 曲库入口：仍可打开独立分析浮窗（浮窗不遮挡底部播放条）
+                page.evaluate("""async (dir) => {
+                  const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
+                  await post('/api/library/config', {dirs:[dir]});
+                  await post('/api/library/scan', {force: false});
+                  for (let i = 0; i < 80; i++) {
+                    const st = await (await fetch('/api/library/state')).json();
+                    if (!st.scanning) break;
+                    await new Promise(r => setTimeout(r, 150));
+                  }
+                }""", fx["ui_pref_dir"].replace("local:", ""))
+                page.reload(wait_until="load", timeout=20000)
+                page.wait_for_function("typeof App !== 'undefined' && typeof PrefUI !== 'undefined'", timeout=15000)
+                page.wait_for_timeout(800)
+                page.evaluate("App.openModule('library')")
+                page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=4000)
+                page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=12000)
+                lib_rows_before = page.locator("#lib-list .lib-row[data-path]").count()
+                page.click("#lib-pref-btn")
+                page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+                layout = page.evaluate("""() => {
+                  const w = document.getElementById('pref-analysis').getBoundingClientRect();
+                  return {fw: document.getElementById('pref-analysis').classList.contains('fw-win'),
+                          resize: !!document.getElementById('pref-analysis-resize'),
+                          w: w.width, h: w.height, vw: innerWidth, vh: innerHeight};
+                }""")
+                self.require(layout["fw"] and layout["resize"] and layout["w"] < layout["vw"] - 4 and layout["h"] < layout["vh"] - 4,
+                             f"analysis popup layout invalid: {layout}")
+                page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_pref_one"]))
+                page.wait_for_timeout(650)
+                page.evaluate("App.setPlayViewMode('bar-wave')")
+                page.wait_for_timeout(350)
+                bar_hit = page.evaluate("""() => {
+                  const hit = document.elementFromPoint(innerWidth / 2, innerHeight - 20);
+                  return {visible: !document.getElementById('player-bar').classList.contains('hidden'),
+                          inBar: !!(hit && hit.closest('#player-bar'))};
+                }""")
+                self.require(bar_hit["visible"] and bar_hit["inBar"], f"float analysis blocked bottom playback bar: {bar_hit}")
+                page.wait_for_function("""() => {
+                  const p = document.getElementById('pref-analysis-progress').textContent || '';
+                  return p.indexOf('分析完成') >= 0 || p.indexOf('已恢复上次分析结果') >= 0;
+                }""", timeout=45000)
+                self.require(page.locator("#pref-liked-list .pref-result-row").count() +
+                             page.locator("#pref-disliked-list .pref-result-row").count() >= 1,
+                             "library analysis produced no result rows")
+                cols = page.evaluate("""() => {
+                  const sec = document.getElementById('pref-sec-liked');
+                  const list = sec && sec.querySelector('.pref-result-list');
+                  const row = list && list.querySelector('.pref-result-row');
+                  const st = list ? getComputedStyle(list) : null;
+                  return {overflowY: st ? st.overflowY : '', maxH: st ? st.maxHeight : '',
+                          rowH: row ? Math.round(row.getBoundingClientRect().height) : 0};
+                }""")
+                self.require(cols["overflowY"] == "auto" and cols["maxH"] in ("286px", "286.0px") and 50 <= int(cols["rowH"] or 0) <= 60,
+                             f"popup analysis 5-row sizing wrong: {cols}")
+                page.click("#pref-analysis-close")
+                page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
+                page.wait_for_timeout(250)
+                self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
+                             "library list changed after closing analysis")
+                return f"browse inline analysis: pending 3 → analyzed 3 with style tags/filter; current-dir only; queue add direct; popup retained"
+            finally:
+                shutil.rmtree(nested_dir, ignore_errors=True)
 
         self.check("preference: folder analysis from browse and library", folder_analysis_both_entries)
 
