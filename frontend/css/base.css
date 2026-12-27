@@ -4,6 +4,12 @@
     --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e;
     --err:#ef4444; --warn:#f59e0b; --hl:#1e3a52;
     --meta-w:340px;   /* 元数据固定内容宽度：拖动只遮挡，不重排 */
+    /* 圆角 / 描边 / 投影 / 间距令牌：统一组件观感，减少贴边色块的粗糙感 */
+    --radius-sm:6px; --radius-md:8px; --radius-lg:12px;
+    --ring:rgba(56,189,248,.32);
+    --shadow-sm:0 1px 2px rgba(0,0,0,.35);
+    --shadow-md:0 6px 20px rgba(0,0,0,.38);
+    --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px;
 
     /* ---- 列表排版令牌（Typography 模块运行时按行高推导并覆盖） ----
        默认值对应「标准」档 52px 行高，保证 JS 未执行前首屏也不跑版。 */

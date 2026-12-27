@@ -2630,7 +2630,15 @@ class PreferenceStore:
             except Exception:
                 pass
 
-    def add_offline_task(self, directory: Any, include_subdirs: bool = True) -> Dict[str, Any]:
+    def add_offline_task(self, directory: Any, include_subdirs: bool = True,
+                         force: bool = False) -> Dict[str, Any]:
+        """把文件夹加入离线队列，并做三层自动去重：
+
+        1. 同目录同范围：reuse 已有任务（existing）；
+        2. 结果已是最新模型：默认提示 redundant，不重复入队（force=True 才强制重算）；
+        3. 已被上层目录（含子目录）覆盖：返回 covered，不重复入队。
+        另外，新增“含子目录”任务时会顺带吸收其覆盖的等待/已停止子任务，避免重复计算。
+        """
         p = _norm_local_dir(directory)
         if not p or not os.path.isdir(p):
             return {"ok": False, "error": "目录不存在或不是本地目录"}
@@ -2638,14 +2646,32 @@ class PreferenceStore:
             return {"ok": False, "error": "目录不在允许的本地范围内"}
         inc = 1 if include_subdirs else 0
         now = time.time()
+        active = self.active_model()
+        active_id = int(active["id"]) if active else 0
+        result = "queued"
+        tid = 0
+        existing = False
+        message = ""
         with self._lock:
             with _conn() as c:
                 row = c.execute("SELECT id,status FROM offline_tasks WHERE dir=? AND include_subdirs=?",
                                 (p, inc)).fetchone()
                 if row:
                     tid = int(row["id"])
-                    existing = row["status"] in ("waiting", "running")
-                    if not existing:
+                    existing = True
+                    st = str(row["status"] or "")
+                    if st == "done" and not force:
+                        r = c.execute(
+                            "SELECT model_id FROM analysis_cache WHERE dir=? AND include_subdirs=? "
+                            "ORDER BY updated_at DESC LIMIT 1", (p, inc)).fetchone()
+                        if r and active_id and int(r["model_id"] or 0) == active_id:
+                            result = "redundant"
+                            message = "该文件夹的结果已是最新模型，无需重复入队"
+                    elif st in ("waiting", "running"):
+                        result = "existing"
+                    else:
+                        # paused / error / done(过期)：重新排队
+                        result = "existing"
                         c.execute(
                             "UPDATE offline_tasks SET status='waiting', progress_done=0, progress_total=0, "
                             "model_id=0, model_version='', error='', created_at=?, updated_at=?, "
@@ -2653,16 +2679,51 @@ class PreferenceStore:
                             (now, now, tid),
                         )
                 else:
-                    total = int(c.execute("SELECT COUNT(*) FROM offline_tasks").fetchone()[0])
-                    if total >= 200:
-                        return {"ok": False, "error": "离线队列已满（最多 200 项）"}
-                    cur = c.execute(
-                        "INSERT INTO offline_tasks(dir,include_subdirs,status,created_at,updated_at) "
-                        "VALUES(?,?,?,?,?)", (p, inc, "waiting", now, now),
-                    )
-                    tid = int(cur.lastrowid)
-                    existing = False
-        return {"ok": True, "id": tid, "existing": bool(existing), "status": self.offline_status()}
+                    if not force:
+                        r = c.execute(
+                            "SELECT model_id FROM analysis_cache WHERE dir=? AND include_subdirs=? "
+                            "ORDER BY updated_at DESC LIMIT 1", (p, inc)).fetchone()
+                        if r and active_id and int(r["model_id"] or 0) == active_id:
+                            result = "redundant"
+                            message = "该文件夹的结果已是最新模型，无需重复入队"
+                        else:
+                            rows = c.execute(
+                                "SELECT id,dir,include_subdirs FROM offline_tasks "
+                                "WHERE status IN ('waiting','running','paused')").fetchall()
+                            for rr in rows:
+                                other = _norm_local_dir(rr["dir"])
+                                if other and other != p and bool(rr["include_subdirs"]) and _under(p, other):
+                                    result = "covered"
+                                    tid = int(rr["id"])
+                                    message = "已被上层目录的离线任务覆盖（含子目录），无需重复入队"
+                                    break
+                    if result == "queued":
+                        total = int(c.execute("SELECT COUNT(*) FROM offline_tasks").fetchone()[0])
+                        if total >= 200:
+                            return {"ok": False, "error": "离线队列已满（最多 200 项）"}
+                        cur = c.execute(
+                            "INSERT INTO offline_tasks(dir,include_subdirs,status,created_at,updated_at) "
+                            "VALUES(?,?,?,?,?)", (p, inc, "waiting", now, now),
+                        )
+                        tid = int(cur.lastrowid)
+                        # 新增“含子目录”任务：吸收已被它覆盖的等待/已停止子任务
+                        if inc:
+                            rows = c.execute(
+                                "SELECT id,dir FROM offline_tasks WHERE status IN ('waiting','paused') "
+                                "AND include_subdirs=0").fetchall()
+                            absorbed = 0
+                            for rr in rows:
+                                sub = _norm_local_dir(rr["dir"])
+                                if sub and sub != p and _under(sub, p):
+                                    c.execute("DELETE FROM offline_tasks WHERE id=?", (int(rr["id"]),))
+                                    absorbed += 1
+                            if absorbed:
+                                message = "已并入上层目录，并移除了 " + str(absorbed) + " 个重复子任务"
+        out = {"ok": True, "id": tid, "existing": existing, "result": result,
+               "status": self.offline_status()}
+        if message:
+            out["message"] = message
+        return out
 
     def remove_offline_task(self, task_id: Any) -> Dict[str, Any]:
         try:
@@ -3368,6 +3429,172 @@ class PreferenceStore:
         tree = [finish(root["children"][k]) for k in sorted(root["children"].keys(), key=_natural_key)]
         return {"ok": True, "count": len(folders), "folders": folders, "tree": tree,
                 "activeModelId": active_id}
+
+    def _folder_status_one(self, directory: str, active_id: int) -> Dict[str, Any]:
+        """单个文件夹的分析状态（统一状态机）：供文件管理目录行徽标使用。
+
+        状态：unanalyzed / queued / running / stopped / done / stale。
+        优先级：内存运行/停止任务 > 离线任务 > 分析缓存。
+        """
+        p = _norm_local_dir(directory)
+        if not p or not os.path.isdir(p) or not _allowed_local_path(p):
+            return {"path": local_uri(p) if p else "", "status": "unanalyzed", "taskId": 0,
+                    "done": 0, "total": 0, "modelVersion": "", "stale": False,
+                    "error": False, "includeSubdirs": True}
+        out = {"path": local_uri(p), "status": "unanalyzed", "taskId": 0,
+               "done": 0, "total": 0, "modelVersion": "", "stale": False,
+               "error": False, "includeSubdirs": True}
+        running_job = None
+        stopped_job = None
+        try:
+            with self._lock:
+                for j in self._jobs.values():
+                    if not isinstance(j, dict) or _norm_local_dir(j.get("dir")) != p:
+                        continue
+                    st = j.get("status")
+                    if st == "running":
+                        running_job = j
+                    elif st == "stopped":
+                        stopped_job = j
+        except Exception:
+            pass
+        if running_job:
+            out.update({"status": "running", "taskId": int(running_job.get("offlineTaskId") or 0),
+                        "done": int(running_job.get("done") or 0),
+                        "total": int(running_job.get("total") or 0),
+                        "includeSubdirs": bool(running_job.get("includeSubdirs"))})
+            return out
+        if stopped_job:
+            out.update({"status": "stopped", "done": int(stopped_job.get("done") or 0),
+                        "total": int(stopped_job.get("total") or 0),
+                        "includeSubdirs": bool(stopped_job.get("includeSubdirs"))})
+            return out
+        try:
+            with _conn() as c:
+                row = c.execute(
+                    "SELECT id,status,include_subdirs,progress_done,progress_total FROM offline_tasks "
+                    "WHERE dir=? ORDER BY id DESC LIMIT 1", (p,)).fetchone()
+            if row:
+                st = str(row["status"] or "")
+                out["taskId"] = int(row["id"])
+                out["includeSubdirs"] = bool(row["include_subdirs"])
+                out["done"] = int(row["progress_done"] or 0)
+                out["total"] = int(row["progress_total"] or 0)
+                if st == "running":
+                    out["status"] = "running"
+                elif st == "waiting":
+                    out["status"] = "queued"
+                elif st == "paused":
+                    out["status"] = "stopped"
+                elif st == "error":
+                    out["status"] = "stopped"
+                    out["error"] = True
+                elif st == "done":
+                    out["status"] = "done"
+                else:
+                    out["status"] = "queued"
+                return out
+        except Exception:
+            pass
+        try:
+            with _conn() as c:
+                r = c.execute(
+                    "SELECT model_id, result, include_subdirs, updated_at FROM analysis_cache "
+                    "WHERE dir=? ORDER BY updated_at DESC LIMIT 1", (p,)).fetchone()
+            if r:
+                mid = int(r["model_id"] or 0)
+                out["includeSubdirs"] = bool(r["include_subdirs"])
+                out["stale"] = bool(not active_id or mid != active_id)
+                out["status"] = "stale" if out["stale"] else "done"
+                try:
+                    data = json.loads(r["result"] or "{}")
+                    cts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+                    out["done"] = int(cts.get("analyzed") or 0)
+                    out["total"] = int(cts.get("total") or 0)
+                    out["modelVersion"] = str(data.get("modelVersion") or "")
+                except Exception:
+                    pass
+                return out
+        except Exception:
+            pass
+        return out
+
+    def folder_status(self, dirs: Any) -> Dict[str, Any]:
+        """批量查询文件夹分析状态（只读缓存/任务，不触发任何计算）。"""
+        active = self.active_model()
+        active_id = int(active["id"]) if active else 0
+        src = dirs if isinstance(dirs, (list, tuple)) else [dirs]
+        items = [self._folder_status_one(str(d or ""), active_id) for d in src]
+        return {"ok": True, "items": items, "activeModelId": active_id}
+
+    def analysis_tasks(self) -> Dict[str, Any]:
+        """任务中心：合并离线任务与已分析文件夹为一张统一列表（不触发任何计算）。"""
+        active = self.active_model()
+        active_id = int(active["id"]) if active else 0
+        tasks: List[Dict[str, Any]] = []
+        seen: Dict[Tuple[str, int], int] = {}
+        try:
+            with _conn() as c:
+                rows = c.execute("SELECT * FROM offline_tasks ORDER BY id ASC").fetchall()
+        except Exception:
+            rows = []
+        for r in rows:
+            p = _norm_local_dir(r["dir"])
+            if not p:
+                continue
+            st = str(r["status"] or "")
+            status = {"waiting": "queued", "running": "running", "paused": "stopped",
+                      "done": "done", "error": "failed"}.get(st, "queued")
+            mid = int(r["model_id"] or 0)
+            stale = bool(active_id and mid and mid != active_id)
+            item = {
+                "key": p, "dir": local_uri(p), "name": os.path.basename(p) or p,
+                "includeSubdirs": bool(r["include_subdirs"]), "status": status,
+                "taskId": int(r["id"]), "done": int(r["progress_done"] or 0),
+                "total": int(r["progress_total"] or 0),
+                "modelVersion": r["model_version"] or "", "stale": stale,
+                "error": r["error"] or "", "updatedAt": r["updated_at"], "source": "task",
+            }
+            tasks.append(item)
+            seen[(p, bool(r["include_subdirs"]))] = len(tasks) - 1
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT dir, include_subdirs, result, updated_at, model_id FROM analysis_cache "
+                    "ORDER BY updated_at DESC").fetchall()
+        except Exception:
+            rows = []
+        for r in rows:
+            p = _norm_local_dir(r["dir"])
+            inc = bool(r["include_subdirs"])
+            if not p or (p, inc) in seen:
+                continue
+            try:
+                data = json.loads(r["result"] or "{}")
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            cts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+            mid = int(r["model_id"] or 0)
+            stale = bool(not active_id or mid != active_id)
+            partial = bool(data.get("partial"))
+            status = "stopped" if partial else "done"
+            tasks.append({
+                "key": p, "dir": local_uri(p), "name": os.path.basename(p) or p,
+                "includeSubdirs": inc, "status": status, "taskId": 0,
+                "done": int(cts.get("analyzed") or 0), "total": int(cts.get("total") or 0),
+                "modelVersion": str(data.get("modelVersion") or ""), "stale": stale,
+                "error": "", "updatedAt": r["updated_at"], "source": "cache",
+            })
+            seen[(p, inc)] = len(tasks) - 1
+        order = {"running": 0, "queued": 1, "stopped": 2, "failed": 3, "done": 4}
+        tasks.sort(key=lambda t: (order.get(t["status"], 9), -float(t.get("updatedAt") or 0)))
+        counts = {s: 0 for s in ("queued", "running", "stopped", "failed", "done")}
+        for t in tasks:
+            if t["status"] in counts:
+                counts[t["status"]] += 1
+        return {"ok": True, "tasks": tasks, "counts": counts, "activeModelId": active_id}
 
     def _pending_track_row(self, path: str) -> Dict[str, Any]:
         """未分析曲目的占位行：只读文件名，不探测音频，统一归入不确定。"""

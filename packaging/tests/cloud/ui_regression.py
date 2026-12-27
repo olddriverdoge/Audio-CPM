@@ -2448,7 +2448,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
               const t = document.getElementById('pref-semantic-debug').textContent || '';
               return t.indexOf('语义缓存') >= 0 && t.indexOf('音乐概念') >= 0;
             }""", timeout=8000)
-            dbg = page.inner_text("#pref-semantic-debug")
+            dbg = page.evaluate("() => document.getElementById('pref-semantic-debug').textContent || ''")
             self.require("语义缓存" in dbg and "音乐概念" in dbg, f"semantic debug text missing: {dbg[:120]}")
             return "module counts + manual train + plain-language report + semantic debug"
 
@@ -2464,25 +2464,37 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.evaluate("() => App.browse(%s)" % json.dumps(fx["ui_pref_dir"]))
                 page.wait_for_function("() => App.path && App.path.indexOf('Pref Folder') >= 0", timeout=10000)
                 page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 3", timeout=10000)
-                page.wait_for_timeout(400)
+                page.wait_for_function("() => document.querySelectorAll('#view1 .item.dir[data-dir-path]').length >= 1", timeout=8000)
+                page.wait_for_timeout(500)
                 before_path = page.evaluate("() => App.path")
                 before_rows = page.locator("#view1 .item.file").count()
 
-                # 1) 文件管理页直接「加入离线队列」：只入队（仅当前目录），不弹窗、不立即分析
+                # 0) 分段页签：文件默认激活；标题栏/工具栏的重复入口已移除
+                seg = page.evaluate("""() => ({
+                  filesActive: document.getElementById('browse-seg-files').classList.contains('active'),
+                  prefActive: document.getElementById('browse-seg-pref').classList.contains('active'),
+                  oldHeadBtn: !!document.getElementById('fw-browse-pref-head-btn'),
+                  oldSortBtn: !!document.getElementById('browse-pref-btn'),
+                  oldQueueBtn: !!document.getElementById('browse-pref-queue-btn')
+                })""")
+                self.require(seg["filesActive"] and not seg["prefActive"] and
+                             not seg["oldHeadBtn"] and not seg["oldSortBtn"] and not seg["oldQueueBtn"],
+                             f"browse seg / removed duplicate entries invalid: {seg}")
+
+                # 1) 目录行直接显示分析状态：未分析的子文件夹显示「未分析」徽标，点它默认加入离线队列（不弹浮窗）
+                page.wait_for_function("""() => {
+                  const b = document.querySelector('#view1 .item.dir[data-dir-path] .pref-dir-badge');
+                  return b && (b.textContent || '').indexOf('未分析') >= 0;
+                }""", timeout=8000)
                 with page.expect_response(
                         lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST",
                         timeout=10000) as qi:
-                    page.click("#browse-pref-queue-btn")
-                qr = qi.value
-                qj = qr.json()
-                self.require(qr.status == 200 and qj.get("ok") is True, f"browse queue add failed: {qj}")
-                qtasks = (qj.get("status") or {}).get("tasks") or []
-                qtask = next((t for t in qtasks if t.get("id") == qj.get("id")), {})
-                self.require(qtask.get("status") == "waiting" and qtask.get("includeSubdirs") is False and
-                             "Pref Folder" in (qtask.get("dir") or ""),
-                             f"browse queue should add current folder only without running: {qtask}")
+                    page.locator("#view1 .item.dir[data-dir-path] .pref-dir-badge").first.click()
+                qj = qi.value.json()
+                self.require(qi.value.status == 200 and qj.get("ok") is True and qj.get("result") == "queued",
+                             f"unanalyzed dir badge should default-queue: {qj}")
                 self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
-                             "join queue should not open analysis popup")
+                             "badge queue should not open analysis popup")
                 rem = page.evaluate("""async id => {
                   const r = await fetch('/api/preference/offline/remove', {method:'POST',
                     headers:{'Content-Type':'application/json'}, body: JSON.stringify({id})});
@@ -2490,8 +2502,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 }""", qj.get("id"))
                 self.require(rem.get("ok") is True, f"cleanup offline task failed: {rem}")
 
-                # 2) 点击「喜好分析」：在文件管理内联切换，不弹独立浮窗、不自动分析；只列当前目录
-                page.click("#browse-pref-btn")
+                # 2) 分段页签切到「喜好分析」：内联切换、不弹浮窗、不自动分析；只列当前目录
+                page.click("#browse-seg-pref")
                 page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
                 page.wait_for_function("() => document.getElementById('view1').classList.contains('hidden')", timeout=3000)
                 self.require(page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')"),
@@ -2514,10 +2526,11 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     nestedRows: rows('#browse-pref-view .pref-result-row').filter(r => (r.title || '').indexOf('Nested Deep') >= 0).length,
                     uncertainText: document.getElementById('bpv-uncertain-list').innerText || '',
                     tagsText: document.getElementById('browse-pref-tags').innerText || '',
-                    sortHidden: document.querySelector('#fw-browse .sortbar').classList.contains('hidden')
+                    sortHidden: document.querySelector('#fw-browse .sortbar').classList.contains('hidden'),
+                    segPrefActive: document.getElementById('browse-seg-pref').classList.contains('active')
                   };
                 }""")
-                self.require(info["sortHidden"] and "仅当前目录" in info["meta"] and "不含子目录" in info["meta"],
+                self.require(info["sortHidden"] and info["segPrefActive"] and "仅当前目录" in info["meta"] and "不含子目录" in info["meta"],
                              f"analysis view should replace browse list and stay current-folder only: {info}")
                 self.require(info["liked"] == 0 and info["disliked"] == 0 and info["uncertain"] == 3 and
                              info["likedRows"] == 0 and info["dislikedRows"] == 0 and
@@ -2586,8 +2599,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.locator('#browse-pref-tags [data-bpv-tag=""]').click()
                 page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=3000)
 
-                # 5) 返回正常浏览：不改变当前路径/文件列表，可再次切回且直接读缓存不重算
-                page.click("#browse-pref-back")
+                # 5) 返回文件：不改变当前路径/文件列表，可再次切回且直接读缓存不重算
+                page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
                 self.require(page.evaluate("() => App.path") == before_path, "analysis changed App.path")
                 self.require(page.locator("#view1 .item.file").count() == before_rows, "returning from analysis changed browse rows")
@@ -2600,17 +2613,17 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     Api.prefAnalyze = function() { window.__bpvAnalyzeCalls++; return window.__bpvOrigAnalyze.apply(this, arguments); };
                   }
                 }""")
-                page.click("#browse-pref-btn")
+                page.click("#browse-seg-pref")
                 page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
                 page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
                 self.require(page.evaluate("() => window.__bpvAnalyzeCalls") == 0,
                              "re-entering analysis view should restore cached folder result without re-analyzing")
                 self.require(page.locator("#browse-pref-view .pref-result-row").count() == 3,
                              "cached inline analysis rows missing")
-                page.click("#browse-pref-back")
+                page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=3000)
 
-                # 6) 曲库入口「喜好分析」：跳到文件管理的「喜好分析」视图；浮窗仅管理并可点「查看」跳到同一视图
+                # 6) 曲库入口「喜好分析」：跳到文件管理的「喜好分析」视图（分段页签切到喜好分析）
                 page.evaluate("""async (dir) => {
                   const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
                   await post('/api/library/config', {dirs:[dir]});
@@ -2635,48 +2648,27 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
                 lib_view = page.evaluate("""() => ({
                   rows: document.querySelectorAll('#browse-pref-view .pref-result-row').length,
-                  headText: (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim(),
-                  headVisible: !!(document.getElementById('fw-browse-pref-head-btn').offsetParent),
+                  segPrefActive: document.getElementById('browse-seg-pref').classList.contains('active'),
                   tags: document.getElementById('browse-pref-tags').innerText || ''
                 })""")
-                self.require(lib_view["rows"] == 3 and lib_view["headVisible"] and lib_view["headText"] == "返回浏览" and lib_view["tags"].strip(),
-                             f"library jump should show cached tagged inline view with visible head toggle: {lib_view}")
-                # 顶部标题栏入口：返回普通浏览时是「喜好分析」，点击可再次进入
-                page.click("#fw-browse-pref-head-btn")
+                self.require(lib_view["rows"] == 3 and lib_view["segPrefActive"] and lib_view["tags"].strip(),
+                             f"library jump should show cached tagged inline view with seg switched: {lib_view}")
+                # 分段页签「文件」返回普通浏览
+                page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
-                head_normal = page.evaluate("""() => ({
-                  text: (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim(),
-                  visible: !!(document.getElementById('fw-browse-pref-head-btn').offsetParent),
-                  sortVisible: !!(document.getElementById('browse-pref-btn').offsetParent)
-                })""")
-                self.require(head_normal["text"] == "喜好分析" and head_normal["visible"] and head_normal["sortVisible"],
-                             f"browse head/sortbar analysis entry should be visible: {head_normal}")
-                with page.expect_response(lambda r: "/api/preference/analysis_cache" in r.url and r.request.method == "GET", timeout=8000):
-                    page.click("#fw-browse-pref-head-btn")
-                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
-                # 浮窗只做管理：没有加入离线队列/曲目结果区，顶部「查看」跳回内嵌视图
+                # 任务中心只做管理：没有曲目结果区，点「查看」跳回内嵌视图
                 page.evaluate("App.openModule('analysis')")
                 page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-                page.wait_for_function("""() => {
-                  const p = document.getElementById('pref-analysis-progress').textContent || '';
-                  return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
-                }""", timeout=8000)
+                page.wait_for_function("() => document.querySelectorAll('#pref-tc-list .pref-tc-row').length >= 1", timeout=8000)
                 manage = page.evaluate("""() => ({
-                  queueAdd: !!document.getElementById('pref-analysis-queue-add'),
-                  likedList: !!document.getElementById('pref-liked-list'),
-                  sections: document.querySelectorAll('#pref-analysis .pref-result-list').length,
-                  viewText: (document.getElementById('pref-analysis-view').textContent || '').trim(),
-                  hint: (document.getElementById('pref-analysis-manage-hint').textContent || ''),
-                  stopHidden: document.getElementById('browse-pref-stop').classList.contains('hidden'),
-                  resumeHidden: document.getElementById('browse-pref-resume').classList.contains('hidden')
+                  resultLists: document.querySelectorAll('#pref-analysis .pref-result-list').length,
+                  filters: document.querySelectorAll('#pref-tc-filters [data-tc-filter]').length,
+                  gate: document.getElementById('pref-offline-status').textContent || ''
                 })""")
-                self.require(not manage["queueAdd"] and not manage["likedList"] and manage["sections"] == 0,
-                             f"analysis popup should be management-only, no result lists/queue-add: {manage}")
-                self.require(manage["viewText"] == "查看" and "文件管理" in manage["hint"] and
-                             manage["stopHidden"] and manage["resumeHidden"],
-                             f"analysis popup management hints/buttons invalid: {manage}")
+                self.require(manage["resultLists"] == 0 and manage["filters"] >= 5,
+                             f"analysis task center layout invalid: {manage}")
                 with page.expect_response(lambda r: "/api/preference/analysis_cache" in r.url and r.request.method == "GET", timeout=8000):
-                    page.click("#pref-analysis-view")
+                    page.locator("#pref-tc-list [data-tc-view]").first.click()
                 page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden') && !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=6000)
                 page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=6000)
                 # 底栏播放条不被文件管理浮窗遮挡
@@ -2690,78 +2682,74 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                           inBar: !!(hit && hit.closest('#player-bar'))};
                 }""")
                 self.require(bar_hit["visible"] and bar_hit["inBar"], f"browse analysis float blocked bottom playback bar: {bar_hit}")
-                page.click("#browse-pref-back")
+                page.click("#browse-seg-files")
                 page.evaluate("App.openModule('library')")
                 page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=4000)
                 page.wait_for_timeout(250)
                 self.require(page.locator("#lib-list .lib-row[data-path]").count() == lib_rows_before,
                              "library list changed after jumping to browse analysis view")
-                return "browse inline analysis: pending 3 → analyzed 3 with tags/filter; head+sortbar entries; popup management-only; view jumps to inline"
+                return "seg tab + dir badges; unanalyzed badge queues; pending 3 -> analyzed 3 with tags/filter; task-center view jumps to inline"
             finally:
                 shutil.rmtree(nested_dir, ignore_errors=True)
 
         self.check("preference: folder analysis from browse and library", folder_analysis_both_entries)
 
 
-        def analysis_history_and_offline_ui():
+        def analysis_task_center_ui():
             page.evaluate("App.openModule('analysis')")
             page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-            page.wait_for_function("""() => {
-              const p = document.getElementById('pref-analysis-progress').textContent || '';
-              return p.indexOf('已恢复上次分析结果') >= 0 || p.indexOf('分析完成') >= 0;
-            }""", timeout=15000)
-            # 浮窗只做管理：不含结果列表和加入离线队列按钮
-            popup_manage = page.evaluate("""() => ({
-              queueAdd: !!document.getElementById('pref-analysis-queue-add'),
-              resultLists: document.querySelectorAll('#pref-analysis .pref-result-list').length,
-              viewBtn: (document.getElementById('pref-analysis-view').textContent || '').trim(),
-              hint: document.getElementById('pref-analysis-manage-hint').textContent || ''
-            })""")
-            self.require(not popup_manage["queueAdd"] and popup_manage["resultLists"] == 0 and
-                         popup_manage["viewBtn"] == "查看" and "文件管理" in popup_manage["hint"],
-                         f"popup management-only layout invalid: {popup_manage}")
-            # 已分析文件夹：按目录树展示，点击文件夹跳到文件管理内嵌视图
-            page.click("#pref-analysis-history-toggle")
-            page.wait_for_function("() => !document.getElementById('pref-analysis-history').classList.contains('hidden')", timeout=3000)
-            page.wait_for_function("() => document.querySelectorAll('#pref-analysis-tree [data-tree-dir]').length >= 1", timeout=8000)
-            hist_count = int((page.inner_text("#pref-analysis-history-count") or '0').strip() or 0)
-            self.require(hist_count >= 1, f"history count not shown: {hist_count}")
-            first = page.locator("#pref-analysis-tree [data-tree-dir]").first
-            tree_dir = first.get_attribute("data-tree-dir")
-            self.require("Pref Folder" in (tree_dir or ""), f"unexpected tree node: {tree_dir}")
-            first.click()
-            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden') && !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=8000)
-            page.wait_for_function("() => (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析 3/3') >= 0", timeout=8000)
-            self.require(page.locator("#browse-pref-view .pref-result-row").count() == 3,
-                         "history tree click did not open inline result rows")
-            self.require(page.evaluate("() => (document.getElementById('fw-browse-pref-head-btn').textContent || '').trim()") == "返回浏览",
-                         "history jump should expose visible head return button")
+            page.wait_for_function("() => (document.getElementById('pref-offline-status').textContent || '').indexOf('调度') >= 0", timeout=8000)
+            gate = page.inner_text("#pref-offline-status")
+            self.require("80%" in gate and "每 5 分钟" in gate, f"task center gate text incomplete: {gate}")
+            filters = page.evaluate("() => [...document.querySelectorAll('#pref-tc-filters [data-tc-filter]')].map(b => ({f: b.dataset.tcFilter, text: b.textContent || ''}))")
+            self.require(any(f["f"] == "" for f in filters) and any(f["f"] == "queued" for f in filters) and
+                         any(f["f"] == "running" for f in filters) and any(f["f"] == "done" for f in filters),
+                         f"task center filters missing: {filters}")
+            # 上一用例分析过的 ui_pref_dir 应作为「已完成」出现在合并列表里
+            page.wait_for_function("() => [...document.querySelectorAll('#pref-tc-list .pref-tc-row')].some(r => (r.textContent || '').indexOf('Pref Folder') >= 0 && r.dataset.tcStatus === 'done')", timeout=8000)
+            # 筛选「已完成」只留下 done 行
+            page.locator('#pref-tc-filters [data-tc-filter="done"]').click()
+            page.wait_for_function("() => document.querySelectorAll('#pref-tc-list .pref-tc-row').length >= 1 && [...document.querySelectorAll('#pref-tc-list .pref-tc-row')].every(r => r.dataset.tcStatus === 'done')", timeout=8000)
+            # 用一个新的未分析文件夹入队，验证「队列中」筛选与移除
+            base = Path(fx["ui_pref_dir"].replace("local:", "")).parent
+            work = base / "Task Center Queue Folder"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * 1.0)
+            for i in range(2):
+                freq = 300 + i * 120
+                with wave.open(str(work / f"Q{i + 1}.wav"), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+                    w.writeframes(b"".join(struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * k / rate))) for k in range(n)))
+            ref = "local:" + str(work)
+            try:
+                page.evaluate("App.openModule('browse')")
+                page.evaluate("(p) => App.browse(p)", ref)
+                page.wait_for_function("() => App.path && App.path.indexOf('Task Center Queue Folder') >= 0", timeout=10000)
+                page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 2", timeout=10000)
+                page.wait_for_timeout(300)
+                page.click("#browse-seg-pref")
+                page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
+                with page.expect_response(lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST", timeout=8000) as qai:
+                    page.click("#browse-pref-queue")
+                qaj = qai.value.json()
+                self.require(qaj.get("ok") is True and qaj.get("result") == "queued", f"fresh folder queue add failed: {qaj}")
+                page.evaluate("App.openModule('analysis')")
+                page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
+                page.locator('#pref-tc-filters [data-tc-filter="queued"]').click()
+                page.wait_for_function("() => [...document.querySelectorAll('#pref-tc-list .pref-tc-row')].some(r => (r.textContent || '').indexOf('Task Center Queue Folder') >= 0 && r.dataset.tcStatus === 'queued')", timeout=8000)
+                page.click("#pref-tc-list [data-tc-remove]")
+                page.wait_for_function("() => ![...document.querySelectorAll('#pref-tc-list .pref-tc-row')].some(r => (r.textContent || '').indexOf('Task Center Queue Folder') >= 0)", timeout=8000)
+                page.click("#pref-analysis-close")
+                page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
+                return "task center merges queue + analyzed folders; status filter; gate 5min/80%; queue remove"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
 
-            # 离线队列：在内嵌视图里加入；回到管理浮窗查看 5 分钟/80% 规则并移除
-            with page.expect_response(lambda r: "/api/preference/offline/add" in r.url and r.request.method == "POST", timeout=8000) as qai:
-                page.click("#browse-pref-queue")
-            qaj = qai.value.json()
-            self.require(qaj.get("ok") is True and qaj.get("id"), f"inline queue add failed: {qaj}")
-            page.evaluate("App.openModule('analysis')")
-            page.wait_for_function("() => !document.getElementById('pref-analysis').classList.contains('hidden')", timeout=5000)
-            page.click("#pref-analysis-offline-toggle")
-            page.wait_for_function("() => !document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
-            page.wait_for_function("() => (document.getElementById('pref-offline-status').textContent || '').indexOf('每 5 分钟') >= 0", timeout=8000)
-            status_text = page.inner_text("#pref-offline-status")
-            self.require("80%" in status_text and "下次检查" in status_text, f"offline status text incomplete: {status_text}")
-            page.wait_for_function("() => document.querySelectorAll('#pref-offline-list .pref-offline-row').length >= 1", timeout=8000)
-            row_text = page.inner_text("#pref-offline-list")
-            self.require("Pref Folder" in row_text and "等待" in row_text, f"queued folder row invalid: {row_text}")
-            page.click("#pref-offline-list [data-offline-remove]")
-            page.wait_for_function("() => document.querySelectorAll('#pref-offline-list .pref-offline-row').length === 0", timeout=8000)
-            self.require("队列为空" in page.inner_text("#pref-offline-list"), "offline queue empty hint missing")
-            page.click("#pref-analysis-offline-toggle")
-            page.wait_for_function("() => document.getElementById('pref-analysis-offline').classList.contains('hidden')", timeout=3000)
-            page.click("#pref-analysis-close")
-            page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden')", timeout=4000)
-            return f"history tree ({hist_count} folders) jumps to inline view; offline panel shows 5min/80% gate and queue remove"
+        self.check("preference: analysis task center (merged queue + analyzed folders)", analysis_task_center_ui)
 
-        self.check("preference: analysis history tree and offline queue controls", analysis_history_and_offline_ui)
 
         def analysis_stop_resume_ui():
             base = Path(fx["pref_dir"].replace("local:", "")).parent
@@ -2787,13 +2775,13 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.evaluate("App.openModule('browse')")
                 page.evaluate("(p) => App.browse(p)", ref)
                 page.wait_for_function("() => App.path && App.path.indexOf('Stop UI Folder') >= 0", timeout=10000)
-                # 上一个用例可能把文件管理留在分析视图；这里先回到普通浏览，再验证标题栏入口
+                # 上一个用例可能把文件管理留在分析视图；这里先回到普通浏览
                 page.evaluate("() => { if (PrefUI.browsePrefActive()) PrefUI.exitBrowsePref(); }")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=5000)
                 page.wait_for_function("() => document.querySelectorAll('#view1 .item.file').length >= 16", timeout=10000)
                 page.wait_for_timeout(300)
-                # 用文件管理标题栏的显眼入口进入
-                page.click("#fw-browse-pref-head-btn")
+                # 用分段页签的显眼入口进入
+                page.click("#browse-seg-pref")
                 page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=5000)
                 page.wait_for_function("() => (document.getElementById('browse-pref-status').textContent || '').indexOf('还没有分析结果') >= 0", timeout=10000)
                 initial = page.evaluate("""() => ({
@@ -2850,7 +2838,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(cache.get("hit") is True and cst.get("partial") is False and
                              int((cst.get("counts") or {}).get("pending") or 0) == 0,
                              f"resumed UI analysis cache incomplete: {cst.get('partial')} {cst.get('counts')}")
-                page.click("#browse-pref-back")
+                page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden')", timeout=4000)
                 return f"inline stop kept {stopped['rows']} analyzed + {stopped['pending']} pending; resume finished 16/16"
             finally:

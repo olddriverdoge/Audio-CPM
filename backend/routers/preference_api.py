@@ -135,6 +135,18 @@ async def pref_analysis_folders(request: Request):
     return _json(out)
 
 
+async def pref_analysis_tasks(request: Request):
+    out = await run_in_threadpool(preference.analysis_tasks)
+    return _json(out)
+
+
+async def pref_folders_status(request: Request):
+    data = await body(request)
+    dirs = data.get("dirs") if isinstance(data.get("dirs"), list) else None
+    out = await run_in_threadpool(preference.folder_status, dirs)
+    return _json(out)
+
+
 async def pref_offline_status(request: Request):
     out = await run_in_threadpool(preference.offline_status)
     return _json(out)
@@ -146,7 +158,8 @@ async def pref_offline_add(request: Request):
     if include is None:
         include = data.get("include_subdirs", True)
     out = await run_in_threadpool(preference.add_offline_task,
-                                  data.get("dir") or data.get("path") or "", bool(include))
+                                  data.get("dir") or data.get("path") or "", bool(include),
+                                  bool(data.get("force")))
     return _json(out, 200 if out.get("ok") else 400)
 
 
@@ -200,6 +213,8 @@ routes = [
     Route('/api/preference/analysis_resume', pref_analysis_resume, methods=['POST']),
     Route('/api/preference/analysis_cache', pref_analysis_cache, methods=['GET']),
     Route('/api/preference/analysis_folders', pref_analysis_folders, methods=['GET']),
+    Route('/api/preference/analysis_tasks', pref_analysis_tasks, methods=['GET']),
+    Route('/api/preference/folders_status', pref_folders_status, methods=['POST']),
     Route('/api/preference/offline/status', pref_offline_status, methods=['GET']),
     Route('/api/preference/offline/add', pref_offline_add, methods=['POST']),
     Route('/api/preference/offline/remove', pref_offline_remove, methods=['POST']),

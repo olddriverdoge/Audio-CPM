@@ -103,8 +103,10 @@ const Api = (() => {
     prefAnalysisCache: (dir, includeSubdirs) => jfetch('/api/preference/analysis_cache?dir=' + enc(dir || '') +
       '&includeSubdirs=' + (includeSubdirs === false ? '0' : '1')),
     prefAnalysisFolders: () => jfetch('/api/preference/analysis_folders'),
+    prefAnalysisTasks: () => jfetch('/api/preference/analysis_tasks'),
+    prefFoldersStatus: (dirs) => jpost('/api/preference/folders_status', {dirs: dirs || []}),
     prefOfflineStatus: () => jfetch('/api/preference/offline/status'),
-    prefOfflineAdd: (dir, includeSubdirs) => jpost('/api/preference/offline/add', {dir, includeSubdirs: includeSubdirs !== false}),
+    prefOfflineAdd: (dir, includeSubdirs, force) => jpost('/api/preference/offline/add', {dir, includeSubdirs: includeSubdirs !== false, force: !!force}),
     prefOfflineRemove: id => jpost('/api/preference/offline/remove', {id: Number(id) || 0}),
     prefOfflineClear: () => jpost('/api/preference/offline/clear', {}),
     prefOfflineCheck: () => jpost('/api/preference/offline/check', {}),

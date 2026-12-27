@@ -1100,7 +1100,7 @@ const App = (() => {
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
     const MODULE_LABEL = {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
-      audio: '音频输出', pref: '个人喜好', analysis: '喜好分析', space: '空间管理', meta: '元数据', log: '日志'
+      audio: '音频输出', pref: '个人喜好模型', analysis: '喜好分析', space: '空间管理', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
@@ -1242,25 +1242,20 @@ const App = (() => {
     if (prefBatchBtn) prefBatchBtn.addEventListener('click', () => {
       if (typeof PrefUI !== 'undefined' && bv) PrefUI.openBatch(bv.selected());
     });
-    const browsePrefBtn = document.getElementById('browse-pref-btn');
-    if (browsePrefBtn) browsePrefBtn.addEventListener('click', () => {
+    /* 文件管理分段页签：文件 / 喜好分析（删除原标题栏与工具栏三个重复入口） */
+    const segFiles = document.getElementById('browse-seg-files');
+    const segPref = document.getElementById('browse-seg-pref');
+    const switchBrowseTab = tab => {
       if (typeof PrefUI === 'undefined') return;
-      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
-      PrefUI.toggleBrowsePrefView(currentPath);
-    });
-    const browsePrefHeadBtn = document.getElementById('fw-browse-pref-head-btn');
-    if (browsePrefHeadBtn) browsePrefHeadBtn.addEventListener('click', () => {
-      if (typeof PrefUI === 'undefined') return;
-      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
-      PrefUI.toggleBrowsePrefView(currentPath);
-    });
-    /* 文件管理页直接「加入离线队列」：只入队，不立即分析；充电且 SOC>80% 时统一调度 */
-    const browsePrefQueueBtn = document.getElementById('browse-pref-queue-btn');
-    if (browsePrefQueueBtn) browsePrefQueueBtn.addEventListener('click', () => {
-      if (typeof PrefUI === 'undefined') return;
-      if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
-      PrefUI.addFolderToOfflineQueue(currentPath, false);
-    });
+      if (tab === 'pref') {
+        if (!currentPath || currentPath.indexOf('dav:') === 0) { Utils.toast('当前不是本地目录', 'warn'); return; }
+        PrefUI.enterBrowsePref(currentPath);
+      } else {
+        PrefUI.exitBrowsePref();
+      }
+    };
+    if (segFiles) segFiles.addEventListener('click', () => switchBrowseTab('files'));
+    if (segPref) segPref.addEventListener('click', () => switchBrowseTab('pref'));
     /* 目标目录树头部的“展开/收起”：之前只有函数没有绑定按钮，点了完全没反应 */
     const treeExpand = document.getElementById('tree-expand-one');
     const treeCollapse = document.getElementById('tree-collapse-all');

@@ -108,6 +108,7 @@ function createBrowseView(cfg) {
           '</span>' +
           '<span class="name">' + esc(d.name) + '</span>' +
           '<span class="mtime">' + Utils.fmtTime(d.mtime) + '</span>' +
+          '<span class="pref-dir-badge" data-pref-dir-badge-path="' + esc(d.path) + '"></span>' +
           '</div>';
         continue;
       }
@@ -153,7 +154,8 @@ function createBrowseView(cfg) {
             (dsel ? ' checked' : '') + '>'
           : '') +
         '</div>' +
-        '<div class="tile-name" title="' + esc(d.name) + '">' + esc(d.name) + '</div></div>';
+        '<div class="tile-name" title="' + esc(d.name) + '">' + esc(d.name) + '</div>' +
+        '<span class="pref-dir-badge" data-pref-dir-badge-path="' + esc(d.path) + '"></span></div>';
     };
     const fileHtml = f => {
       const sel = st.sel.has(f.path);

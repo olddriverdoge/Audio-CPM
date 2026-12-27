@@ -1131,12 +1131,12 @@ class ApiRegression:
                          f"offline soc gate should be >80%: {sch}")
             self.require(float(sch.get("nextCheckAt") or 0) > 0 and sch.get("started") is True,
                          f"scheduler thread should be started with nextCheckAt: {sch}")
-            add = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True})
+            add = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True, "force": True})
             self.require(add.get("ok") is True and add.get("id"), f"offline add: {add}")
-            dup = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True})
+            dup = self.jpost("/api/preference/offline/add", {"dir": fx["pref_dir"], "includeSubdirs": True, "force": True})
             self.require(dup.get("ok") is True and dup.get("existing") is True and dup.get("id") == add.get("id"),
                          f"duplicate offline add should reuse task: {dup}")
-            add2 = self.jpost("/api/preference/offline/add", {"dir": fx["ui_pref_dir"], "includeSubdirs": False})
+            add2 = self.jpost("/api/preference/offline/add", {"dir": fx["ui_pref_dir"], "includeSubdirs": False, "force": True})
             self.require(add2.get("ok") is True and add2.get("id"), f"offline add2: {add2}")
             for battery, why in (({"charging": False, "percent": 95}, "not charging"),
                                  ({"charging": True, "percent": 80}, "soc == 80")):
@@ -1183,6 +1183,73 @@ class ApiRegression:
             return "5min/80% gate: rejects off-power & ==80, runs both queued folders, caches results"
 
         self.check("offline queue only runs when charging and SOC > 80", offline_queue_gate)
+
+
+        def analysis_status_and_dedup():
+            base = Path(fx["pref_dir"].replace("local:", "")).parent
+            work = base / "Status Folder"
+            child = work / "Child"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            child.mkdir(parents=True)
+            rate = 8000
+            n = int(rate * 1.0)
+            def mk(p: Path, freq: int):
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+                    w.writeframes(b"".join(struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * k / rate))) for k in range(n)))
+            mk(work / "A.wav", 220); mk(work / "B.wav", 440); mk(child / "C.wav", 880)
+            ref = "local:" + str(work)
+            child_ref = "local:" + str(child)
+            try:
+                fs = self.jpost("/api/preference/folders_status", {"dirs": [ref, child_ref]})
+                items = {it.get("path"): it for it in (fs.get("items") or [])}
+                self.require(fs.get("ok") is True and items.get(ref, {}).get("status") == "unanalyzed" and
+                             items.get(child_ref, {}).get("status") == "unanalyzed",
+                             f"folders_status should mark fresh dirs unanalyzed: {fs}")
+                an = self.jpost("/api/preference/analyze", {"dir": ref, "includeSubdirs": False})
+                self.require(an.get("ok") is True and an.get("job"), f"analyze status folder failed: {an}")
+                job = an.get("job")
+                st = {}
+                deadline = time.time() + 40
+                while time.time() < deadline:
+                    st = self.jget("/api/preference/analysis_state", params={"job": job})
+                    if not st.get("running"):
+                        break
+                    time.sleep(0.2)
+                self.require(not st.get("running"), f"status folder analysis did not finish: {st}")
+                # 已完成且结果最新 → redundant
+                add = self.jpost("/api/preference/offline/add", {"dir": ref, "includeSubdirs": False})
+                self.require(add.get("ok") is True and add.get("result") == "redundant",
+                             f"fresh done folder should be redundant: {add}")
+                # force 重新入队 → queued
+                addf = self.jpost("/api/preference/offline/add", {"dir": ref, "includeSubdirs": False, "force": True})
+                self.require(addf.get("ok") is True and addf.get("result") == "queued" and addf.get("id"),
+                             f"force re-queue failed: {addf}")
+                fs2 = self.jpost("/api/preference/folders_status", {"dirs": [ref]})
+                it2 = {x.get("path"): x for x in (fs2.get("items") or [])}
+                self.require(it2.get(ref, {}).get("status") == "queued",
+                             f"folders_status should reflect queued after add: {fs2}")
+                rem = self.jpost("/api/preference/offline/remove", {"id": addf.get("id")})
+                self.require(rem.get("ok") is True, f"remove forced task failed: {rem}")
+                # 父目录含子目录 → 子目录入队被覆盖
+                par = self.jpost("/api/preference/offline/add", {"dir": ref, "includeSubdirs": True})
+                self.require(par.get("ok") is True and par.get("result") == "queued", f"parent queue failed: {par}")
+                ch = self.jpost("/api/preference/offline/add", {"dir": child_ref, "includeSubdirs": False})
+                self.require(ch.get("ok") is True and ch.get("result") == "covered",
+                             f"child under incl-subdir parent should be covered: {ch}")
+                at = self.jget("/api/preference/analysis_tasks")
+                self.require(at.get("ok") is True and isinstance(at.get("tasks"), list) and
+                             any("Status Folder" in (t.get("dir") or "") for t in (at.get("tasks") or [])),
+                             f"analysis_tasks should merge queue+cache: {at.get('tasks')}")
+                rem2 = self.jpost("/api/preference/offline/remove", {"id": par.get("id")})
+                self.require(rem2.get("ok") is True, f"cleanup parent task failed: {rem2}")
+                return "folder_status + redundant/covered/force dedup + analysis_tasks merge"
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+
+        self.check("preference: folder status and offline dedup (redundant/covered)", analysis_status_and_dedup)
 
         def _make_wav_folder(parent: Path, name: str, count: int, seconds: float = 1.2):
             work = parent / name

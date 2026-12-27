@@ -329,3 +329,95 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
   padding:7px 9px;
 }
 .pref-offline-chip.paused{border-color:rgba(253,230,138,.5); background:rgba(253,230,138,.14); color:#fde68a}
+
+/* ---------- 文件管理：分段页签（文件 | 喜好分析） ---------- */
+.browse-seg{
+  flex:0 0 auto; display:flex; align-items:center; gap:2px; margin:6px 2px 0;
+  padding:2px; border:1px solid var(--border); border-radius:var(--radius-md);
+  background:var(--panel);
+}
+.browse-seg-btn{
+  border:1px solid transparent; background:transparent; color:var(--muted);
+  padding:4px 14px; border-radius:var(--radius-sm); font-size:12.5px; font-weight:600;
+  cursor:pointer; transition:background .15s,color .15s,border-color .15s; font-family:inherit;
+}
+.browse-seg-btn:hover{color:var(--text); background:var(--panel2)}
+.browse-seg-btn.active{
+  color:#eaf6ff; background:rgba(56,189,248,.16); border-color:var(--ring);
+}
+.browse-seg-hint{flex:1 1 auto; min-width:0; margin-left:8px; color:var(--muted);
+  font-size:10.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+
+/* ---------- 目录行分析状态徽标 ---------- */
+.pref-dir-badge{
+  flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center;
+  max-width:70px; overflow:hidden; white-space:nowrap; font-size:9.5px; line-height:1.2;
+  padding:1px 6px; border-radius:999px; margin-left:2px; cursor:pointer;
+  border:1px solid var(--border); color:var(--muted); user-select:none;
+}
+.pref-dir-badge:empty{display:none}
+.pref-dir-badge.unanalyzed{color:#cbd5e1; background:rgba(255,255,255,.04); border-color:var(--border)}
+.pref-dir-badge.queued{color:#fde68a; background:rgba(251,191,36,.12); border-color:rgba(251,191,36,.32)}
+.pref-dir-badge.running{color:#bde7ff; background:rgba(86,190,255,.14); border-color:rgba(86,190,255,.4)}
+.pref-dir-badge.stopped{color:#fcd7b6; background:rgba(251,146,60,.14); border-color:rgba(251,146,60,.4)}
+.pref-dir-badge.done{color:#86efac; background:rgba(74,222,128,.12); border-color:rgba(74,222,128,.32)}
+.pref-dir-badge.stale{color:#fcd34d; background:rgba(253,224,71,.10); border-color:rgba(253,224,71,.36)}
+.tile .pref-dir-badge{position:absolute; top:4px; right:4px; max-width:56px}
+
+/* ---------- 任务中心（喜好分析浮窗） ---------- */
+.pref-tc-gate{
+  margin:7px 2px 0; padding:6px 9px; border-radius:var(--radius-md); flex:0 0 auto;
+  border:1px solid rgba(86,190,255,.20); background:rgba(86,190,255,.07);
+  color:#cfe8ff; font-size:10.5px; line-height:1.5;
+}
+.pref-tc-filters{
+  display:flex; gap:4px; flex-wrap:wrap; align-items:center; padding:8px 2px 0; flex:0 0 auto;
+}
+.pref-tc-filter{
+  display:inline-flex; align-items:center; gap:4px; padding:3px 10px; border-radius:999px;
+  border:1px solid var(--border); background:var(--panel2); color:var(--muted);
+  font-size:11px; cursor:pointer; font-family:inherit; transition:background .15s,color .15s,border-color .15s;
+}
+.pref-tc-filter em{font-style:normal; font-variant-numeric:tabular-nums; opacity:.85}
+.pref-tc-filter:hover{border-color:var(--accent); color:var(--text)}
+.pref-tc-filter.active{
+  background:rgba(56,189,248,.18); border-color:var(--ring); color:#eaf6ff; font-weight:600;
+}
+.pref-tc-list{
+  flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;
+  display:flex; flex-direction:column; gap:5px; padding:7px 2px 0;
+}
+.pref-tc-row{
+  display:flex; align-items:center; gap:8px; padding:7px 8px; border-radius:var(--radius-md);
+  border:1px solid rgba(255,255,255,.08); background:rgba(255,255,255,.025);
+}
+.pref-tc-chip{
+  flex:0 0 auto; font-size:10px; padding:2px 7px; border-radius:999px;
+  border:1px solid var(--border); color:var(--muted);
+}
+.pref-tc-chip.queued{color:#fde68a; border-color:rgba(251,191,36,.35); background:rgba(251,191,36,.08)}
+.pref-tc-chip.running{color:#bde7ff; border-color:rgba(86,190,255,.45); background:rgba(86,190,255,.12)}
+.pref-tc-chip.stopped{color:#fcd7b6; border-color:rgba(251,146,60,.4); background:rgba(251,146,60,.10)}
+.pref-tc-chip.done{color:#86efac; border-color:rgba(74,222,128,.35); background:rgba(74,222,128,.08)}
+.pref-tc-chip.error{color:#fecaca; border-color:rgba(248,113,113,.4); background:rgba(239,68,68,.10)}
+.pref-tc-main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:1px}
+.pref-tc-path{font-size:11.5px; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-tc-sub{font-size:9.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-tc-actions{display:flex; gap:4px; flex:0 0 auto}
+.pref-tc-actions .small{padding:2px 7px; font-size:10px}
+.pref-tc-actions .small.primary{background:rgba(86,190,255,.22); border-color:rgba(86,190,255,.62); color:#fff; font-weight:600}
+.pref-tc-actions .small:last-child{margin-right:0}
+.pref-tc-bar{display:flex; gap:6px; align-items:center; padding:8px 2px 2px; flex:0 0 auto}
+.pref-tc-bar .small{white-space:nowrap}
+
+/* ---------- 个人喜好模型：状态卡 / 诊断折叠 / 引导 ---------- */
+.pref-details summary{
+  cursor:pointer; list-style:none; user-select:none; display:flex; align-items:center; gap:8px;
+}
+.pref-details summary::-webkit-details-marker{display:none}
+.pref-details summary::before{content:'▸'; color:#9fdfff; font-size:11px}
+.pref-details[open] summary::before{content:'▾'}
+.pref-debug-wrap{display:flex; flex-direction:column; gap:6px; margin-top:6px}
+.pref-debug-wrap .small{align-self:flex-start}
+.pref-guide{border-color:rgba(253,224,71,.28); background:rgba(253,224,71,.05)}
+.pref-guide .pref-section-title{display:flex; align-items:center; justify-content:space-between}
