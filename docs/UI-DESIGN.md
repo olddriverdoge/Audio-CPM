@@ -104,9 +104,9 @@
 
 统一组件（样式集中到 `frontend/css/controls.css`，命名前缀 `ac-`，逐步替换散落手写样式）：
 
-- **进度条 `ac-progress`**：确定性进度（`done/total`）+ 可选文字标注；不确定进度（indeterminate）用于无法得知总量时。**同一进度只出现一处**，不得同时在 meta 行与状态行重复。
-- **状态徽标 `ac-chip`**：统一的状态色（queued=灰、running=蓝、stopped=橙、done=绿、failed=红、pending=灰）。
-- **空态 `ac-empty`**：统一「未开始 / 进行中 / 无结果」三种空态文案与图标。
+- **进度条 `ac-progress`**：确定性进度（`done/total`）+ 可选文字标注；不确定进度（indeterminate）用于无法得知总量时。**同一进度只出现一处**，不得同时在 meta 行与状态行重复。任务面板（转码/重命名/元数据批处理）与任务中心、内嵌分析视图共用本组件。
+- **状态徽标 `ac-chip`**：统一的状态色（queued=灰、running=蓝、stopped=橙、done=绿、failed=红、pending=灰）。任务中心与各状态徽标一律使用本组件，不再维护 `.pref-tc-chip` 等重复实现。
+- **空态 `ac-empty`**：统一「未开始 / 进行中 / 无结果」三种空态文案与图标；列表/面板内的行内空文案统一走 `.detail-empty`（controls.css 单一来源，与 ac-empty 同族）。
 - **按钮分级**：`primary`（主操作，每屏至多 1 个）/ 默认 / `danger`（破坏性）/ 文本按钮。danger 操作必须二次确认。
 - **标签筛选 `ac-tag`**：带统计值的可点 chip，选中态高亮，`全部 N` 始终在首位。
 - **列表行**：行高、列宽、徽标位、行内波形与 seek 交互统一；目录徽标在第一列，未分析默认隐藏标签。
@@ -138,6 +138,14 @@
   --z-base:1; --z-float:100; --z-overlay:200; --z-toast:300;
 }
 ```
+
+2026-12-27 起全模块已 token 化，`base.css` 的 `:root` 还扩展了以下语义组（详见 `frontend/css/base.css`，其余样式表/JS 内联样式禁止再写颜色与字号字面量）：
+
+- 文字阶：`--text-strong / --text-bright / --text-soft / --text-faint`；`--on-accent`（强调底上的深字）、`--accent-text`（浅蓝高亮字）、`--accent-hover`、`--accent-2`、`--indigo`。
+- 面板阶：`--bg-0 / --bg-2 / --panel3 / --panel4 / --border-strong`。
+- 状态扩展：`--ok-text / --ok-bg / --err-bg / --warn-bg / --orange*`。
+- 透明度阶梯（玻璃白 `--glass-*`、黑遮罩 `--scrim-*`、背景遮罩 `--scrim-bg-*`、面板遮罩 `--scrim-panel-*`、语义色 `--accent-* / --run-* / --warn-* / --queued-* / --err-* / --ok-glow-* / --muted-*`）。
+- 字号阶梯：`--fs-badge(9px) / --fs-caption(9.5) / --fs-small(10) / --fs-tiny(10.5) / --fs-compact(11) / --fs-detail(11.5) / --fs-btn(12) / --fs-ui(12.5) / --fs-base(13) / --fs-sub(14) / --fs-h3(15) / --fs-h1(16) / --fs-h0(17) / --fs-hero(18) / --fs-big(22) / --fs-huge(26) / --fs-giant(31)`。
 
 行高/字号/列宽沿用现有 `--row-h`、`--fs-*`、`--w-*` 变量；后续新增尺寸一律走变量。
 
@@ -172,8 +180,8 @@
 
 ## 9. 已知待统一清单（落地顺序）
 
-- [ ] 任务中心可见「立即分析」运行中任务（第 3 节）
-- [ ] 内嵌分析视图进度条化，消除进度重复（第 4/6 节）
-- [ ] 三入口职责与跳转规则落实（第 2.3 节）
-- [ ] 全模块 token 替换硬编码颜色/字号（第 5 节）
-- [ ] 统一按钮分级 / chip / 空态 / 标签筛选（第 4 节）
+- [x] 任务中心可见「立即分析」运行中任务（第 3 节）
+- [x] 内嵌分析视图进度条化，消除进度重复（第 4/6 节）
+- [x] 三入口职责与跳转规则落实（第 2.3 节）
+- [x] 全模块 token 替换硬编码颜色/字号（第 5 节，2026-12-27 完成，颜色/字号字面量清零）
+- [x] 统一按钮分级 / chip / 空态 / 标签筛选（第 4 节，任务面板进度条接入 ac-progress、任务中心徽标接入 ac-chip、空态单一来源）

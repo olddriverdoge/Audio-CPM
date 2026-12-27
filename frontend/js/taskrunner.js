@@ -328,8 +328,8 @@ const TaskRunner = (() => {
   async function runTask(cfg) {
     if (typeof Logs !== 'undefined') Logs.clear('process');
     const bar = document.getElementById('progress-bar');
-    bar.style.width = '0%';
-    bar.classList.remove('indeterminate');
+    bar.querySelector('i').style.width = '0%';
+    bar.classList.remove('ac-progress-ind');
     document.getElementById('progress-status').textContent = '启动任务...';
     document.getElementById('task-status').textContent = '';
     setRunning(true);
@@ -414,7 +414,7 @@ const TaskRunner = (() => {
     const cb = document.getElementById('cancel-btn');
     if (cb) { cb.disabled = false; cb.textContent = '取消'; }
     const bar = document.getElementById('progress-bar');
-    bar.classList.remove('indeterminate');
+    bar.classList.remove('ac-progress-ind');
     document.getElementById('progress-status').textContent = '已取消';
     document.getElementById('task-status').textContent = '⊘';
     lg('warn', '任务已取消');
@@ -428,7 +428,7 @@ const TaskRunner = (() => {
         lg('info', '[' + ev.phase + '] 共 ' + totalFiles + ' 个文件 @ ' + ev.folder);
         if (ev.cover) lg('info', '封面: ' + ev.cover);
         document.getElementById('progress-status').textContent = ev.phase + ': 0 / ' + totalFiles;
-        bar.classList.add('indeterminate');
+        bar.classList.add('ac-progress-ind');
         break;
       case 'probe':
         lg('info', '[probe] ' + bname(ev.file));
@@ -436,8 +436,8 @@ const TaskRunner = (() => {
       case 'file_progress':
         if (totalFiles > 0) {
           const overall = ((ev.index - 1) + (ev.percent / 100)) / totalFiles * 100;
-          bar.classList.remove('indeterminate');
-          bar.style.width = Math.min(99, overall).toFixed(1) + '%';
+          bar.classList.remove('ac-progress-ind');
+          bar.querySelector('i').style.width = Math.min(99, overall).toFixed(1) + '%';
         }
         document.getElementById('progress-status').textContent =
           '处理 ' + ev.index + '/' + totalFiles + ' · ' + bname(ev.file) + ' · ' + ev.percent + '%';
@@ -452,8 +452,8 @@ const TaskRunner = (() => {
             '  ' + (ev.error || ''));
         }
         if (totalFiles > 0) {
-          bar.classList.remove('indeterminate');
-          bar.style.width = (doneFiles / totalFiles * 100).toFixed(1) + '%';
+          bar.classList.remove('ac-progress-ind');
+          bar.querySelector('i').style.width = (doneFiles / totalFiles * 100).toFixed(1) + '%';
         }
         document.getElementById('progress-status').textContent = '进度 ' + doneFiles + ' / ' + totalFiles;
         break;
@@ -473,8 +473,8 @@ const TaskRunner = (() => {
     const cb = document.getElementById('cancel-btn');
     if (cb) { cb.disabled = false; cb.textContent = '取消'; }
     const bar = document.getElementById('progress-bar');
-    bar.classList.remove('indeterminate');
-    bar.style.width = '100%';
+    bar.classList.remove('ac-progress-ind');
+    bar.querySelector('i').style.width = '100%';
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     if (ok) {
       document.getElementById('progress-status').textContent = '完成 · 用时 ' + elapsed + 's';

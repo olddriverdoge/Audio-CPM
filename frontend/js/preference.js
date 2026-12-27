@@ -1110,7 +1110,7 @@ const PrefUI = (() => {
     queued: {chip: '队列中', cls: 'queued'},
     running: {chip: '分析中', cls: 'running'},
     stopped: {chip: '已停止', cls: 'stopped'},
-    failed: {chip: '失败', cls: 'error'},
+    failed: {chip: '失败', cls: 'failed'},
     done: {chip: '已完成', cls: 'done'},
   };
 
@@ -1162,7 +1162,7 @@ const PrefUI = (() => {
     const countNote = (st === 'running' && Number(t.total || 0) > 0)
       ? '<span class="pref-tc-count">' + (t.done || 0) + ' / ' + (t.total || 0) + '</span>' : '';
     return '<div class="pref-tc-row" data-tc-status="' + esc(st) + '">' +
-      '<span class="pref-tc-chip ' + esc(info.cls) + '">' + esc(stopping ? '停止中' : info.chip) + '</span>' +
+      '<span class="ac-chip ' + esc(info.cls) + '">' + esc(stopping ? '停止中' : info.chip) + '</span>' +
       '<div class="pref-tc-main"><span class="pref-tc-path" title="' + esc(p) + '">' + esc(baseName(p)) + '</span>' +
       '<span class="pref-tc-sub" title="' + esc(sub.join(' · ')) + '">' + esc(sub.join(' · ')) + '</span>' +
       prog + '</div>' + countNote +

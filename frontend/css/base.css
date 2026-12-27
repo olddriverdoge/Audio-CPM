@@ -25,6 +25,56 @@
     --state-done:#86efac; --state-done-bg:rgba(74,222,128,.08); --state-done-bd:rgba(74,222,128,.35);
     --state-failed:#fecaca; --state-failed-bg:rgba(239,68,68,.10); --state-failed-bd:rgba(248,113,113,.40);
 
+    /* ---- 全模块统一语义扩展（第 5 节）：其余样式表禁止再写颜色字面量 ---- */
+    --text-strong:#ffffff; --text-bright:#cfd6e2; --text-soft:#cbd5e1; --text-faint:#8b93a3;
+    --on-accent:#0b1220; --accent-text:#9fdfff; --accent-hover:#0ea5e9;
+    --accent-2:#3d7cf0; --indigo:#818cf8; --border-strong:#5b6b7d;
+    --bg-0:#0a0e13; --bg-2:#171b22; --panel3:#232a34; --panel4:#2a2f39;
+    --ok-text:#9ee7b8; --ok-bg:#1f3328; --err-bg:#3a2024; --warn-bg:#3a2f1c;
+    --orange:#fb923c; --orange-weak:rgba(251,146,60,.12);
+    --orange-bd:rgba(251,146,60,.40); --orange-hi:rgba(251,146,60,.82); --orange-lo:rgba(251,146,60,.18);
+    /* 玻璃白 / 黑遮罩 / 面板遮罩透明度阶梯（按语义取档） */
+    --glass-3:rgba(255,255,255,.03); --glass-4:rgba(255,255,255,.04);
+    --glass-6:rgba(255,255,255,.06); --glass-8:rgba(255,255,255,.08);
+    --glass-10:rgba(255,255,255,.10); --glass-12:rgba(255,255,255,.12);
+    --glass-14:rgba(255,255,255,.14); --glass-16:rgba(255,255,255,.16);
+    --glass-20:rgba(255,255,255,.20); --glass-25:rgba(255,255,255,.25);
+    --glass-30:rgba(255,255,255,.30); --glass-60:rgba(255,255,255,.60);
+    --glass-75:rgba(255,255,255,.75); --glass-80:rgba(255,255,255,.80);
+    --glass-90:rgba(255,255,255,.90);
+    --scrim-10:rgba(0,0,0,.10); --scrim-15:rgba(0,0,0,.15); --scrim-25:rgba(0,0,0,.25);
+    --scrim-35:rgba(0,0,0,.35); --scrim-45:rgba(0,0,0,.45); --scrim-50:rgba(0,0,0,.50);
+    --scrim-55:rgba(0,0,0,.55); --scrim-60:rgba(0,0,0,.60); --scrim-70:rgba(0,0,0,.70);
+    --scrim-80:rgba(0,0,0,.80); --scrim-90:rgba(0,0,0,.90);
+    --scrim-bg-10:rgba(8,13,19,.10); --scrim-bg-16:rgba(8,13,19,.16);
+    --scrim-bg-25:rgba(8,13,19,.25); --scrim-bg-30:rgba(8,13,19,.30);
+    --scrim-bg-35:rgba(8,13,19,.35); --scrim-bg-38:rgba(8,13,19,.38);
+    --scrim-bg-50:rgba(8,13,19,.50); --scrim-bg-60:rgba(8,13,19,.60);
+    --scrim-bg-80:rgba(8,13,19,.80);
+    --scrim-panel-42:rgba(8,14,22,.42); --scrim-panel-70:rgba(13,20,28,.70);
+    --scrim-panel-82:rgba(17,24,32,.82); --scrim-panel-90:rgba(17,24,32,.90);
+    --scrim-panel-97:rgba(13,18,24,.97);
+    /* 语义色透明度阶梯 */
+    --accent-10:rgba(56,189,248,.10); --accent-15:rgba(56,189,248,.15);
+    --accent-20:rgba(56,189,248,.20); --accent-30:rgba(56,189,248,.30);
+    --accent-45:rgba(56,189,248,.45); --accent-55:rgba(56,189,248,.55);
+    --accent-80:rgba(56,189,248,.80);
+    --run-08:rgba(86,190,255,.08); --run-12:rgba(86,190,255,.12);
+    --run-20:rgba(86,190,255,.20); --run-30:rgba(86,190,255,.30);
+    --run-45:rgba(86,190,255,.45); --run-60:rgba(86,190,255,.60);
+    --run-80:rgba(86,190,255,.80);
+    --ok-glow-25:rgba(122,220,140,.25); --ok-glow-55:rgba(122,220,140,.55);
+    --ok-glow-60:rgba(110,231,183,.60);
+    --warn-10:rgba(251,191,36,.10); --warn-28:rgba(251,191,36,.28);
+    --warn-55:rgba(251,191,36,.55);
+    --queued-16:rgba(253,230,138,.16); --queued-25:rgba(253,230,138,.25);
+    --queued-70:rgba(253,230,138,.70);
+    --err-20:rgba(239,68,68,.20); --err-60:rgba(248,113,113,.60);
+    --err-80:rgba(248,113,113,.80);
+    --muted-10:rgba(148,163,184,.10); --muted-30:rgba(148,163,184,.30);
+    --muted-50:rgba(148,163,184,.50);
+    --accent-ring:rgba(56,189,248,.35);
+
     /* ---- 列表排版令牌（Typography 模块运行时按行高推导并覆盖） ----
        默认值对应「标准」档 52px 行高，保证 JS 未执行前首屏也不跑版。 */
     --row-h:52px;
@@ -32,6 +82,11 @@
     --fs-list-meta:12.38px;
     --fs-list-head:12.22px;
     --fs-tile:12.22px;
+    /* 字号阶梯（第 5 节）：全模块界面字号一律走变量，禁止再写字号字面量 */
+    --fs-badge:9px; --fs-caption:9.5px; --fs-small:10px; --fs-tiny:10.5px;
+    --fs-compact:11px; --fs-detail:11.5px; --fs-btn:12px; --fs-ui:12.5px;
+    --fs-base:13px; --fs-sub:14px; --fs-h3:15px; --fs-h1:16px; --fs-h0:17px;
+    --fs-hero:18px; --fs-big:22px; --fs-huge:26px; --fs-giant:31px;
     --thumb:33.8px;
     --w-size:67px;
     --w-mtime:125px;
@@ -43,32 +98,32 @@
   html,body{height:100%}
   body{margin:0;background:var(--bg);color:var(--text);overflow:hidden;
        font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-       font-size:14px;line-height:1.45}
+       font-size:var(--fs-sub);line-height:1.45}
   a{color:var(--accent);text-decoration:none}
   a:hover{text-decoration:underline}
   .hidden{display:none!important}
-  h3{color:var(--accent);font-size:11px;margin:9px 0 4px;font-weight:600;
+  h3{color:var(--accent);font-size:var(--fs-compact);margin:9px 0 4px;font-weight:600;
      text-transform:uppercase;letter-spacing:.5px}
   h3:first-child{margin-top:0}
 
   /* 顶栏开关：顺序自动播放 */
   #btn-autoplay.on{color:var(--accent);border-color:var(--accent);
-    box-shadow:0 0 0 1px rgba(56,189,248,.35) inset}
+    box-shadow:0 0 0 1px var(--accent-ring) inset}
 
 /* ---- Android 触控基础优化（G3）与 WebDAV 时间条 ---- */
 .item.file, .item.dir { min-height: var(--row-h, 52px); }
 .tile { border-radius: 10px; }
-.item.sel { box-shadow: inset 3px 0 0 #fb923c; }
+.item.sel { box-shadow: inset 3px 0 0 var(--orange); }
 .tree-row { min-height: 44px; }
-.tree-row.active { background: rgba(251,146,60,.12); }
+.tree-row.active { background: var(--orange-weak); }
 #movebar { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
 .pb-wave.time-only .wave-base, .pb-wave.time-only .wave-hi { display: none; }
 .pb-wave.time-only {
   background: linear-gradient(90deg,
-    rgba(251,146,60,.82) 0%,
-    rgba(251,146,60,.82) var(--pb-pct, 0%),
-    rgba(251,146,60,.18) var(--pb-pct, 0%),
-    rgba(251,146,60,.18) 100%);
+    var(--orange-hi) 0%,
+    var(--orange-hi) var(--pb-pct, 0%),
+    var(--orange-lo) var(--pb-pct, 0%),
+    var(--orange-lo) 100%);
   border-radius: 6px;
 }
 

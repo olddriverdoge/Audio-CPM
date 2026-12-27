@@ -96,18 +96,11 @@
 - **UI 回归**：基线在 `ad453a2` 为 `67 / 72`（5 项历史失败）；纳入下列播放管理 WIP 修复后最新为 **`69 / 72`**（2 项修复：`play manager album entry opens current track album`、`float page runs play manager only`；剩余 3 项见第 6 节）。
 - 全量语法检查通过：`py_compile` + `node --check`。
 
-### 3.3 进行中（WIP，工作区有未提交改动，见 git diff）
+### 3.3 已解决（2026-12-27 工作账号会话，随 0.8.33 提交）
 
-当前改动文件：
-- `frontend/js/playpanel.js`
-- `frontend/css/workbench.css`
-
-目的（针对 5 项历史失败）：
-1. 点「声谱/频谱」展开时走完整动作：`showSpectrum()`（自动收起播放列表 + 展开声谱区），而不是只切 `sfCollapsed` 导致声谱被列表挤没。
-2. 浮窗模式 `showFloatLayout()` 默认 `sfCollapsed = false`（播放列表 + 内嵌声谱同时可见）。
-3. CSS：`.pf-sf-sec` 常驻显式 head（不再 `display:none`），body 由 `.play-float.pf-sf-live` 控制显示，确保浮窗模式下声谱 head/body 可见且不破坏普通模式。
-
-**验证结果（已实测）**：UI 回归由 `67/72` 提升为 **`69/72`**，修复了 `play manager album entry opens current track album` 与 `float page runs play manager only`。剩余 3 项失败原因见第 6.1 节：看起来是旧用例仍假设「起播自动展开声谱 / 点列表展开声谱」，而现行产品约定是「声谱默认收起，只有用户主动点『声谱/频谱』才展开」——需要与用户确认/按现行设计更新用例，**不要为了迎合旧断言把默认展开改回去**。
+- 3.2 的 WIP（`playpanel.js` / `workbench.css`）已提交（`0b1d2f2`）。
+- 剩余 3 项 UI 历史失败按 6.1 建议处理完毕：用例改为先点 `#pf-sf-toggle` 再断言；同时修复了淡出时 `.pf-pref` 只降透明不退出布局导致谱面不能铺满窗口的问题；声谱模式页签断言只统计两个 `data-sf-mode` 页签。UI 回归 **72/72**。
+- 全模块颜色/字号 token 化完成（`base.css` 扩展语义 token 阶梯；硬编码颜色/字号清零）；任务面板进度条接入 `ac-progress`、任务中心徽标接入 `ac-chip`、空态样式单一来源。
 
 ---
 
@@ -184,21 +177,15 @@ timeout 600 python3 packaging/tests/cloud/run_cloud_suite.py --no-api --port 0 -
 
 ## 6. 已知问题 / 风险 / 未决点
 
-### 6.1 UI 剩余 3 项历史失败（最新 69/72）
+### 6.1 UI 剩余 3 项历史失败（已解决，2026-12-27）
 
-> 说明：原先 5 项中的 `play manager album entry opens current track album` 与 `float page runs play manager only` 已经被 3.3 的 WIP 修复；当前仅剩以下 3 项。
+> 原 5 项历史失败中的 2 项（`play manager album entry opens current track album`、`float page runs play manager only`）已在 `0b1d2f2` 修复；剩余 3 项由 0.8.33 会话按下列方式解决，UI 回归 **72/72**。
 
-1. `playing opens embedded spectrum, standalone module removed` — 起播后等 `#pf-sf-host #spectrum-float` 可见超时。
-   - 现状：`playpanel.js` 中 `sfCollapsed` 默认 `true`（注释：声谱/频谱每次打开从收起开始，只有用户主动点才展开），起播不会自动展开；旧用例假设点歌自动展开。
-2. `spectrum embedded, swipe mode, 50% visuals and config` — `spectrum not embedded in play manager`。
-   - 用例在未点 `#pf-sf-toggle` 的情况下期待已嵌入（同样基于旧自动展开假设）。
-3. `play manager 10s idle dim and lock` — `idle spectrum data should sit at 50% opacity`。
-   - 用例通过点 `#pf-q-toggle` 期待展开声谱，但现行逻辑下收起态 `sfCollapsed=true` 不会嵌入，故 canvas 非预期状态。
+1. `playing opens embedded spectrum, standalone module removed` — 用例已改为显式点 `#pf-sf-toggle`（展开动作自动收起播放列表）后再断言内嵌与透明画布。
+2. `spectrum embedded, swipe mode, 50% visuals and config` — 用例已改为点 `#pf-sf-toggle` 展开后再断言嵌入；声谱模式页签断言改为 `#pf-sf-sec .pf-sf-mode[data-sf-mode]`（VFX 按钮不再计入）。
+3. `play manager 10s idle dim and lock` — 用例已改为点 `#pf-sf-toggle` 展开后等 10 秒淡化；同时修复 `.pf-pref`（喜好条）淡出时只降透明、仍占 33px 布局空间导致谱面不能铺满窗口的问题（改为 `display:none` 退出布局）。
 
-**建议处理（接手时确认）**：
-- 产品约定「声谱默认收起，用户点 `#pf-sf-toggle` 才展开」与用户此前偏好（「拼铺声谱默认关闭、仅选中时自动展开」）一致，**不要改回默认自动展开**；
-- 若确认如此，将这 3 条 UI 用例改为先点 `#pf-sf-toggle`（或显式 `showSpectrum()`）再断言嵌入/50% 透明度/idle dim；若用户其实希望起播自动展开，再改 `player.js` / `playpanel.js` 起播链路并同步 `docs/UI-DESIGN.md`。
-- 相关位置：`frontend/js/playpanel.js`（`sfCollapsed` / `paintSfState` / `showSpectrum` / `showFloatLayout`）、`frontend/js/spectrum.js`（`setEmbedded`）、`frontend/css/workbench.css`（`.pf-sf-sec` / `.pf-sf-live`）、`packaging/tests/cloud/ui_regression.py`（上述 3 个用例）。
+产品约定保持不变：**声谱/频谱默认收起，用户点 `#pf-sf-toggle` 才展开**，与用户「拼铺声谱默认关闭、仅选中时自动展开」的偏好一致。
 
 ### 6.2 WIP 验证结果（已实测，2026-12-27）
 

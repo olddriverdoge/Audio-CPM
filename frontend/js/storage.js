@@ -179,8 +179,8 @@
           + '</div>';
       }).join('');
       return '<div class="space-card" style="margin-bottom:7px">'
-        + '<div class="space-row-title" style="font-size:12.5px">' + esc(db.title)
-        + ' <span class="space-badge" style="border-color:rgba(255,255,255,.18);color:var(--muted)">' + esc(db.file) + '</span>'
+        + '<div class="space-row-title" style="font-size:var(--fs-ui)">' + esc(db.title)
+        + ' <span class="space-badge" style="border-color:var(--glass-16);color:var(--muted)">' + esc(db.file) + '</span>'
         + '<span class="space-size" style="margin-left:auto">' + esc(fmtBytes(db.bytes)) + '</span></div>'
         + rows
         + '<div class="space-actions-row"><button type="button" class="space-btn wide" data-vacuum="' + esc(db.id) +

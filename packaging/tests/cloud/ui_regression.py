@@ -388,12 +388,19 @@ class UiRegression:
         self.check("metadata float opens for played track", meta, "metadata")
 
         def spectrum():
-            # 独立频谱/声谱浮窗已移除：起播改为展开播放管理里的内嵌声谱。
+            # 独立频谱/声谱浮窗已移除，声谱只在播放管理内嵌展示。
             self.require(self.page.locator("#sf-fab").count() == 0, "standalone spectrum fab still exists")
             self.require(self.page.locator("#sf-head").count() == 0, "standalone spectrum head still exists")
             self.require(self.page.locator("#sf-resize").count() == 0, "standalone spectrum resize handle still exists")
             self.require(self.page.locator("#spectrum-float .sf-tab").count() == 0,
                          "standalone mode tabs still exist")
+            # 现行约定：声谱/频谱默认收起，起播只拉起播放管理，用户点「声谱/频谱」
+            # 才展开（展开动作同时收起播放列表）；这里显式点开再断言内嵌。
+            self.page.locator("#play-float").wait_for(state="visible", timeout=5000)
+            sf_toggle = self.page.locator("#pf-sf-toggle")
+            if sf_toggle.get_attribute("aria-expanded") == "false":
+                sf_toggle.click()
+                self.page.wait_for_timeout(400)
             self.page.locator("#pf-sf-host #spectrum-float").wait_for(state="visible", timeout=5000)
             self.page.wait_for_timeout(500)
             self.require(self.page.locator("#pf-sf-host #sf-canvas").is_visible(), "embedded spectrum canvas hidden")
@@ -430,7 +437,7 @@ class UiRegression:
             self.require(float(pf["opacity"]) >= 0.95, f"cover backdrop too transparent: {pf}")
             self.require("blur(24px)" not in (pf["filter"] or ""), f"cover backdrop still heavily blurred: {pf}")
             toggle = self.page.locator("#pf-q-toggle")
-            # 起播会自动展开声谱（列表收起），这条用例要先回到"列表展开"的基线
+            # 声谱默认收起、不干扰列表；这条用例先确保播放列表处于展开基线
             if toggle.get_attribute("aria-expanded") == "false":
                 toggle.click()
                 self.page.wait_for_timeout(400)
@@ -964,8 +971,11 @@ class UiRegression:
                 "() => document.querySelector('#play-float').classList.contains('has-cover')",
                 timeout=8000,
             )
-            if self.page.evaluate("!document.querySelector('#play-float').classList.contains('queue-collapsed')"):
-                self.page.locator("#pf-q-toggle").click()
+            # 现行约定：声谱默认收起；点「声谱/频谱」才展开（会自动收起列表），
+            # 再断言内嵌展示与透明画布。
+            sf_toggle = self.page.locator("#pf-sf-toggle")
+            if sf_toggle.get_attribute("aria-expanded") == "false":
+                sf_toggle.click()
                 self.page.wait_for_timeout(650)
             self.require(self.page.evaluate("document.querySelector('#spectrum-float').parentElement.id") == "pf-sf-host",
                         "spectrum not embedded in play manager")
@@ -989,7 +999,7 @@ class UiRegression:
                 b = self.page.evaluate("(s) => getComputedStyle(document.querySelector(s)).backgroundColor", sel)
                 self.require(b in ("rgba(0, 0, 0, 0)", "transparent"),
                              f"{sel} still paints an opaque backdrop: {b}")
-            self.require(self.page.locator("#pf-sf-sec .pf-sf-mode").count() == 2, "spectrum mode tabs missing")
+            self.require(self.page.locator("#pf-sf-sec .pf-sf-mode[data-sf-mode]").count() == 2, "spectrum mode tabs missing")
             self.page.locator('#pf-sf-sec .pf-sf-mode[data-sf-mode="spectrum"]').click()
             self.page.wait_for_timeout(200)
             box = self.page.locator("#sf-canvas").bounding_box()
@@ -1120,8 +1130,11 @@ class UiRegression:
             self.page.evaluate("(p) => PlayMgr.play(p)", self.fx["ui_long"])
             self.page.wait_for_timeout(500)
             bg0 = self.page.evaluate("() => getComputedStyle(document.querySelector('#pf-bg')).opacity")
-            if not self.page.locator("#pf-sf-sec").is_visible():
-                self.page.locator("#pf-q-toggle").click()
+            # 现行约定：声谱默认收起；点「声谱/频谱」展开后再等 10 秒淡化，
+            # 断言内部 canvas 保持默认 50% 透明度。
+            sf_toggle = self.page.locator("#pf-sf-toggle")
+            if sf_toggle.get_attribute("aria-expanded") == "false":
+                sf_toggle.click()
                 self.page.wait_for_timeout(300)
             self.page.wait_for_timeout(10600)
             self.require(self.page.evaluate("document.querySelector('#play-float').classList.contains('pf-idle-dim')"),

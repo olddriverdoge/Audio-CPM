@@ -248,7 +248,7 @@ function createPlayPanel() {
         qCount.textContent = tr('曲库不可用');
         qEl.innerHTML = '<div class="detail-empty">' +
           Utils.escapeHtml((d && d.error) || tr('曲库尚未配置目录')) +
-          '<br><span style="font-size:10px">' + Utils.escapeHtml(tr('先在曲库模块选择目录')) + '</span></div>';
+          '<br><span style="font-size:var(--fs-small)">' + Utils.escapeHtml(tr('先在曲库模块选择目录')) + '</span></div>';
         qEl.dataset.view = 'browse';
         return;
       }
@@ -379,7 +379,7 @@ function createPlayPanel() {
       if (!d || !d.ok) {
         qCount.textContent = '未在曲库';
         qEl.innerHTML = '<div class="detail-empty">' + Utils.escapeHtml(tr('当前曲目不在曲库中')) +
-          '<br><span style="font-size:10px">' + Utils.escapeHtml((d && d.error) || '') + '</span></div>';
+          '<br><span style="font-size:var(--fs-small)">' + Utils.escapeHtml((d && d.error) || '') + '</span></div>';
         return;
       }
       albumCachePath = path;

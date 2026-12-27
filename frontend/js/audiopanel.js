@@ -453,7 +453,7 @@ function createAudioPanel() {
       (isAndroid
         ? Utils.escapeHtml(tr('音频输出信息暂时没有读到。')) + '<br>' + Utils.escapeHtml(tr('播放本身不受影响（仍可正常出声）；原因已写入「日志」模块。'))
         : Utils.escapeHtml(tr('当前是网页/桌面模式，没有原生音频输出；音效与输出信息仅在 App 内可用。'))) +
-      (friendly ? '<br><span style="color:#7d8b9c;font-size:10.5px">' + Utils.escapeHtml(friendly.slice(0, 160)) + '</span>' : '') +
+      (friendly ? '<br><span style="color:var(--text-faint);font-size:var(--fs-tiny)">' + Utils.escapeHtml(friendly.slice(0, 160)) + '</span>' : '') +
       '<div style="margin-top:8px"><button type="button" class="small" id="af-info-retry">' + Utils.escapeHtml(tr('重试')) + '</button></div></div>';
     if (trackEl) trackEl.textContent = isAndroid ? tr('信息读取失败') : tr('不可用');
     const retry = document.getElementById('af-info-retry');

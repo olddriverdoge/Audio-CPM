@@ -11,17 +11,17 @@
 .lib-searchrow{display:flex; align-items:center; gap:7px; flex:0 0 auto}
 .lib-searchbox{
   position:relative; flex:1 1 auto; min-width:0; display:flex; align-items:center;
-  background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.13);
+  background:var(--glass-6); border:1px solid var(--glass-14);
   border-radius:9px; padding:0 8px; height:34px;
 }
-.lib-searchbox:focus-within{border-color:rgba(86,190,255,.62); box-shadow:0 0 0 2px rgba(86,190,255,.12)}
-.lib-search-ico{opacity:.55; font-size:18px; line-height:1; margin-right:4px}
+.lib-searchbox:focus-within{border-color:var(--run-60); box-shadow:0 0 0 2px var(--run-12)}
+.lib-search-ico{opacity:.55; font-size:var(--fs-hero); line-height:1; margin-right:4px}
 .lib-searchbox input{
   flex:1 1 auto; min-width:0; border:0; background:transparent; color:var(--txt);
-  outline:none; height:100%; font-size:13px;
+  outline:none; height:100%; font-size:var(--fs-base);
 }
 .lib-search-clear{
-  border:0; background:transparent; color:var(--muted); font-size:13px; cursor:pointer;
+  border:0; background:transparent; color:var(--muted); font-size:var(--fs-base); cursor:pointer;
   padding:2px 3px;
 }
 .lib-fields{
@@ -29,17 +29,17 @@
   scrollbar-width:thin;
 }
 .lib-field{
-  flex:0 0 auto; border:1px solid rgba(255,255,255,.14); background:rgba(255,255,255,.04);
-  color:var(--muted); border-radius:999px; height:25px; padding:0 10px; font-size:11px;
+  flex:0 0 auto; border:1px solid var(--glass-14); background:var(--glass-4);
+  color:var(--muted); border-radius:999px; height:25px; padding:0 10px; font-size:var(--fs-compact);
 }
 .lib-field.on{
-  color:#fff; border-color:rgba(86,190,255,.6); background:rgba(86,190,255,.16);
+  color:var(--text-strong); border-color:var(--run-60); background:var(--run-20);
 }
 .lib-browsebar{
   display:flex; align-items:center; gap:6px; flex:0 0 auto; min-width:0;
 }
 .lib-browse-label{
-  flex:0 0 auto; color:var(--muted); font-size:10px; letter-spacing:.06em;
+  flex:0 0 auto; color:var(--muted); font-size:var(--fs-small); letter-spacing:.06em;
 }
 .lib-browse{
   display:flex; gap:5px; overflow-x:auto; flex:1 1 auto; min-width:0; padding-bottom:1px;
@@ -50,62 +50,62 @@
 .lib-browse-chip.on.dim{opacity:.55}
 .lib-crumb{
   display:flex; align-items:center; gap:6px; flex:0 0 auto; min-width:0;
-  border:1px solid rgba(86,190,255,.2); background:rgba(86,190,255,.08);
+  border:1px solid var(--run-20); background:var(--run-08);
   border-radius:7px; padding:3px 7px;
 }
 .lib-crumb.hidden{display:none}
 .lib-crumb-back{
-  flex:0 0 auto; border:0; background:transparent; color:#9fdfff; font-size:11px;
+  flex:0 0 auto; border:0; background:transparent; color:var(--accent-text); font-size:var(--fs-compact);
   padding:1px 2px; cursor:pointer;
 }
 .lib-crumb-path{
-  flex:1 1 auto; min-width:0; color:var(--txt); font-size:11px; overflow:hidden;
+  flex:1 1 auto; min-width:0; color:var(--txt); font-size:var(--fs-compact); overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap;
 }
 .lib-progress{
   display:flex; align-items:center; gap:8px; flex:0 0 auto;
-  border:1px solid rgba(86,190,255,.22); background:rgba(86,190,255,.09);
-  color:#bde7ff; border-radius:7px; padding:5px 8px; font-size:11px;
+  border:1px solid var(--run-20); background:var(--run-08);
+  color:var(--accent-text); border-radius:7px; padding:5px 8px; font-size:var(--fs-compact);
 }
 .lib-progress span{flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .lib-list{
   flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain;
-  border:1px solid rgba(255,255,255,.08); border-radius:9px; background:rgba(0,0,0,.12);
+  border:1px solid var(--glass-8); border-radius:9px; background:var(--scrim-15);
   padding:4px;
 }
 .lib-row{
   display:flex; align-items:center; gap:9px; padding:7px 8px; border-radius:7px;
   cursor:pointer; min-width:0;
 }
-.lib-row:hover{background:rgba(255,255,255,.045)}
+.lib-row:hover{background:var(--glass-4)}
 /* 当前播放行必须比悬停更明确，且只能用规范路径匹配唯一一行 */
-.lib-row.on{background:rgba(86,190,255,.16); box-shadow:inset 2px 0 0 #56beff}
-.lib-row.on:hover{background:rgba(86,190,255,.18)}
+.lib-row.on{background:var(--run-20); box-shadow:inset 2px 0 0 var(--accent-text)}
+.lib-row.on:hover{background:var(--run-20)}
 .lib-row-ico{
   width:34px; height:34px; flex:0 0 auto; border-radius:6px; display:flex;
-  align-items:center; justify-content:center; color:#bde7ff; background:rgba(86,190,255,.12);
-  font-size:14px; overflow:hidden;
+  align-items:center; justify-content:center; color:var(--accent-text); background:var(--run-12);
+  font-size:var(--fs-sub); overflow:hidden;
 }
-.lib-row-ico.thumb{background:rgba(86,190,255,.08)}
+.lib-row-ico.thumb{background:var(--run-08)}
 .lib-thumb{width:100%; height:100%; object-fit:cover; display:block}
 .lib-group-row .lib-row-title{font-weight:600}
-.lib-group-row .lib-row-side b{color:#9fdfff; font-weight:600; font-size:10px}
+.lib-group-row .lib-row-side b{color:var(--accent-text); font-weight:600; font-size:var(--fs-small)}
 .lib-row-main{flex:1 1 auto; min-width:0}
 .lib-row-title{
-  color:var(--txt); font-size:13px; line-height:1.35; overflow:hidden;
+  color:var(--txt); font-size:var(--fs-base); line-height:1.35; overflow:hidden;
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
 }
 .lib-row-meta{display:flex; flex-direction:column; gap:1px; margin-top:2px; min-width:0}
 .lib-row-artist{
-  color:#cfe9ff; font-size:11px; line-height:1.3; overflow:hidden;
+  color:var(--accent-text); font-size:var(--fs-compact); line-height:1.3; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap;
 }
 .lib-row-album{
-  color:var(--muted); font-size:10px; line-height:1.3; overflow:hidden;
+  color:var(--muted); font-size:var(--fs-small); line-height:1.3; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap;
 }
 .lib-row-folder{
-  color:var(--muted); font-size:10px; line-height:1.3; overflow:hidden;
+  color:var(--muted); font-size:var(--fs-small); line-height:1.3; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap;
 }
 /* 超长曲名/元数据低频走马灯：只对真正溢出的节点加 .mq（由 library.js 测量） */
@@ -119,33 +119,33 @@
 .lib-row .mq:hover .cell-in{animation-play-state:paused}
 @keyframes mqLibScroll{0%,16%{transform:translateX(0)}
   84%,100%{transform:translateX(var(--mq-shift,-40px))}}
-.lib-row-side{flex:0 0 auto; text-align:right; color:var(--muted); font-size:10px; line-height:1.45}
-.lib-row-side b{display:block; color:#9fdfff; font-weight:600}
+.lib-row-side{flex:0 0 auto; text-align:right; color:var(--muted); font-size:var(--fs-small); line-height:1.45}
+.lib-row-side b{display:block; color:var(--accent-text); font-weight:600}
 .lib-foot{
-  flex:0 0 auto; color:var(--muted); font-size:10px; min-height:14px;
+  flex:0 0 auto; color:var(--muted); font-size:var(--fs-small); min-height:14px;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
 /* 文件夹层级导航：可点击的多级面包屑 */
 .lib-crumb-seg{
-  flex:0 0 auto; max-width:120px; border:0; background:transparent; color:#9fdfff;
-  font-size:11px; padding:1px 3px; cursor:pointer; white-space:nowrap; overflow:hidden;
+  flex:0 0 auto; max-width:120px; border:0; background:transparent; color:var(--accent-text);
+  font-size:var(--fs-compact); padding:1px 3px; cursor:pointer; white-space:nowrap; overflow:hidden;
   text-overflow:ellipsis;
 }
 .lib-crumb-seg.cur{color:var(--txt); font-weight:600; cursor:default}
-.lib-crumb-sep{flex:0 0 auto; color:var(--muted); font-size:10px}
+.lib-crumb-sep{flex:0 0 auto; color:var(--muted); font-size:var(--fs-small)}
 .lib-folder-row .lib-row-title{font-weight:600}
-.lib-folder-row .lib-row-sideline{color:var(--muted); font-size:10px}
+.lib-folder-row .lib-row-sideline{color:var(--muted); font-size:var(--fs-small)}
 .lib-row .lib-chk{display:none; flex:0 0 auto; width:17px; height:17px; margin:0; accent-color:var(--accent);
   pointer-events:none}
 .lib-list.sel-mode .lib-row[data-path] .lib-chk{display:block}
-.lib-row.sel{background:rgba(86,190,255,.16); outline:1px solid rgba(86,190,255,.38)}
+.lib-row.sel{background:var(--run-20); outline:1px solid var(--run-30)}
 .lib-seltools{
   display:flex; align-items:center; gap:10px; flex:0 0 auto; min-width:0;
-  border:1px solid rgba(86,190,255,.22); background:rgba(86,190,255,.08);
+  border:1px solid var(--run-20); background:var(--run-08);
   border-radius:7px; padding:5px 8px;
 }
 .lib-seltools.hidden{display:none}
-.lib-seltools > span{flex:1 1 auto; min-width:0; color:#bde7ff; font-size:11px; white-space:nowrap;
+.lib-seltools > span{flex:1 1 auto; min-width:0; color:var(--accent-text); font-size:var(--fs-compact); white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis}
 .lib-seltools button{min-width:44px}
 /* 曲库正在播放行：与文件管理一致的波形垫底 + 已播放段高亮 */
@@ -157,58 +157,58 @@
 .lib-row.playing>.row-wave .rw-hi{opacity:.56; clip-path:inset(0 100% 0 0)}
 .lib-row.playing>span,.lib-row.playing>input{position:relative; z-index:1}
 .lib-row.playing .lib-row-title,.lib-row.playing .lib-row-side{
-  text-shadow:0 1px 3px rgba(0,0,0,.9),0 0 6px rgba(0,0,0,.7)}
+  text-shadow:0 1px 3px var(--scrim-90),0 0 6px var(--scrim-70)}
 .lib-row[data-path]{touch-action:pan-y; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none}
 
 .lib-overlay{
   /* 从标题栏下方开始铺：目录引导不能盖住标题，否则首次配置时窗口拖不动、
      也看不到曲库标题。标题栏保持可拖动/可收起。 */
   position:absolute; left:0; right:0; top:25px; bottom:0; z-index:12; display:flex;
-  align-items:stretch; justify-content:center; padding:8px; background:rgba(6,11,17,.72);
+  align-items:stretch; justify-content:center; padding:8px; background:var(--scrim-panel-70);
   backdrop-filter:blur(5px); -webkit-backdrop-filter:blur(5px);
   border-radius:0 0 8px 8px;
 }
 .lib-overlay.hidden{display:none}
 .lib-card{
   width:100%; max-width:620px; margin:auto; max-height:100%; display:flex;
-  flex-direction:column; min-height:0; background:#172230;
-  border:1px solid rgba(255,255,255,.14); border-radius:12px;
-  box-shadow:0 18px 50px rgba(0,0,0,.45); padding:12px; gap:9px;
+  flex-direction:column; min-height:0; background:var(--panel3);
+  border:1px solid var(--glass-14); border-radius:12px;
+  box-shadow:0 18px 50px var(--scrim-45); padding:12px; gap:9px;
 }
 .lib-card-head{display:flex; gap:8px; align-items:flex-start; flex:0 0 auto}
 .lib-card-head > div{flex:1 1 auto; min-width:0}
-.lib-card-head b{font-size:14px; color:#fff}
-.lib-card-head p{margin:3px 0 0; color:var(--muted); font-size:11px; line-height:1.45}
+.lib-card-head b{font-size:var(--fs-sub); color:var(--text-strong)}
+.lib-card-head p{margin:3px 0 0; color:var(--muted); font-size:var(--fs-compact); line-height:1.45}
 .lib-setup-list,.lib-picker-list{
   flex:1 1 auto; min-height:80px; overflow:auto; overscroll-behavior:contain;
-  border:1px solid rgba(255,255,255,.09); border-radius:8px; padding:4px;
-  background:rgba(0,0,0,.18);
+  border:1px solid var(--glass-10); border-radius:8px; padding:4px;
+  background:var(--scrim-15);
 }
 /* 横向手势交给曲库脚本处理（左右滑返回上级），纵向仍由浏览器滚动。 */
 .lib-picker-list{touch-action:pan-y}
 .lib-setup-dir{
   display:flex; gap:7px; align-items:center; padding:6px 7px; border-radius:6px;
-  background:rgba(255,255,255,.04); margin:3px; font-size:11px;
+  background:var(--glass-4); margin:3px; font-size:var(--fs-compact);
 }
 .lib-setup-dir-main{flex:1 1 auto; min-width:0}
 .lib-setup-dir-main b{display:block; color:var(--txt); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .lib-setup-dir-main small{display:block; color:var(--muted); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .lib-setup-dir button{flex:0 0 auto}
 .lib-setup-actions{display:flex; gap:7px; flex-wrap:wrap; flex:0 0 auto}
-.lib-setup-hint{color:var(--muted); font-size:10px; line-height:1.4; flex:0 0 auto}
+.lib-setup-hint{color:var(--muted); font-size:var(--fs-small); line-height:1.4; flex:0 0 auto}
 .lib-card-foot{display:flex; justify-content:flex-end; gap:7px; flex:0 0 auto; padding-top:2px}
 .lib-picker-path{
-  color:#9fdfff !important; word-break:break-all; font-family:ui-monospace,monospace;
+  color:var(--accent-text) !important; word-break:break-all; font-family:ui-monospace,monospace;
 }
-.lib-picker-hint{margin:2px 0 0 !important; font-size:10px !important; color:var(--muted) !important}
+.lib-picker-hint{margin:2px 0 0 !important; font-size:var(--fs-small) !important; color:var(--muted) !important}
 .lib-picker-row{
-  padding:8px 9px; border-radius:6px; font-size:12px; cursor:pointer;
+  padding:8px 9px; border-radius:6px; font-size:var(--fs-btn); cursor:pointer;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
 }
-.lib-picker-row:hover{background:rgba(86,190,255,.14)}
+.lib-picker-row:hover{background:var(--run-12)}
 .lib-picker-row.dir{color:var(--txt)}
 .lib-empty{
-  padding:18px 12px; text-align:center; color:var(--muted); font-size:11px; line-height:1.6;
+  padding:18px 12px; text-align:center; color:var(--muted); font-size:var(--fs-compact); line-height:1.6;
 }
 @media (max-width:560px){
   .lib-win{left:8px !important; top:64px !important; width:calc(100vw - 16px) !important;
@@ -220,17 +220,17 @@
 /* 播放管理：专辑页 */
 .pf-album-head{
   display:flex; flex-direction:column; gap:2px; padding:5px 7px 7px;
-  border-bottom:1px solid rgba(255,255,255,.08); margin-bottom:2px;
+  border-bottom:1px solid var(--glass-8); margin-bottom:2px;
 }
-.pf-album-head b{font-size:12px; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.pf-album-head span{font-size:10px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.pf-q-time{margin-left:auto; flex:0 0 auto; color:var(--muted); font-size:10px; padding-left:6px}
+.pf-album-head b{font-size:var(--fs-btn); color:var(--text-strong); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pf-album-head span{font-size:var(--fs-small); color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pf-q-time{margin-left:auto; flex:0 0 auto; color:var(--muted); font-size:var(--fs-small); padding-left:6px}
 
 /* 音频输出：音频焦点开关 */
 .af-focus-row{display:flex; align-items:center; gap:10px; padding:2px 0 3px}
 .af-focus-row > div{flex:1 1 auto; min-width:0}
-.af-focus-row b{display:block; font-size:11.5px; color:var(--txt); font-weight:500}
-.af-focus-row small{display:block; color:var(--muted); font-size:9.5px; line-height:1.4; margin-top:2px}
+.af-focus-row b{display:block; font-size:var(--fs-detail); color:var(--txt); font-weight:500}
+.af-focus-row small{display:block; color:var(--muted); font-size:var(--fs-caption); line-height:1.4; margin-top:2px}
 
 /* ---------------- 右滑返回：档位提示胶囊 ----------------
    三档（返回 / 关闭组件 / 退出），跨档震动，松手执行所在档。
@@ -240,13 +240,13 @@
   transform:translate(-50%,-8px); z-index:9999; pointer-events:none;
   display:flex; align-items:center; gap:7px;
   padding:6px 14px; border-radius:999px;
-  background:rgba(18,20,26,.86); color:#e9ecf2;
-  border:1px solid rgba(255,255,255,.14);
+  background:var(--scrim-panel-90); color:var(--text-bright);
+  border:1px solid var(--glass-14);
   backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px);
-  font-size:12.5px; line-height:1; letter-spacing:.2px;
+  font-size:var(--fs-ui); line-height:1; letter-spacing:.2px;
   opacity:0; transition:opacity .12s ease-out, transform .12s ease-out;
 }
 .ac2-swipe-hint.show{opacity:1; transform:translate(-50%,0)}
 .ac2-swipe-dots{display:inline-flex; gap:3px}
-.ac2-swipe-dots b{width:4px; height:4px; border-radius:50%; background:rgba(255,255,255,.28)}
-.ac2-swipe-dots b.on{background:#6ee7b7; box-shadow:0 0 6px rgba(110,231,183,.6)}
+.ac2-swipe-dots b{width:4px; height:4px; border-radius:50%; background:var(--glass-30)}
+.ac2-swipe-dots b.on{background:var(--ok-text); box-shadow:0 0 6px var(--ok-glow-60)}

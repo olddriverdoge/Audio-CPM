@@ -11,7 +11,7 @@
 - 权威前端设计文档：`docs/UI-DESIGN.md`
 - 工作交接文档：`docs/handoff/Audio-CPM-WORK-HANDOFF-2026-12-27.md`
 - 无凭据环境包：`docs/handoff/Audio-CPM-HANDOFF-2026-12-27.zip`
-- 基线：API `81/81`，UI `69/72`（剩余 3 项说明见交接文档 6.1）
+- 基线：API `81/81`，UI `72/72`（0.8.33 起；历史 3 项处理见交接文档 6.1）
 
 ---
 
@@ -127,7 +127,7 @@ bash env-check.sh
 - [ ] `docs/UI-DESIGN.md`、`docs/handoff/`、`CHANGELOG.md` 均可读。
 - [ ] 语法检查通过：
   `python3 -m py_compile ac_web.py backend/*.py backend/routers/*.py packaging/tests/cloud/*.py` + `node --check` 所有 `frontend/js/*.js`。
-- [ ] API 回归：`81/81` 通过；UI 回归：预期 `69/72`（3 项已知旧预期；修复/更新用例后应提升）。
+- [ ] API 回归：`81/81` 通过；UI 回归：预期 `72/72`（0.8.33 起）。
 - [ ] 新账号能够推送一个新提交到 `main`（验证 GitHub 授权；可用一个空 docs 改动测试或真正开发时验证）。
 - [ ] GitHub Releases 能看到 `v0.8.32` 及 APK（`Audio-CPM-0.8.32-203.apk`）。
 - [ ] 确认后，个人账号旧会话停止写入仓库（避免两处同时改 `main` 产生分叉/覆盖）；旧会话可保留只读备查一个阶段。
