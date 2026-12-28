@@ -1194,6 +1194,39 @@ def _predict(weights: Dict[str, Any], x: List[float],
     return _sigmoid(z[0]), _sigmoid(z[1])
 
 
+def _model_vote(kind: str, lp: float, dp: float, has_pos: bool, has_neg: bool) -> str:
+    """统一模型投票职责：
+    - 子模型 = 特定文件夹/风格口味的偏好推荐器：只投「喜欢」（推荐本风格）或弃权，绝不投「不喜欢」。
+      训练时仍共享导入全部差评曲目作负样本，让子模型分清本风格与用户讨厌曲目的边界。
+    - 主模型 = 整体喜好判断：负责整体「喜欢 / 不喜欢」，「不喜欢」只由主模型结合用户差评判定。
+    """
+    if kind == "sub":
+        if has_pos and lp >= 0.55 and (not has_neg or lp >= dp):
+            return "liked"
+        return "uncertain"
+    if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
+        return "disliked"
+    if has_pos and lp >= 0.55 and (not has_neg or lp > dp):
+        return "liked"
+    return "uncertain"
+
+
+def _auto_main_name(n: Any) -> bool:
+    t = str(n or "").strip()
+    return (not t) or t == "原模型" or t == "主模型" or bool(re.match(r"^pref-\d{8}", t))
+
+
+def _bucket_from_vote_counts(lv: int, dv: int) -> str:
+    """dv 只可能来自主模型（子模型不投不喜欢）：
+    主模型判不喜欢则整体归不喜欢（不被多个子模型多数票推翻）；
+    否则只要有模型（主模型或风格子模型）正向推荐，就归喜欢。"""
+    if int(dv or 0) > 0:
+        return "disliked"
+    if int(lv or 0) > 0:
+        return "liked"
+    return "uncertain"
+
+
 def _prepare_feature_vec(sample: Dict[str, Any], acoustic_dim: int, concept_dim: int) -> Tuple[List[float], List[float]]:
     av = list(sample.get("vec") or [])[:acoustic_dim]
     if len(av) < acoustic_dim:
@@ -1614,9 +1647,10 @@ class PreferenceStore:
             return False
 
     def _published_voter_rows(self) -> List[Any]:
-        """当前参与打分投票的模型：只有「已发布」且已训练出权重的命名模型。
+        """当前参与打分投票的模型：状态为「参与打分」（存为 published）且已训练出权重的命名模型。
 
-        主/子模型在这里完全平等；未发布的草稿、历史无名快照一律不参与投票。
+        训练完成会自动开启参与打分；用户也可在模型卡片上手动「暂停/恢复打分」。
+        主模型全局唯一并排在首位；子模型只投风格喜好票（见 _model_vote）。
         """
         out: List[Any] = []
         try:
@@ -1634,6 +1668,7 @@ class PreferenceStore:
                 out.append(r)
         except Exception:
             pass
+        out.sort(key=lambda r: (0 if (r["kind"] or "main") == "main" else 1, int(r["id"])))
         return out
 
     def _voting_signature(self) -> str:
@@ -1693,6 +1728,470 @@ class PreferenceStore:
         except Exception as e:
             _log("migrate unnamed models failed: %s" % e)
 
+    MODEL_SOURCES_KEY = "model_sources_v1"
+
+    def _all_model_sources(self) -> Dict[str, Any]:
+        mp = self._meta_get(self.MODEL_SOURCES_KEY, {})
+        return mp if isinstance(mp, dict) else {}
+
+    def model_sources(self, mid: Any) -> Dict[str, Any]:
+        raw = self._all_model_sources().get(str(int(mid))) or {}
+        folders = []
+        for f in (raw.get("folders") or []):
+            if isinstance(f, dict):
+                d = _norm_local_dir(f.get("path") or "")
+                inc = bool(f.get("includeSubdirs"))
+            else:
+                d = _norm_local_dir(f)
+                inc = False
+            if d and not any(x["path"] == d for x in folders):
+                folders.append({"path": local_uri(d), "name": os.path.basename(d) or d,
+                                "includeSubdirs": inc})
+        excl = []
+        for x in (raw.get("excluded") or []):
+            np = _norm_local_file(x)
+            if np and np not in excl:
+                excl.append(np)
+        manual = []
+        for x in (raw.get("manual") or []):
+            np = _norm_local_file(x)
+            if np and np not in manual:
+                manual.append(np)
+        return {"folders": folders, "excluded": excl, "manual": manual}
+
+    def _save_model_sources(self, mid: Any, cfg: Dict[str, Any]) -> None:
+        mp = self._all_model_sources()
+        mp[str(int(mid))] = cfg
+        self._meta_set(self.MODEL_SOURCES_KEY, mp)
+
+    @staticmethod
+    def _looks_like_local_path(raw: str) -> bool:
+        s = str(raw or "").strip()
+        return bool(s and not s.startswith("dav:") and (s.startswith(("local:", "/", "~/")) or "/" in s))
+
+    @classmethod
+    def _norm_paths_list(cls, items: Any) -> List[str]:
+        out: List[str] = []
+        for it in (items if isinstance(items, list) else []):
+            v = str(it.get("path") or "") if isinstance(it, dict) else str(it or "")
+            if not cls._looks_like_local_path(v):
+                continue
+            np = _norm_local_file(v)
+            if np and np not in out:
+                out.append(np)
+        return out
+
+    def _normalize_manual_paths(self, tracks: Any) -> List[str]:
+        """手动勾选曲目列表 → 本地绝对路径列表（兼容路径、local: URI、{path} 或打星池指纹）。
+        裸指纹必须先查打星池指纹表，严禁直接喂给 os.path.abspath 拼成 cwd 相对假路径。"""
+        fp_to_path = {x["fingerprint"]: _norm_local_file(x["path"])
+                      for x in self._liked_pool() if x.get("fingerprint")}
+        out: List[str] = []
+        for it in (tracks if isinstance(tracks, list) else []):
+            np = ""
+            if isinstance(it, dict):
+                raw_p = str(it.get("path") or "").strip()
+                fp = str(it.get("fingerprint") or "").strip()
+                if self._looks_like_local_path(raw_p):
+                    np = _norm_local_file(raw_p)
+                if not np and fp in fp_to_path:
+                    np = fp_to_path[fp]
+                if not np and raw_p in fp_to_path:
+                    np = fp_to_path[raw_p]
+            else:
+                raw = str(it or "").strip()
+                if raw in fp_to_path:
+                    np = fp_to_path[raw]
+                elif self._looks_like_local_path(raw):
+                    np = _norm_local_file(raw)
+            if np and np not in out:
+                out.append(np)
+        return out
+
+    def _normalize_folders_arg(self, folders: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        out: List[Dict[str, Any]] = []
+        if not isinstance(folders, list):
+            return out, None
+        for f in folders:
+            inc = False
+            if isinstance(f, dict):
+                inc = bool(f.get("includeSubdirs"))
+                raw = f.get("path") or ""
+            else:
+                raw = str(f or "")
+            d = _norm_local_dir(raw)
+            if not d or not os.path.isdir(d):
+                return [], "文件夹不存在：%s" % str(raw)[:80]
+            if not _allowed_local_path(d):
+                return [], "文件夹不在可访问目录范围内：%s" % str(raw)[:80]
+            if not any(x["path"] == local_uri(d) for x in out):
+                out.append({"path": local_uri(d), "name": os.path.basename(d) or d,
+                            "includeSubdirs": inc})
+        return out, None
+
+    def _ensure_single_main_model(self, force: bool = False) -> int:
+        """全局主模型收敛：始终有且只有一个 kind='main' 的主模型。
+
+        - 历史遗留的多个主模型（如「原模型」、多个命名主模型）合并为一行：
+          优先保留用户命名且已训练的主模型，其次已训练/最新更新；自动名改为「主模型」。
+        - 没有任何主模型时自动补建唯一主模型壳（未训练出权重前不参与打分）。
+        - default_main_model_id 始终指向这个唯一主模型。
+        """
+        now = time.time()
+        if not force and getattr(self, "_main_ensured_at", 0) and now - self._main_ensured_at < 5.0:
+            return int(getattr(self, "_main_ensured_id", 0) or 0)
+        keep_id = 0
+        try:
+            self._migrate_unnamed_models()
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT * FROM models WHERE encoder=? ORDER BY id ASC", (MODEL_VERSION,)
+                ).fetchall()
+            mains = [r for r in rows if (r["kind"] or "main") == "main"]
+
+            def _auto_name(n: Any) -> bool:
+                t = str(n or "").strip()
+                return (not t) or t == "原模型" or bool(re.match(r"^pref-\d{8}", t))
+
+            if len(mains) > 1:
+                def _rank(r: Any):
+                    named = not _auto_name(r["name"])
+                    trained = self._row_has_weights(r)
+                    return (1 if (named and trained) else 0, 1 if named else 0,
+                            1 if trained else 0, float(r["updated_at"] or 0))
+
+                keeper = max(mains, key=_rank)
+                keep_id = int(keeper["id"])
+                drop_ids = [int(r["id"]) for r in mains if int(r["id"]) != keep_id]
+                ph = ",".join("?" for _ in drop_ids)
+                with _conn() as c:
+                    c.execute("DELETE FROM models WHERE id IN (%s)" % ph, tuple(drop_ids))
+                mp = self._all_model_sources()
+                changed = False
+                for did in drop_ids:
+                    if mp.pop(str(did), None) is not None:
+                        changed = True
+                if changed:
+                    self._meta_set(self.MODEL_SOURCES_KEY, mp)
+                if int(self._meta_get("active_model_id", 0) or 0) in drop_ids:
+                    self._meta_set("active_model_id", keep_id)
+                keeper_row = keeper
+            elif mains:
+                keeper_row = mains[0]
+                keep_id = int(keeper_row["id"])
+            else:
+                keeper_row = None
+                keep_id = 0
+
+            if keeper_row is not None:
+                nm = str(keeper_row["name"] or "").strip()
+                if _auto_name(nm):
+                    nm = "主模型"
+                status = keeper_row["status"] or "published"
+                if self._row_has_weights(keeper_row) and status != "published":
+                    status = "published"
+                with _conn() as c:
+                    c.execute("UPDATE models SET kind='main', name=?, status=? WHERE id=?",
+                              (nm, status, keep_id))
+                self._meta_set("default_main_model_id", keep_id)
+                dmid = int(self._meta_get("active_model_id", 0) or 0)
+                remaining_ids = {keep_id} | {
+                    int(r["id"]) for r in rows
+                    if (r["kind"] or "main") != "main" and int(r["id"]) not in set(m["id"] for m in [])
+                }
+                # 上面已剔除被删主模型 id，重算剩余有效行
+                remaining_ids = {keep_id}
+                for r in rows:
+                    if (r["kind"] or "main") != "main":
+                        remaining_ids.add(int(r["id"]))
+                if dmid not in remaining_ids:
+                    self._meta_set("active_model_id", keep_id)
+            else:
+                entries = self._liked_entries()
+                ts = time.time()
+                with _conn() as c:
+                    cur = c.execute(
+                        "INSERT INTO models(version,encoder,weights,meta,summary_text,name,kind,"
+                        "status,train_tracks,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        ("", MODEL_VERSION, "{}", "{}", "", "主模型", "main", "published",
+                         json.dumps(entries, ensure_ascii=False), ts, ts),
+                    )
+                    keep_id = int(cur.lastrowid)
+                self._meta_set("default_main_model_id", keep_id)
+            self._main_ensured_at = now
+            self._main_ensured_id = keep_id
+        except Exception as e:
+            _log("ensure single main failed: %s" % e)
+        return keep_id
+
+    def _entry_for_path_cached(self, p: Any, cache_by_path: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """按路径取训练条目：文件未改动时复用已有指纹与标签，避免每次重训全量重算指纹和读标签。"""
+        np = _norm_local_file(p)
+        if not np or not os.path.isfile(np):
+            return None
+        try:
+            mt = os.path.getmtime(np)
+        except Exception:
+            mt = None
+        cached = cache_by_path.get(np)
+        if cached and cached.get("fingerprint"):
+            cmt = cached.get("mtime")
+            if cmt is None or mt is None or float(cmt) == float(mt):
+                out = dict(cached)
+                out["path"] = out.get("path") or local_uri(np)
+                return out
+        e = self._track_entry_from_path(local_uri(np))
+        if e and mt is not None:
+            e["mtime"] = mt
+        return e
+
+    def _sync_submodel_sources(self, mid: int, persist: bool = True) -> Dict[str, Any]:
+        """把子模型「绑定文件夹歌单（含子目录开关）+ 手动曲目 - 手动排除」合并为当前训练集。
+
+        文件夹里新增的歌曲会自动追加进来；被用户手动取消（excluded）的文件夹内曲目不会加回。
+        """
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"entries": [], "added": 0, "removed": 0, "folderCount": 0}
+        if model.get("kind") != "sub":
+            return {"entries": model.get("trainTracks") or [], "added": 0, "removed": 0,
+                    "folderCount": 0}
+        cfg = self.model_sources(mid)
+        cache_by_path: Dict[str, Dict[str, Any]] = {}
+        for e in (model.get("trainTracks") or []):
+            if isinstance(e, dict):
+                np = _norm_local_file(e.get("path") or "")
+                if np:
+                    cache_by_path[np] = e
+        excl = set(x for x in cfg.get("excluded") or [] if x)
+        merged: List[Dict[str, Any]] = []
+        seen_np = set()
+
+        def _add(np: str, ent: Optional[Dict[str, Any]]) -> None:
+            if not np or np in excl or np in seen_np or not ent:
+                return
+            seen_np.add(np)
+            merged.append(ent)
+
+        for f in cfg.get("folders") or []:
+            d = _norm_local_dir(f.get("path") or "")
+            if not d or not os.path.isdir(d) or not _allowed_local_path(d):
+                continue
+            try:
+                files = self._collect_folder(d, bool(f.get("includeSubdirs")))
+            except Exception:
+                files = []
+            for fp in files:
+                np = _norm_local_file(fp)
+                if not np or np in excl or np in seen_np:
+                    continue
+                ent = self._entry_for_path_cached(np, cache_by_path)
+                _add(np, ent)
+
+        # 手动勾选（非绑定文件夹内的补充曲目）
+        raw_manual = cfg.get("manual") or []
+        unresolved_legacy: List[str] = []
+        for p in raw_manual:
+            np = _norm_local_file(p)
+            if not np or np in excl or np in seen_np:
+                continue
+            if os.path.isfile(np):
+                ent = self._entry_for_path_cached(np, cache_by_path)
+                _add(np, ent)
+            else:
+                unresolved_legacy.append(p)
+        if unresolved_legacy:
+            for ent in self._normalize_track_entries(unresolved_legacy):
+                np = _norm_local_file(ent.get("path") or "")
+                if np and np not in excl and np not in seen_np:
+                    seen_np.add(np)
+                    merged.append(ent)
+
+        old_paths = set()
+        for e in (model.get("trainTracks") or []):
+            np = _norm_local_file((e or {}).get("path") if isinstance(e, dict) else "")
+            if np:
+                old_paths.add(np)
+        new_paths = set(seen_np)
+        added = len(new_paths - old_paths)
+        removed = len(old_paths - new_paths)
+        if persist:
+            with _conn() as c:
+                c.execute("UPDATE models SET train_tracks=?, updated_at=? WHERE id=?",
+                          (json.dumps(merged, ensure_ascii=False), time.time(), int(mid)))
+        return {"entries": merged, "added": added, "removed": removed,
+                "folderCount": len(cfg.get("folders") or [])}
+
+    def update_model_selection(self, mid: Any, tracks: Any = None, folders: Any = None,
+                               exclude_paths: Any = None) -> Dict[str, Any]:
+        """更新子模型选曲来源：tracks=手动曲目、folders=绑定文件夹歌单、excludePaths=文件夹内排除曲目。
+        三个参数传 None 表示保持该项原值不变。主模型固定全选打星曲目，只返回当前主模型。"""
+        self._ensure_single_main_model(force=True)
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        if model.get("kind") == "main":
+            entries = self._liked_entries()
+            with _conn() as c:
+                c.execute("UPDATE models SET train_tracks=?, updated_at=? WHERE id=?",
+                          (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
+            return {"ok": True, "model": self._get_model_by_id(int(mid)),
+                    "added": 0, "removed": 0, "total": len(entries)}
+        cfg = self.model_sources(mid)
+        if tracks is not None:
+            cfg["manual"] = self._normalize_manual_paths(tracks)
+        if folders is not None:
+            norm_folders, err = self._normalize_folders_arg(folders)
+            if err:
+                return {"ok": False, "error": err}
+            cfg["folders"] = norm_folders
+        if exclude_paths is not None:
+            cfg["excluded"] = self._norm_paths_list(exclude_paths)
+        self._save_model_sources(mid, cfg)
+        sync = self._sync_submodel_sources(int(mid), persist=True)
+        entries = sync["entries"]
+        if not entries:
+            return {"ok": False, "error": "所选文件夹歌单和勾选曲目合并后为空（可能文件夹内暂无音频或都被排除了）",
+                    "total": 0}
+        return {"ok": True, "model": self._get_model_by_id(int(mid)),
+                "added": sync["added"], "removed": sync["removed"], "total": len(entries)}
+
+    def sync_model_sources(self, mid: Any) -> Dict[str, Any]:
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        if model.get("kind") != "sub":
+            return {"ok": False, "error": "只有子模型绑定文件夹歌单，主模型训练时自动同步全部打星曲目"}
+        sync = self._sync_submodel_sources(int(mid), persist=True)
+        return {"ok": True, "model": self._get_model_by_id(int(mid)),
+                "added": sync["added"], "removed": sync["removed"],
+                "total": len(sync["entries"]), "folderCount": sync["folderCount"]}
+
+    def preview_selection(self, folders: Any = None, tracks: Any = None,
+                          exclude_paths: Any = None, prev_paths: Any = None) -> Dict[str, Any]:
+        """选曲页实时预览合并结果（只列文件路径、不算指纹/音频特征，毫秒级返回）。"""
+        norm_folders, err = self._normalize_folders_arg(folders or [])
+        if err:
+            return {"ok": False, "error": err}
+        manual = self._normalize_manual_paths(tracks or [])
+        excl = set(self._normalize_manual_paths(exclude_paths or []))
+        prev = set()
+        for x in (prev_paths if isinstance(prev_paths, list) else []):
+            np = _norm_local_file(x.get("path") if isinstance(x, dict) else x)
+            if np:
+                prev.add(np)
+        items: List[Dict[str, Any]] = []
+        seen = set()
+        total_all = 0
+        folder_count_songs = 0
+        for f in norm_folders:
+            d = _norm_local_dir(f.get("path") or "")
+            files = self._collect_folder(d, bool(f.get("includeSubdirs"))) if os.path.isdir(d) else []
+            for fp in files:
+                np = _norm_local_file(fp)
+                if not np or np in excl or np in seen:
+                    continue
+                seen.add(np)
+                folder_count_songs += 1
+                total_all += 1
+                if len(items) < MAX_ANALYZE_FILES:
+                    items.append({"path": local_uri(np), "name": os.path.basename(np),
+                                  "title": os.path.splitext(os.path.basename(np))[0],
+                                  "fromFolder": f.get("name") or "", "folderPath": f.get("path")})
+        manual_added = 0
+        for np in manual:
+            if np in excl or np in seen or not os.path.isfile(np):
+                continue
+            seen.add(np)
+            manual_added += 1
+            total_all += 1
+            if len(items) < MAX_ANALYZE_FILES:
+                items.append({"path": local_uri(np), "name": os.path.basename(np),
+                              "title": os.path.splitext(os.path.basename(np))[0],
+                              "fromFolder": "", "folderPath": ""})
+        added_vs_prev = sum(1 for np in seen if np not in prev) if prev else 0
+        # 手动/文件夹绑定路径清单（供前端回显勾选状态）
+        return {
+            "ok": True, "total": total_all, "folderCount": len(norm_folders),
+            "folderSongs": folder_count_songs, "manualCount": manual_added,
+            "excludedCount": len(excl), "addedVsPrev": added_vs_prev,
+            "folders": norm_folders, "manual": manual, "excluded": sorted(excl),
+            "items": items,
+        }
+
+    def _dir_audio_count(self, d: str, recursive: bool) -> int:
+        cnt = 0
+        try:
+            if recursive:
+                for _root, _dirs, names in os.walk(d):
+                    for n in names:
+                        if os.path.splitext(n)[1].lower() in MEDIA_EXTS:
+                            cnt += 1
+                            if cnt >= 10000:
+                                return cnt
+            else:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            if e.is_file(follow_symlinks=False) and os.path.splitext(e.name)[1].lower() in MEDIA_EXTS:
+                                cnt += 1
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        return cnt
+
+    def browse_pick_folders(self, path: Any = "", include_subdirs: bool = False) -> Dict[str, Any]:
+        """全屏选曲页的目录浏览接口：一次返回子文件夹（含音频数）、当前目录音频与根目录快捷入口。"""
+        roots = [r for r in _allowed_roots() if r and os.path.isdir(r)]
+        root_infos = []
+        seen_r = set()
+        for r in roots:
+            if r not in seen_r and _allowed_local_path(r):
+                seen_r.add(r)
+                root_infos.append({"path": local_uri(r), "name": os.path.basename(r.rstrip(os.sep)) or r})
+        d = _norm_local_dir(path or "") or _norm_local_dir(DEFAULT_ROOT)
+        if not d or not os.path.isdir(d) or not _allowed_local_path(d):
+            d = next((r for r in roots if os.path.isdir(r) and _allowed_local_path(r)), "")
+        if not d:
+            return {"ok": False, "error": "没有可浏览的本地目录"}
+        dirs_out: List[Dict[str, Any]] = []
+        files_out: List[Dict[str, Any]] = []
+        try:
+            names = sorted(os.listdir(d), key=_natural_key)
+        except Exception as e:
+            return {"ok": False, "error": "目录读取失败：%s" % str(e)[:80]}
+        for name in names:
+            if name.startswith("."):
+                continue
+            full = os.path.join(d, name)
+            try:
+                if os.path.isdir(full):
+                    cnt = self._dir_audio_count(full, bool(include_subdirs))
+                    dirs_out.append({
+                        "path": local_uri(full), "name": name, "audioCount": cnt,
+                    })
+                elif os.path.isfile(full) and os.path.splitext(name)[1].lower() in MEDIA_EXTS:
+                    files_out.append({
+                        "path": local_uri(full), "name": name,
+                        "title": os.path.splitext(name)[0],
+                    })
+                    if len(files_out) >= MAX_ANALYZE_FILES:
+                        break
+            except Exception:
+                continue
+        cur = os.path.abspath(d)
+        parent = os.path.dirname(cur) if cur != os.sep else ""
+        if parent and not _allowed_local_path(parent):
+            parent = ""
+        return {
+            "ok": True, "path": local_uri(cur),
+            "parent": local_uri(parent) if parent else "",
+            "includeSubdirs": bool(include_subdirs),
+            "dirs": dirs_out, "files": files_out, "roots": root_infos,
+            "filesTotal": len(files_out), "dirsTotal": len(dirs_out),
+        }
+
     def _report_model(self) -> Optional[Dict[str, Any]]:
         """「AI 对我的理解」展示来源：最近训练的已训练模型（不用于决定投票）。"""
         try:
@@ -1738,6 +2237,7 @@ class PreferenceStore:
         for r in pub_rows:
             pub_map[int(r["id"])] = (str(r["name"] or "未命名"), str(r["kind"] or "main"), str(r["version"] or ""))
         pub_ids = set(pub_map.keys())
+        main_info = next(((pid, info) for pid, info in pub_map.items() if info[1] == "main"), None)
         buckets: Dict[str, List[Dict[str, Any]]] = {"liked": [], "disliked": [], "uncertain": []}
         pending_rows: List[Dict[str, Any]] = []
         refresh_flags: List[bool] = []
@@ -1775,6 +2275,11 @@ class PreferenceStore:
                             v2 = dict(v)
                             v2["name"] = pub_map[vid][0]
                             v2["kind"] = pub_map[vid][1]
+                            if v2["kind"] == "sub" and v2.get("vote") == "disliked":
+                                # 新规则下子模型不投不喜欢：把旧缓存里的子模型 dislike 票按它自身的匹配分折算为推荐或弃权
+                                lp_pct = float(v2.get("likeScore") or 0)
+                                dp_pct = float(v2.get("dislikeScore") or 0)
+                                v2["vote"] = "liked" if (lp_pct >= 55.0 and lp_pct >= dp_pct) else "uncertain"
                             kept.append(v2)
                     if pub_ids - orig_ids:
                         row_needs = True
@@ -1788,7 +2293,8 @@ class PreferenceStore:
                         row["likedVotes"] = lv
                         row["dislikedVotes"] = dv
                         row["modelCount"] = len(kept)
-                        row["bucket"] = "liked" if lv > dv else ("disliked" if dv > lv else "uncertain")
+                        row["bucket"] = _bucket_from_vote_counts(lv, dv)
+                        row["mainVote"] = next((v.get("vote") for v in kept if v.get("kind") == "main"), None)
                         row["hasVoteDetail"] = True
                     else:
                         row["voteDetail"] = []
@@ -1796,10 +2302,29 @@ class PreferenceStore:
                         row["dislikedVotes"] = 0
                         row["modelCount"] = 0
                         row["bucket"] = "uncertain"
+                        row["mainVote"] = None
                         row["hasVoteDetail"] = True
                         row_needs = True
                 else:
-                    row["hasVoteDetail"] = False
+                    # 无 voteDetail 的旧单模型缓存：归为当前主模型的票，仍可点开浮窗看清来源
+                    bk0 = row.get("bucket") if row.get("bucket") in buckets else "uncertain"
+                    row["bucket"] = bk0
+                    v0 = bk0 if bk0 in ("liked", "disliked") else "uncertain"
+                    if main_info is not None:
+                        mid0, (mname0, mkind0, mver0) = main_info
+                        row["voteDetail"] = [{
+                            "id": int(mid0), "name": mname0, "kind": mkind0, "vote": v0,
+                            "likeScore": row.get("likeScore") or 0,
+                            "dislikeScore": row.get("dislikeScore") or 0,
+                            "ver": mver0, "legacy": True,
+                        }]
+                        row["likedVotes"] = 1 if v0 == "liked" else 0
+                        row["dislikedVotes"] = 1 if v0 == "disliked" else 0
+                        row["modelCount"] = 1
+                        row["mainVote"] = v0
+                        row["hasVoteDetail"] = True
+                    else:
+                        row["hasVoteDetail"] = False
                     row_needs = True
                 row["voteNeedsRefresh"] = bool(row_needs)
                 refresh_flags.append(bool(row_needs))
@@ -1854,12 +2379,21 @@ class PreferenceStore:
             weights = json.loads(row["weights"] or "{}")
         except Exception:
             weights = {}
+        src_info = None
+        try:
+            if (row["kind"] or "main") == "sub":
+                src_info = self.model_sources(row["id"])
+        except Exception:
+            src_info = None
         return {
             "id": row["id"], "version": row["version"], "encoder": row["encoder"],
             "name": row["name"] or "", "kind": row["kind"] or "main",
             "status": row["status"] or "published",
             "trainTracks": norm,
             "hasWeights": bool(weights),
+            "sourceFolders": (src_info or {}).get("folders", []),
+            "excludedPaths": (src_info or {}).get("excluded", []),
+            "manualPaths": [local_uri(x) for x in ((src_info or {}).get("manual", []) if src_info else [])],
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"] or row["created_at"],
         }
@@ -1868,20 +2402,29 @@ class PreferenceStore:
         """多模型管理：列出全部命名模型 + 候选曲目池 + 当前已发布投票模型。"""
         try:
             self._migrate_unnamed_models()
+            self._ensure_single_main_model(force=True)
             with _conn() as c:
                 rows = c.execute(
                     "SELECT * FROM models WHERE encoder=? ORDER BY id DESC", (MODEL_VERSION,)
                 ).fetchall()
                 liked_by_fp = {x["fingerprint"]: x for x in self._liked_pool()}
-                models = [self._model_dict(r, liked_by_fp) for r in rows]
+                all_src = self._all_model_sources()
+                models = []
+                for r in rows:
+                    d0 = dict(r)
+                    key = str(int(r["id"]))
+                    if (r["kind"] or "main") == "sub" and isinstance(all_src.get(key), dict):
+                        d0["_sources"] = self.model_sources(int(r["id"]))
+                    models.append(self._model_dict(d0, liked_by_fp))
+            models.sort(key=lambda m: (0 if m.get("kind") != "sub" else 1, -float(m.get("updatedAt") or 0)))
             active = self._report_model()
             liked = self._liked_pool()
             with _conn() as c:
-                disliked_rows = c.execute(
-                    "SELECT * FROM dislike_archive ORDER BY id ASC").fetchall()
-            latest_dis: Dict[str, sqlite3.Row] = {}
-            for r in disliked_rows:
-                latest_dis[r["fingerprint"]] = r
+                label_rows = self._latest_labels(c)
+            latest_dis: Dict[str, Any] = {}
+            for r in label_rows:
+                if r["action"] == "dislike":
+                    latest_dis[r["fingerprint"]] = r
             return {
                 "ok": True,
                 "models": models,
@@ -1989,40 +2532,60 @@ class PreferenceStore:
                  "title": x["title"], "artist": x["artist"], "album": x["album"]}
                 for x in self._liked_pool() if x.get("fingerprint")]
 
-    def create_model(self, name: Any, kind: Any, track_fps: Any) -> Dict[str, Any]:
+    def create_model(self, name: Any, kind: Any, track_fps: Any, folders: Any = None,
+                     exclude_paths: Any = None) -> Dict[str, Any]:
         self._migrate_unnamed_models()
+        keep_main = self._ensure_single_main_model(force=True)
         nm = str(name or "").strip()
-        if not nm:
-            return {"ok": False, "error": "模型名称不能为空"}
-        if self._model_name_exists(nm):
-            return {"ok": False, "error": "已存在同名模型「%s」，请换个名字区分" % nm}
         kd = str(kind or "sub").strip()
         if kd not in ("main", "sub"):
             return {"ok": False, "error": "模型类型只能是主模型或子模型"}
         if kd == "main":
-            # 主模型一键全选：只能来自打星（喜欢）曲目
+            # 主模型全局唯一：任何「新建/训练主模型」请求都只指向同一个主模型，绝不产生第二个主模型
             entries = self._liked_entries()
             if not entries:
                 return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
-        else:
-            # 子模型：只能来自曲库已有歌曲（路径或条目，服务端算指纹）
-            entries = self._normalize_track_entries(track_fps)
-            if not entries:
-                return {"ok": False, "error": "请先在曲库勾选至少一首已有的歌曲"}
+            with _conn() as c:
+                row = c.execute(
+                    "SELECT * FROM models WHERE encoder=? AND (kind='main' OR kind IS NULL) ORDER BY id ASC LIMIT 1",
+                    (MODEL_VERSION,)).fetchone()
+                mid = int(row["id"]) if row else int(keep_main or 0)
+                cur_name = str(row["name"] or "") if row else ""
+                new_name = cur_name
+                if nm and _auto_main_name(cur_name) and not _auto_main_name(nm):
+                    if not self._model_name_exists(nm, exclude_id=mid):
+                        new_name = nm
+                c.execute("UPDATE models SET name=?, kind='main', train_tracks=?, updated_at=? WHERE id=?",
+                          (new_name, json.dumps(entries, ensure_ascii=False), time.time(), mid))
+            self._meta_set("default_main_model_id", mid)
+            out = self._get_model_by_id(mid)
+            return {"ok": True, "model": out, "alreadyExists": True}
+        if not nm:
+            nm = self._unique_model_name("口味模型")
+        elif self._model_name_exists(nm):
+            return {"ok": False, "error": "已存在同名模型「%s」，请换个名字区分" % nm}
         now = time.time()
         try:
             with _conn() as c:
                 cur = c.execute(
                     "INSERT INTO models(version,encoder,weights,meta,summary_text,name,kind,"
                     "status,train_tracks,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    ("", MODEL_VERSION, "{}", "{}", "", nm, kd, "draft",
-                     json.dumps(entries, ensure_ascii=False), now, now),
+                    ("", MODEL_VERSION, "{}", "{}", "", nm, "sub", "draft",
+                     "[]", now, now),
                 )
                 mid = int(cur.lastrowid)
         except Exception as e:
             return {"ok": False, "error": str(e)[:160]}
-        if kd == "main" and not self._meta_get("default_main_model_id", 0):
-            self._meta_set("default_main_model_id", int(mid))
+        out = self.update_model_selection(mid, tracks=track_fps or [],
+                                          folders=folders if folders is not None else [],
+                                          exclude_paths=exclude_paths or [])
+        if not out.get("ok"):
+            with _conn() as c:
+                c.execute("DELETE FROM models WHERE id=?", (mid,))
+            mp = self._all_model_sources()
+            mp.pop(str(mid), None)
+            self._meta_set(self.MODEL_SOURCES_KEY, mp)
+            return {"ok": False, "error": out.get("error") or "请先在文件夹歌单或曲库勾选至少一首歌曲"}
         return {"ok": True, "model": self._get_model_by_id(mid)}
 
     def _get_model_by_id(self, mid: int) -> Optional[Dict[str, Any]]:
@@ -2045,24 +2608,7 @@ class PreferenceStore:
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
     def update_model_tracks(self, mid: Any, track_fps: Any) -> Dict[str, Any]:
-        model = self._get_model_by_id(int(mid))
-        if not model:
-            return {"ok": False, "error": "模型不存在"}
-        if model.get("kind") == "main":
-            # 主模型只能来自打星曲目：忽略传入，一键全选
-            entries = self._liked_entries()
-            if not entries:
-                return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
-        else:
-            entries = self._normalize_track_entries(track_fps)
-            if not entries:
-                return {"ok": False, "error": "请先在曲库勾选至少一首已有的歌曲"}
-        with _conn() as c:
-            # 保留原发布状态：已发布模型重训后直接以新权重继续参与投票；草稿仍是草稿。
-            c.execute(
-                "UPDATE models SET train_tracks=?, updated_at=? WHERE id=?",
-                (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
-        return {"ok": True, "model": self._get_model_by_id(int(mid))}
+        return self.update_model_selection(int(mid), tracks=track_fps)
 
     def publish_model(self, mid: Any, published: Any) -> Dict[str, Any]:
         model = self._get_model_by_id(int(mid))
@@ -2070,7 +2616,7 @@ class PreferenceStore:
             return {"ok": False, "error": "模型不存在"}
         want = bool(published)
         if want and not model.get("hasWeights"):
-            return {"ok": False, "error": "模型还没有训练完成，请先训练再发布"}
+            return {"ok": False, "error": "模型还没有训练完成，训练完成后会自动参与打分"}
         with _conn() as c:
             c.execute(
                 "UPDATE models SET status=?, updated_at=? WHERE id=?",
@@ -2078,14 +2624,30 @@ class PreferenceStore:
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
     def delete_model(self, mid: Any) -> Dict[str, Any]:
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        if model.get("kind") == "main":
+            # 主模型唯一保留：删除主模型等价于清空其训练权重并重置名称为「主模型」，不留下第二个主模型位
+            entries = self._liked_entries()
+            with _conn() as c:
+                c.execute(
+                    "UPDATE models SET version='', weights='{}', meta='{}', summary_text='', "
+                    "name='主模型', kind='main', train_tracks=?, status='published', updated_at=? WHERE id=?",
+                    (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
+            self._meta_set("default_main_model_id", int(mid))
+            self._main_ensured_at = 0
+            return {"ok": True, "reset": True, "model": self._get_model_by_id(int(mid))}
         with _conn() as c:
-            if str(self._meta_get("active_model_id", 0)) == str(int(mid)):
-                self._meta_set("active_model_id", 0)
-            if str(self._meta_get("default_main_model_id", 0)) == str(int(mid)):
-                self._meta_set("default_main_model_id", 0)
             cur = c.execute("DELETE FROM models WHERE id=?", (int(mid),))
             if cur.rowcount == 0:
                 return {"ok": False, "error": "模型不存在"}
+        mp = self._all_model_sources()
+        if mp.pop(str(int(mid)), None) is not None:
+            self._meta_set(self.MODEL_SOURCES_KEY, mp)
+        keep = self._ensure_single_main_model(force=True)
+        if str(self._meta_get("active_model_id", 0)) == str(int(mid)):
+            self._meta_set("active_model_id", int(keep or 0))
         return {"ok": True}
 
     def _voting_models(self) -> List[Dict[str, Any]]:
@@ -2106,18 +2668,28 @@ class PreferenceStore:
         return out
 
     def active_model(self) -> Optional[Dict[str, Any]]:
-        mid = self._meta_get("active_model_id", 0) or 0
+        keep = self._ensure_single_main_model()
         try:
             with _conn() as c:
+                rows = c.execute(
+                    "SELECT * FROM models WHERE encoder=? AND (kind='main' OR kind IS NULL) ORDER BY id ASC",
+                    (MODEL_VERSION,),
+                ).fetchall()
                 row = None
-                if mid:
-                    row = c.execute(
-                        "SELECT * FROM models WHERE id=? AND encoder=?", (int(mid), MODEL_VERSION)
-                    ).fetchone()
+                for r in rows:
+                    if self._row_has_weights(r) and (r["status"] or "published") == "published":
+                        row = r
+                        break
+                if row is None and rows:
+                    row = rows[0]
                 if row is None:
-                    row = c.execute(
-                        "SELECT * FROM models WHERE encoder=? ORDER BY id DESC LIMIT 1", (MODEL_VERSION,)
-                    ).fetchone()
+                    # 极端情况下无主模型则退回 active_model_id
+                    mid = self._meta_get("active_model_id", 0) or 0
+                    if mid:
+                        row = c.execute("SELECT * FROM models WHERE id=? AND encoder=?",
+                                        (int(mid), MODEL_VERSION)).fetchone()
+                if row is None and keep:
+                    row = c.execute("SELECT * FROM models WHERE id=?", (int(keep),)).fetchone()
                 if row is None:
                     return None
                 return {
@@ -2140,6 +2712,7 @@ class PreferenceStore:
         之后每次触发原地重训该主模型（全选当前打星曲目 + 共享不喜欢），行 id 不变、版本号更新。
         """
         self._migrate_unnamed_models()
+        self._ensure_single_main_model(force=True)
         target_id = 0
         try:
             with _conn() as c:
@@ -2249,11 +2822,12 @@ class PreferenceStore:
             model = self._get_model_by_id(int(mid))
             if not model:
                 return {"ok": False, "error": "模型不存在"}
-            # 主模型每次训练实时全选最新打星曲目；子模型按已同步的曲库曲目条目
+            # 主模型每次训练实时全选最新打星曲目；子模型训练前自动同步绑定文件夹的新增曲目
             if model.get("kind") == "main":
+                self._ensure_single_main_model(force=True)
                 entries = self._liked_entries()
             else:
-                entries = self._normalize_track_entries(model.get("trainTracks") or [])
+                entries = self._sync_submodel_sources(int(mid), persist=True)["entries"]
             seen_lfp = set()
             liked = []
             for e in entries:
@@ -2305,7 +2879,7 @@ class PreferenceStore:
             if model.get("kind") == "main":
                 entries = self._liked_entries()
             else:
-                entries = self._normalize_track_entries(model.get("trainTracks") or [])
+                entries = self._sync_submodel_sources(int(mid), persist=False)["entries"]
             seen_lfp = set()
             liked = []
             for e in entries:
@@ -2342,7 +2916,7 @@ class PreferenceStore:
             version = "pref-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(started)) + ("-%05d" % ((time.time_ns() // 100000) % 100000))
             with _conn() as c:
                 c.execute(
-                    "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, train_tracks=?, updated_at=? WHERE id=?",
+                    "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, train_tracks=?, status='published', updated_at=? WHERE id=?",
                     (version, json.dumps(weights, ensure_ascii=False),
                      json.dumps(meta, ensure_ascii=False), summary,
                      json.dumps(entries, ensure_ascii=False), time.time(), mid),
@@ -2359,7 +2933,7 @@ class PreferenceStore:
                     att["finishedAt"] = time.time()
                     self._meta_set("auto_train_attempt", att)
             self._train_state.update({
-                "running": False, "phase": "done", "message": "「%s」训练完成" % (name or "模型"),
+                "running": False, "phase": "done", "message": "「%s」训练完成，已自动参与打分" % (name or "模型"),
                 "done": len(samples), "total": len(labels), "error": "",
                 "modelId": mid, "finishedAt": time.time(),
             })
@@ -4086,14 +4660,11 @@ class PreferenceStore:
                                 lsum += lp
                                 dsum += dp
                                 n += 1
-                                if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
-                                    vote = "disliked"
+                                vote = _model_vote(m.get("kind") or "main", lp, dp, has_pos, has_neg)
+                                if vote == "disliked":
                                     disliked_votes += 1
-                                elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
-                                    vote = "liked"
+                                elif vote == "liked":
                                     liked_votes += 1
-                                else:
-                                    vote = "uncertain"
                                 vote_detail.append({
                                     "id": int(m["id"]),
                                     "name": m.get("name") or "",
@@ -4103,12 +4674,7 @@ class PreferenceStore:
                                     "dislikeScore": round(dp * 100.0, 1),
                                     "ver": str(m.get("version") or ""),
                                 })
-                            if liked_votes == disliked_votes:
-                                bucket = "uncertain"  # 平票（含全部弃权）归入不确定
-                            elif liked_votes > disliked_votes:
-                                bucket = "liked"
-                            else:
-                                bucket = "disliked"
+                            bucket = _bucket_from_vote_counts(liked_votes, disliked_votes)
                             mean_lp = lsum / n if n else 0.0
                             mean_dp = dsum / n if n else 0.0
                             row = _track_snapshot(path)
@@ -4122,6 +4688,7 @@ class PreferenceStore:
                                 "likedVotes": liked_votes,
                                 "dislikedVotes": disliked_votes,
                                 "modelCount": n,
+                                "mainVote": next((v["vote"] for v in vote_detail if v.get("kind") == "main"), None),
                                 "voteDetail": vote_detail,
                                 "topConcepts": semantic_lib.top_concepts(sem, 3),
                                 "styleTags": _style_tags(prof, sem, 6),
@@ -4932,8 +5499,9 @@ class PreferenceStore:
         store = getattr(self, "_cache_maps", None)
         if store is None:
             store = self._cache_maps = {}
+        sig = self._voting_signature()
         hit = store.get(ck)
-        if hit is not None and hit[0] == up:
+        if hit is not None and hit[0] == (up, sig):
             return hit[1]
         mp: Dict[str, Dict[str, Any]] = {}
         try:
@@ -4941,6 +5509,7 @@ class PreferenceStore:
         except Exception:
             data = {}
         if isinstance(data, dict):
+            data = self._reconcile_votes_payload(data)
             for b in ("liked", "disliked", "uncertain"):
                 for x in (data.get(b) or []):
                     if not isinstance(x, dict) or x.get("pending"):
@@ -4952,11 +5521,18 @@ class PreferenceStore:
                         "bucket": x.get("bucket") or b,
                         "likeScore": x.get("likeScore"),
                         "dislikeScore": x.get("dislikeScore"),
+                        "likedVotes": int(x.get("likedVotes") or 0),
+                        "dislikedVotes": int(x.get("dislikedVotes") or 0),
+                        "modelCount": int(x.get("modelCount") or 0),
+                        "mainVote": x.get("mainVote"),
+                        "voteDetail": x.get("voteDetail") if isinstance(x.get("voteDetail"), list) else [],
+                        "title": x.get("title") or "",
+                        "artist": x.get("artist") or "",
                         "pending": False,
                     }
-        if len(store) > 24:
+        if len(store) > 48:
             store.clear()
-        store[ck] = (up, mp)
+        store[ck] = ((up, sig), mp)
         return mp
 
     def file_badges(self, paths: Any) -> Dict[str, Any]:

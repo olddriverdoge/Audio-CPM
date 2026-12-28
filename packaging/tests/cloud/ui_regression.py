@@ -1247,11 +1247,11 @@ class UiRegression:
             self.page.evaluate("() => PlayMgr.play(Player.current || '%s')" % self.fx["ui_long"])
             self.page.wait_for_timeout(900)
             before_bg = self.page.evaluate("() => { const r = document.querySelector('#play-float').getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }")
-            self.page.set_viewport_size({"width": 390, "height": 150})     # 后台/过渡态的退化视口
+            self.page.set_viewport_size({"width": 1280, "height": 160})    # 桌面 WebView 后台过渡态极小视口高度（保持桌面宽度，不进入手机单主窗）
             self.page.wait_for_timeout(600)
             self.page.evaluate("() => window.dispatchEvent(new Event('resize'))")
             self.page.wait_for_timeout(300)
-            self.page.set_viewport_size({"width": 390, "height": 844})
+            self.page.set_viewport_size({"width": 1280, "height": 900})
             self.page.wait_for_timeout(900)
             self.page.evaluate("() => window.dispatchEvent(new Event('resize'))")
             self.page.wait_for_timeout(600)
@@ -2105,43 +2105,100 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             return "3 scenes + grid + name=167"
         self.check("real defaults populate scenes and prefs", defaults)
 
-        def geometry_ok(tag):
-            data = page.evaluate("""() => {
-              const ids = ['fw-browse','fw-task','log-float','play-float','spectrum-float','tree-float'];
-              const mods = App.openModules ? App.openModules() : [];
-              const wins = mods.map(m => document.querySelector('#fw-' + m + ', #' + m + '-float')).filter(Boolean);
-              const vw = innerWidth, vh = innerHeight;
-              const pb = document.querySelector('#player-bar');
-              const pbTop = pb && !pb.classList.contains('hidden') ? pb.getBoundingClientRect().top : vh;
-              const rs = wins.map(w => {
-                const r = w.getBoundingClientRect();
-                return {id: w.id, x:r.x, y:r.y, w:r.width, h:r.height};
-              });
-              let overlaps = [];
-              for (let i=0;i<rs.length;i++) for (let j=i+1;j<rs.length;j++) {
-                const a=rs[i], b=rs[j];
-                const iw=Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x);
-                const ih=Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y);
-                if (iw>12 && ih>12) overlaps.push([a.id,b.id,Math.round(iw),Math.round(ih)]);
-              }
-              const outside = rs.filter(r => r.x < -2 || r.y < -2 || r.x+r.w > vw+2 || r.y+r.h > pbTop+2);
-              return {vw, vh, pbTop, rs, overlaps, outside};
-            }""")
-            self.require(len(data["rs"]) >= 2, f"{tag}: no windows {data}")
-            self.require(not data["overlaps"], f"{tag}: overlaps {data['overlaps']} rects={data['rs']}")
-            self.require(not data["outside"], f"{tag}: outside viewport {data['outside']} vw={data['vw']} pbTop={data['pbTop']}")
-            return f"{tag}: {len(data['rs'])} windows clear"
+        WIN_MAP_JS = "{'browse':'fw-browse','task':'fw-task','tree':'fw-tree','library':'fw-library','pref':'fw-pref','space':'fw-space','analysis':'pref-analysis','play':'play-float','audio':'audio-float','meta':'meta-float','log':'log-float'}"
+
+        def geometry_ok(label, expect_phone=None):
+            st = page.evaluate(
+                """(winMapStr) => {
+                const WM = eval('(' + winMapStr + ')');
+                const phoneSingle = document.body.classList.contains('phone-single');
+                const isVis = el => { if (!el || el.classList.contains('hidden')) return false; const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 20; };
+                const ids = {};
+                Object.keys(WM).forEach(m => { const el = document.getElementById(WM[m]); if (isVis(el)) ids[m] = WM[m]; });
+                const openKeys = App.openModules ? App.openModules() : Object.keys(ids);
+                const openVis = openKeys.filter(m => ids[m]);
+                const rs = openVis.map(m => ({m, r: document.getElementById(ids[m]).getBoundingClientRect()}));
+                let topSafe = 0;
+                const bar = document.getElementById('modbar') || document.getElementById('scene-bar') || document.getElementById('app-hdr');
+                if (bar && getComputedStyle(bar).display !== 'none') topSafe = Math.round(bar.getBoundingClientRect().bottom);
+                let bottomSafe = window.innerHeight;
+                const pb = document.getElementById('player-bar');
+                if (pb && !pb.classList.contains('hidden')) { const t = Math.round(pb.getBoundingClientRect().top); if (t > topSafe + 40) bottomSafe = Math.min(bottomSafe, t); }
+                const dock = document.getElementById('phone-module-dock');
+                if (phoneSingle && dock && getComputedStyle(dock).display !== 'none') { const dt = Math.round(dock.getBoundingClientRect().top); if (dt > topSafe + 40) bottomSafe = Math.min(bottomSafe, dt); }
+                const outside = [];
+                for (const x of rs) {
+                  if (x.r.left < -2 || x.r.right > window.innerWidth + 2 || x.r.top < topSafe - 3 || x.r.bottom > bottomSafe + 3) {
+                    outside.push({m: x.m, l: Math.round(x.r.left), r: Math.round(x.r.right), t: Math.round(x.r.top), b: Math.round(x.r.bottom), topSafe, bottomSafe, w: window.innerWidth, h: window.innerHeight});
+                  }
+                }
+                const overlaps = [];
+                for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+                  const a = rs[i].r, b = rs[j].r;
+                  const iw = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                  const ih = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                  if (iw > 6 && ih > 6) overlaps.push(rs[i].m + '/' + rs[j].m);
+                }
+                const dockVis = isVis(document.getElementById('phone-module-dock'));
+                return {phoneSingle, count: rs.length, mods: rs.map(x => x.m), outside, overlaps, topSafe, bottomSafe, dockVis, vw: window.innerWidth, vh: window.innerHeight};
+            }""",
+                WIN_MAP_JS,
+            )
+            if expect_phone is True:
+                self.require(st["phoneSingle"] is True and st["dockVis"] is True,
+                             f"{label}: phone viewport must be in phone-single mode with module dock: {st}")
+                self.require(st["count"] == 1 and not st["outside"] and not st["overlaps"],
+                             f"{label}: phone single main window must show exactly 1 window inside safe viewport: {st}")
+            elif expect_phone is False:
+                self.require(st["phoneSingle"] is False, f"{label}: 844px landscape should keep multi-window workbench: {st}")
+                self.require(st["count"] >= 2 and not st["overlaps"] and not st["outside"],
+                             f"{label}: landscape multi-window overlap/geometry failure: {st}")
+            return st
+
+        def switch_via_dock_to_different_module():
+            cur_mods = page.evaluate("App.openModules()")
+            chips = page.locator("#pd-chips .pd-chip[data-phone-mod]")
+            n = chips.count()
+            picked = None
+            for i in range(n):
+                m = chips.nth(i).get_attribute("data-phone-mod")
+                if m and m not in cur_mods:
+                    picked = m
+                    chips.nth(i).click()
+                    break
+            if picked is None and n > 0:
+                picked = chips.nth(0).get_attribute("data-phone-mod")
+                chips.nth(0).click()
+            page.wait_for_timeout(200)
+            return picked
+
         def portrait():
-            page.locator('#scene-tabs .scene-chip, .sh-card[data-id="builtin-convert"]').first.click()
-            page.wait_for_timeout(700)
-            return geometry_ok("portrait")
-        self.check("portrait scene windows fit without overlap", portrait)
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(350)
+            chip = page.locator('#scene-tabs .scene-chip:not([data-scene="builtin-play"])').first
+            if chip.count() > 0 and chip.is_visible():
+                chip.click()
+            else:
+                sh = page.locator('.sh-card[data-id="builtin-convert"]').first
+                if sh.count() and sh.is_visible():
+                    sh.click()
+            page.wait_for_timeout(300)
+            geometry_ok("portrait scene", expect_phone=True)
+            nxt = switch_via_dock_to_different_module()
+            st2 = geometry_ok("portrait after dock switch", expect_phone=True)
+            self.require(nxt is None or nxt in st2["mods"], f"dock chip {nxt} should open its module as the single main window: {st2}")
+            return f"phone single main window OK; dock switch -> {nxt}"
 
         def landscape():
             page.set_viewport_size({"width": 844, "height": 390})
-            page.wait_for_timeout(1100)
-            return geometry_ok("landscape")
-        self.check("landscape reflow keeps all windows visible and non-overlapping", landscape)
+            page.wait_for_timeout(350)
+            chip = page.locator('#scene-tabs .scene-chip:not([data-scene="builtin-play"])').first
+            chip.click()
+            page.wait_for_timeout(300)
+            st = geometry_ok("landscape", expect_phone=False)
+            return f"landscape 844x390 keeps {st['count']} non-overlapping windows in safe viewport"
+
+
 
         def no_play_or_overwrite():
             self.require(page.locator("#view1 .play-btn").count() == 0, "list play button still present")
@@ -2521,240 +2578,575 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
         self.check("preference: standalone training module", training_module)
 
         def multi_model_manager_and_vote_pop():
-            page.evaluate("App.openModule('pref')")
-            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
-            page.wait_for_function("() => (document.getElementById('pref-models-list').textContent || '').length > 0", timeout=8000)
-            page.click("#pref-model-add-btn")
-            page.wait_for_function("() => !document.getElementById('pref-model-overlay').classList.contains('hidden')", timeout=4000)
-            # 主模型：一键全选、不可单独取消
-            page.evaluate("() => { const r = document.querySelector('#pref-model-kind input[value=main]'); if (r) r.click(); }")
-            page.wait_for_function("() => document.querySelectorAll('#pref-model-pool input[type=checkbox]').length >= 2", timeout=6000)
-            main_sel = page.evaluate("""() => {
-              const cs = [...document.querySelectorAll('#pref-model-pool input[type=checkbox]')];
-              return {n: cs.length, checked: cs.filter(c => c.checked).length, disabled: cs.filter(c => c.disabled).length};
-            }""")
-            self.require(main_sel["n"] >= 2 and main_sel["checked"] == main_sel["n"] and main_sel["disabled"] == main_sel["n"],
-                         f"main model should auto-select all liked tracks: {main_sel}")
-            # 子模型：只能来自曲库已有歌曲——选中即自动拉起曲库进入待勾选状态
-            page.evaluate("() => { const r = document.querySelector('#pref-model-kind input[value=sub]'); if (r) r.click(); }")
-            page.wait_for_function("() => !document.getElementById('pref-model-libflow').classList.contains('hidden')", timeout=4000)
-            page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=8000)
-            page.wait_for_function("() => !document.getElementById('lib-pick-bar').classList.contains('hidden')", timeout=4000)
-            # 曲库当前视图没有曲目行时先进入第一个文件夹（勾选态允许跨目录导航）
-            page.wait_for_function("""() => {
-              if (document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2) return true;
-              const f = document.querySelector('#lib-list .lib-folder-row[data-dir-path]');
-              if (f && !window.__pickNav) { window.__pickNav = true; f.click(); }
-              return false;
-            }""", timeout=10000)
-            page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=8000)
-            page.evaluate("""() => {
-              const rows = document.querySelectorAll('#lib-list .lib-row[data-path]');
-              rows[0].querySelector('.lib-row-title').click();
-              rows[1].querySelector('.lib-row-title').click();
-            }""")
-            page.wait_for_function("() => (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 2') >= 0", timeout=4000)
-            # 跨文件夹累计：进入一个文件夹再勾一首，确认选择不丢
-            page.evaluate("""() => {
-              const f = document.querySelector('#lib-list .lib-folder-row[data-dir-path]');
-              if (f && !window.__pickNav2) { window.__pickNav2 = true; f.click(); }
-            }""")
-            page.wait_for_function("""() => {
-              const rows = document.querySelectorAll('#lib-list .lib-row[data-path]');
-              return rows.length >= 1 && (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 2') >= 0;
-            }""", timeout=8000)
-            page.evaluate("""() => {
-              const rows = [...document.querySelectorAll('#lib-list .lib-row[data-path]')];
-              const target = rows.find(r => !r.classList.contains('sel')) || rows[0];
-              target.querySelector('.lib-row-title').click();
-            }""")
-            page.wait_for_function("() => (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 3') >= 0", timeout=4000)
-            # 回训练面板：一键导入曲库已选歌曲，并记住同步曲目
-            page.evaluate("() => document.getElementById('pref-model-import').click()")
-            page.wait_for_function("() => document.querySelectorAll('#pref-model-picked .pref-model-picked-item').length === 3", timeout=4000)
-            page.wait_for_function("() => (document.getElementById('pref-model-pool-count').textContent || '').indexOf('已同步 3') >= 0", timeout=4000)
-            page.fill("#pref-model-name", "UI 测试模型")
-            page.evaluate("() => document.getElementById('pref-model-confirm').click()")
-            page.wait_for_function("() => document.getElementById('pref-model-overlay').classList.contains('hidden')", timeout=4000)
-            # 训练完成后列表出现该模型（草稿）
-            page.wait_for_function("""() => {
-              const t = document.getElementById('pref-models-list').textContent || '';
-              return t.indexOf('UI 测试模型') >= 0;
-            }""", timeout=4000)
-            # 主/子按命名区分并可筛选：先看模型卡片的类型徽标，再用筛选定位
-            page.evaluate("App.openModule('pref')")
-            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
-            page.wait_for_function("""() => {
-              const row = [...document.querySelectorAll('#pref-models-list .pref-model-item')]
-                .find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0);
-              return row ? (row.textContent || '').indexOf('子模型') >= 0 : false;
-            }""", timeout=6000)
-            page.evaluate("() => document.querySelector('#pref-models-kind-filter [data-mf-kind=\"sub\"]').click()")
-            page.wait_for_function("() => document.querySelectorAll('#pref-models-list .pref-model-item').length >= 1 && [...document.querySelectorAll('#pref-models-list .pref-model-item')].every(r => (r.textContent || '').indexOf('子模型') >= 0)", timeout=4000)
-            page.fill("#pref-models-search", "UI 测试模型")
-            page.wait_for_function("() => document.querySelectorAll('#pref-models-list .pref-model-item').length === 1 && (document.getElementById('pref-models-list').textContent || '').indexOf('UI 测试模型') >= 0", timeout=4000)
-            page.evaluate("() => document.querySelector('#pref-models-kind-filter [data-mf-kind=\"all\"]').click()")
-            page.fill("#pref-models-search", "")
-            # 等待模型训练结束（后端训练状态），再发布
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                running = page.evaluate(
-                    "() => fetch('/api/preference/train/state').then(r => r.json()).then(j => !!(j.training || {}).running)")
-                if not running:
-                    break
-                time.sleep(0.4)
-            self.require(not running, "model training should finish within 60s")
-            page.wait_for_function("""() => {
-              const el = document.getElementById('pref-models-list');
-              if (!el) return false;
-              const row = [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0);
-              return row ? row.textContent.indexOf('草稿') >= 0 : false;
-            }""", timeout=8000)
-            # 发布（按钮可能因训练状态轮询短暂禁用：等到可用时点击，再等状态变为已发布）
-            page.wait_for_function("""() => {
-              const el = document.getElementById('pref-models-list');
-              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
-              if (!row) return false;
-              const b = row.querySelector('[data-model-act=publish]');
-              if (b && !b.disabled && !window.__pubClicked) { window.__pubClicked = true; b.click(); }
-              return row.textContent.indexOf('已发布') >= 0;
-            }""", timeout=15000)
-            # 分析结果行出现票数芯片，点击弹出逐模型投票明细浮窗。
-            # 用 API 夹具 pref 目录的 like/ 子目录（2 首训练用喜欢曲目）：pref 根目录唯一的
-            # Archive Dislike.flac 已被 API 回归「永久封存」用例 unlink 删除，根目录为空；
-            # 不用 ui_pref_dir，避免覆盖后续用例依赖的「未分析」目录徽标状态。
-            page.evaluate("App.openModule('browse')")
-            page.evaluate("() => App.browse(%s)" % json.dumps(fx["pref_dir"] + "/like"))
-            page.wait_for_function("() => App.path && App.path.indexOf('/like') >= 0 && document.querySelectorAll('#view1 .item.file').length >= 2", timeout=10000)
-            page.click("#browse-seg-pref")
-            page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=6000)
-            # 用多模型重新分析该文件夹，确保行内带逐模型投票明细
-            req_cap = {}
-            with page.expect_response(lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST", timeout=15000) as resp_info:
-                page.click("#browse-pref-run")
+            page = self.page
+            lib_dir = Path(fx["ui_pref_dir"].replace("local:", ""))
+            style_dir = lib_dir.parent / "UI风格歌单"
+            src_flacs = sorted([p for p in lib_dir.glob("*.flac") if p.is_file()])[:3]
+            self.require(len(src_flacs) == 3, f"need 3 flac fixtures for folder model test, found {len(src_flacs)}")
+            s0_name = sorted(p.name for p in src_flacs)[0]
+            shutil.rmtree(style_dir, ignore_errors=True)
+            style_dir.mkdir(parents=True, exist_ok=True)
+            for sp in src_flacs:
+                shutil.copy2(sp, style_dir / sp.name)
+            style_path = str(style_dir.resolve())
+            created_ids = []
+
+            WIN_ID = {'browse':'fw-browse','task':'fw-task','tree':'fw-tree','library':'fw-library','pref':'fw-pref',
+                      'space':'fw-space','analysis':'pref-analysis','play':'play-float','audio':'audio-float','meta':'meta-float','log':'log-float'}
+
+            def open_mod(mod):
+                wid = WIN_ID[mod]
+                is_phone = page.evaluate("document.body.classList.contains('phone-single')")
+                if is_phone:
+                    chip = page.locator('#pd-chips .pd-chip[data-phone-mod="%s"]' % mod)
+                    if chip.count() > 0 and chip.first.is_visible():
+                        chip.first.click()
+                    else:
+                        page.locator('#pd-all').click()
+                        page.locator('#module-menu [data-mod="%s"]' % mod).first.click()
+                else:
+                    # 桌面模块菜单统一是「未开则开、已开则置顶」，每次真点菜单项既能确保打开也能稳定置顶
+                    if page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
+                        page.locator("#module-fab").click()
+                    mi = page.locator('#module-menu [data-mod="%s"]' % mod).first
+                    mi.wait_for(state="visible", timeout=5000)
+                    mi.click()
+                page.wait_for_function("wid => { const el = document.getElementById(wid); return el && !el.classList.contains('hidden'); }", arg=wid, timeout=8000)
+                page.wait_for_timeout(180)
+
+            def browse_to(target_uri):
+                target_local = str(target_uri).replace("local:", "").rstrip("/")
+                page.locator("#browse-seg-files").click()
+                page.wait_for_timeout(150)
+                for _ in range(28):
+                    cur_path = page.evaluate("() => { const b = document.getElementById('pb1-crumbs'); return (b && b.dataset.path) || ''; }")
+                    cur_local = str(cur_path).replace("local:", "").rstrip("/")
+                    if cur_local == target_local:
+                        break
+                    crumb_locs = page.locator('#pb1-crumbs a.crumb[data-crumb]')
+                    crumbs = crumb_locs.evaluate_all("els => els.map(e => e.getAttribute('data-crumb') || '')")
+                    best_idx = -1
+                    for i, c in enumerate(crumbs):
+                        cl = str(c).replace("local:", "").rstrip("/") or "/"
+                        if target_local == cl or target_local.startswith(("/" if cl == "/" else cl + "/")):
+                            best_idx = i
+                    clicked = False
+                    if best_idx >= 0:
+                        c_local = str(crumbs[best_idx]).replace("local:", "").rstrip("/") or "/"
+                        if c_local != cur_local:
+                            crumb_locs.nth(best_idx).click()
+                            clicked = True
+                    if not clicked:
+                        next_seg = target_local[len(cur_local) + 1:].split("/")[0] if cur_local else target_local.lstrip("/").split("/")[0]
+                        dir_locs = page.locator('#view1 .item.dir[data-dir-path]')
+                        dirs = dir_locs.evaluate_all("els => els.map(e => e.getAttribute('data-dir-path') || '')")
+                        expect_local = (cur_local.rstrip("/") + "/" + next_seg) if cur_local else ("/" + next_seg)
+                        match_i = next((i for i, d in enumerate(dirs) if str(d).replace("local:", "").rstrip("/") == expect_local), -1)
+                        if match_i >= 0:
+                            dir_locs.nth(match_i).click()
+                        else:
+                            crumb_locs.first.click()
+                    page.wait_for_timeout(240)
+                page.wait_for_function("tl => { const b = document.getElementById('pb1-crumbs'); let p = ((b && b.dataset.path) || '').replace('local:', ''); while (p.length > 1 && p.charAt(p.length - 1) === '/') p = p.slice(0, -1); return p === tl; }", arg=target_local, timeout=10000)
+
+            def picker_path_str(p):
+                return str(p).replace("local:", "").rstrip("/")
+
+            def picker_crumb_jump(target_plain):
+                target_plain = target_plain.rstrip("/") or "/"
+                for _ in range(28):
+                    vals = page.locator('#ppk-crumb [data-ppk-crumb]').evaluate_all("els => els.map(e => e.getAttribute('data-ppk-crumb') || '')")
+                    cur = (vals[-1] if vals else "/").rstrip("/") or "/"
+                    if cur == target_plain:
+                        return
+                    best = -1
+                    for i, v in enumerate(vals):
+                        vp = v.rstrip("/") or "/"
+                        if target_plain == vp or target_plain.startswith(("/" if vp == "/" else vp + "/")):
+                            best = i
+                    if best >= 0 and ((vals[best].rstrip("/") or "/") != cur):
+                        page.locator('#ppk-crumb [data-ppk-crumb]').nth(best).click()
+                    else:
+                        seg = target_plain[len(cur):].strip("/").split("/")[0]
+                        ents = page.locator('.ppk-dir-main[data-ppk-enter]')
+                        dvals = ents.evaluate_all("els => els.map(e => e.getAttribute('data-ppk-enter') || '')")
+                        want = (cur.rstrip("/") + "/" + seg) if cur != "/" else ("/" + seg)
+                        mi = next((i for i, d in enumerate(dvals) if picker_path_str(d) == want), -1)
+                        self.require(mi >= 0, f"picker cannot find child dir {want} under {cur}; dirs={dvals}")
+                        ents.nth(mi).click()
+                    page.wait_for_timeout(280)
+                raise AssertionError("picker failed to reach " + target_plain)
+
+            def api_models():
+                r = page.request.get(self.base + "/api/preference/models", timeout=20000)
+                return r.json().get("models") or []
+
+            def wait_train_idle(timeout_s=90):
+                page.wait_for_function("async () => { try { const r = await fetch('/api/preference/train/state'); const d = await r.json(); return !((d.training || {}).running); } catch (e) { return false; } }", timeout=timeout_s * 1000)
+                page.wait_for_timeout(350)
+
             try:
-                req_cap["body"] = resp_info.value.request.post_data
-                req_cap["status"] = resp_info.value.status
-                req_cap["resp"] = resp_info.value.text()[:200]
-            except Exception as e:
-                req_cap["err"] = str(e)
-            deadline = time.time() + 60
-            diag = {}
-            while time.time() < deadline:
-                diag = page.evaluate("""() => ({
-                  chips: document.querySelectorAll('.pref-result-row .pref-vote-chip').length,
-                  rows: document.querySelectorAll('#browse-pref-view .pref-result-row').length,
-                  status: (document.getElementById('browse-pref-status') || {}).textContent || '',
-                  meta: (document.getElementById('browse-pref-meta') || {}).textContent || '',
-                  liked: (document.getElementById('bpv-liked-list') || {}).childElementCount || 0,
-                  disliked: (document.getElementById('bpv-disliked-list') || {}).childElementCount || 0,
-                  uncertain: (document.getElementById('bpv-uncertain-list') || {}).childElementCount || 0
-                })""")
-                if diag.get("chips") >= 1:
-                    break
-                time.sleep(0.5)
-            self.require(diag.get("chips") and diag["chips"] >= 1,
-                         f"vote chips missing after multi-model analysis: {diag} req={req_cap}")
-            chip = page.evaluate("""() => {
-              const c = document.querySelector('.pref-result-row .pref-vote-chip');
-              return c ? {text: c.textContent, cls: c.className} : null;
-            }""")
-            self.require(chip and ('👍' in chip["text"] or '👎' in chip["text"]) and
-                         ('喜欢' not in chip["text"] and '不喜欢' not in chip["text"] and '票' not in chip["text"]),
-                         f"vote chip should be thumb icon + number only (no Chinese text): {chip}")
-            # 劫持 PlayMgr.play 计数：点击投票芯片与 ★× 快捷评价按钮绝不能触发歌曲播放
-            page.evaluate("""() => {
-              window.__votePlayCalls = 0;
-              if (typeof PlayMgr !== 'undefined' && PlayMgr.play && !PlayMgr.__voteGuard) {
-                const orig = PlayMgr.play;
-                PlayMgr.play = function () { window.__votePlayCalls++; return orig.apply(PlayMgr, arguments); };
-                PlayMgr.__voteGuard = true;
-              }
-            }""")
-            page.click(".pref-result-row .pref-vote-chip")
-            page.wait_for_function("() => { const p = document.getElementById('pref-vote-pop'); return !!p && !p.classList.contains('hidden'); }", timeout=4000)
-            pop = page.evaluate("""async () => {
-              const p = document.getElementById('pref-vote-pop');
-              const ms = await fetch('/api/preference/models').then(r => r.json());
-              return {names: [...p.querySelectorAll('.pref-vote-model b')].map(b => (b.textContent || '').trim()),
-                      total: p.querySelectorAll('.pref-vote-model').length,
-                      text: p.textContent || '',
-                      pubNames: (ms.publishedModels || []).map(m => m.name).sort(),
-                      listedNames: [...p.querySelectorAll('.pref-vote-model b')].map(b => (b.textContent || '').trim()).sort()};
-            }""")
-            self.require(len(pop["pubNames"]) >= 2 and pop["total"] >= 2 and pop["listedNames"] == pop["pubNames"] and '👍' in pop["text"],
-                         f"vote popup should list exactly the published models under thumb sections: {pop}")
-            page.keyboard.press("Escape")
-            page.wait_for_function("() => document.getElementById('pref-vote-pop').classList.contains('hidden')", timeout=3000)
-            # 分析行可直接评喜欢/不喜欢：打星走既有星级浮窗（ESC 关闭），不喜欢为快捷按钮
-            self.require(page.locator(".pref-result-row .pref-row-rate .pref-row-like").count() >= 1 and
-                         page.locator(".pref-result-row .pref-row-rate .pref-row-dislike").count() >= 1,
-                         "analysis rows should offer like/dislike quick actions")
-            page.click(".pref-result-row .pref-row-rate .pref-row-like")
-            page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
-            page.keyboard.press("Escape")
-            page.wait_for_function("() => document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=3000)
-            self.require(page.evaluate("() => window.__votePlayCalls || 0") == 0,
-                         "clicking vote chip or star action must not start playback")
-            # 返回普通文件浏览，避免影响后续用例
-            page.click("#browse-seg-files")
-            page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
-            # 清理：回到喜好模块删除测试模型
-            page.evaluate("App.openModule('pref')")
-            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
-            page.wait_for_function("""() => {
-              const el = document.getElementById('pref-models-list');
-              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
-              return !!row;
-            }""", timeout=8000)
-            self.page.once("dialog", lambda d: d.accept())
-            page.wait_for_function("""() => {
-              const el = document.getElementById('pref-models-list');
-              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
-              if (!row) return true;
-              const b = row.querySelector('[data-model-act=del]');
-              if (b && !b.disabled && !window.__delClicked) { window.__delClicked = true; b.click(); }
-              return false;
-            }""", timeout=8000)
-            page.wait_for_function("""() => {
-              const el = document.getElementById('pref-models-list');
-              return (el.textContent || '').indexOf('UI 测试模型') < 0;
-            }""", timeout=6000)
-            return "model create/publish list + vote chip popup with per-model votes"
+                # 1. 唯一主模型置顶 + 类型筛选芯片真点
+                open_mod("pref")
+                page.wait_for_selector(".pref-model-item", timeout=12000)
+                m_init = page.evaluate("""() => {
+                  const cards = Array.from(document.querySelectorAll('.pref-model-item'));
+                  const mains = cards.filter(c => c.dataset.modelKind === 'main');
+                  const first = cards[0];
+                  return {total: cards.length, mainCount: mains.length,
+                          firstIsMain: !!(first && first.dataset.modelKind === 'main'),
+                          mainTxt: mains[0] ? mains[0].textContent : '',
+                          mainHasDel: !!(mains[0] && mains[0].querySelector('[data-model-act="del"]')),
+                          mainTracksBtn: mains[0] && mains[0].querySelector('[data-model-act="tracks"]') ? mains[0].querySelector('[data-model-act="tracks"]').textContent : ''};
+                }""")
+                self.require(m_init["mainCount"] == 1 and m_init["firstIsMain"], f"exactly one main model and must be first card: {m_init}")
+                self.require("主模型 · 唯一" in m_init["mainTxt"] and not m_init["mainHasDel"], f"main card must show 主模型·唯一 and no delete button: {m_init}")
+                self.require("查看曲目" in m_init["mainTracksBtn"], f"main card tracks button must be 查看曲目: {m_init}")
+
+                page.locator('#pref-models-kind-filter [data-mf-kind="sub"]').click()
+                page.wait_for_timeout(150)
+                sub_only = page.evaluate("Array.from(document.querySelectorAll('.pref-model-item')).every(c => c.dataset.modelKind === 'sub')")
+                self.require(sub_only, "sub filter must only render sub model cards")
+                page.locator('#pref-models-kind-filter [data-mf-kind="main"]').click()
+                page.wait_for_timeout(150)
+                self.require(page.locator('.pref-model-item[data-model-kind="main"]').count() == 1 and page.locator('.pref-model-item[data-model-kind="sub"]').count() == 0,
+                             "main filter must show only the single main card")
+                page.locator('#pref-models-kind-filter [data-mf-kind="all"]').click()
+                page.wait_for_timeout(150)
+                self.check("unique main model pinned first with 主模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, no delete, filters OK")
+
+                # 2. 全屏选曲页：层级最顶、全选绑定、全选本页、单首排除记忆、取消零副作用
+                page.locator("#pref-model-add-btn").click()
+                page.locator("#pref-model-overlay:not(.hidden)").wait_for(state="visible", timeout=5000)
+                page.locator("#pref-model-browse-pick").click()
+                page.locator("#pref-pick-screen:not(.hidden)").wait_for(state="visible", timeout=5000)
+                page.wait_for_timeout(300)
+                top_ok = page.evaluate("""() => {
+                  const sc = document.getElementById('pref-pick-screen');
+                  const sr = sc.getBoundingClientRect();
+                  const done = document.getElementById('ppk-done');
+                  const dr = done.getBoundingClientRect();
+                  const hit = document.elementFromPoint(dr.left + dr.width / 2, dr.top + dr.height / 2);
+                  return {inViewport: sr.left >= -1 && sr.right <= window.innerWidth + 1 && sr.top >= -1 && sr.bottom <= window.innerHeight + 1,
+                          doneClickable: !!(hit && (done === hit || done.contains(hit) || sc.contains(hit)))};
+                }""")
+                self.require(top_ok["inViewport"] and top_ok["doneClickable"], f"full-screen picker must be on top and inside viewport: {top_ok}")
+
+                picker_crumb_jump(style_path)
+                page.locator("#ppk-bind-cur").click()
+                page.wait_for_function("document.getElementById('ppk-sel-tab-n').textContent.trim() === '3'", timeout=10000)
+                self.require("3" in page.locator("#ppk-done").text_content(), "done button must show 3 selected songs after binding folder")
+
+                file_boxes = page.locator(".ppk-file-check[data-ppk-file]")
+                fvals = file_boxes.evaluate_all("els => els.map(e => e.getAttribute('data-ppk-file') || '')")
+                idx_ex = next((i for i, v in enumerate(fvals) if v.endswith("/" + s0_name)), -1)
+                self.require(idx_ex >= 0, f"picker must list {s0_name}: {fvals}")
+                file_boxes.nth(idx_ex).click()
+                page.wait_for_function("document.getElementById('ppk-sel-tab-n').textContent.trim() === '2'", timeout=10000)
+                page.locator('[data-ppk-tab="selected"]').click()
+                page.wait_for_selector("#ppk-selected-pane:not(.hidden)", state="visible", timeout=3000)
+                page.wait_for_function("document.querySelectorAll('.ppk-sel-row').length === 2", timeout=10000)
+                sel_summary = page.locator("#ppk-sel-summary").text_content()
+                self.require("合计 2 首" in sel_summary and "手动排除 1 首" in sel_summary, f"selected summary wrong: {sel_summary}")
+                page.locator('[data-ppk-tab="folders"]').click()
+                page.locator("#ppk-all-page").click()
+                page.wait_for_function("document.getElementById('ppk-sel-tab-n').textContent.trim() === '3'", timeout=10000)
+                file_boxes = page.locator(".ppk-file-check[data-ppk-file]")
+                idx_ex2 = next(i for i in range(file_boxes.count()) if (file_boxes.nth(i).get_attribute("data-ppk-file") or "").endswith("/" + s0_name))
+                file_boxes.nth(idx_ex2).click()
+                page.wait_for_function("document.getElementById('ppk-sel-tab-n').textContent.trim() === '2'", timeout=10000)
+
+                page.locator("#ppk-done").click()
+                page.wait_for_selector("#pref-pick-screen", state="hidden", timeout=5000)
+                page.locator("#pref-model-overlay:not(.hidden)").wait_for(state="visible", timeout=5000)
+                auto_name = page.locator("#pref-model-name").input_value()
+                self.require(len(auto_name.strip()) >= 1, "finishing picker should auto-fill folder-based model name")
+                page.wait_for_function("document.getElementById('pref-model-merge-sum').textContent.indexOf('合并后共 2 首') >= 0", timeout=10000)
+                merge_txt = page.locator("#pref-model-merge-sum").text_content()
+                self.require("已排除 1 首" in merge_txt and page.locator("#pref-model-folder-count").text_content().strip() == "1 个",
+                             f"editor merge summary must show 2 merged / 1 excluded / 1 bound folder: {merge_txt}")
+
+                page.locator("#pref-model-browse-pick").click()
+                page.locator("#pref-pick-screen:not(.hidden)").wait_for(state="visible", timeout=5000)
+                picker_crumb_jump(style_path)
+                page.wait_for_function("(name) => Array.from(document.querySelectorAll('.ppk-file-check')).some(c => (c.getAttribute('data-ppk-file')||'').endsWith(name))", arg=s0_name, timeout=8000)
+                ex_state = page.evaluate("""(name) => {
+                  const cs = Array.from(document.querySelectorAll('.ppk-file-check'));
+                  const t = cs.find(c => (c.getAttribute('data-ppk-file')||'').endsWith(name));
+                  const others = cs.filter(c => !(c.getAttribute('data-ppk-file')||'').endsWith(name));
+                  return {found: !!t, exChecked: t ? t.checked : null, othersAllChecked: others.every(c => c.checked)};
+                }""", s0_name)
+                self.require(ex_state["found"] and ex_state["exChecked"] is False and ex_state["othersAllChecked"], f"excluded song must stay unchecked on reopen: {ex_state}")
+                page.locator("#ppk-cancel").click()
+                page.wait_for_selector("#pref-pick-screen", state="hidden", timeout=5000)
+                page.wait_for_function("document.getElementById('pref-model-merge-sum').textContent.indexOf('合并后共 2 首') >= 0", timeout=10000)
+                self.check("full-screen folder picker: bind/all-page/single-exclude memory/cancel & topmost layering", lambda: "exclusion memory preserved, picker topmost")
+
+                # 3. 保存即自动训练、训完自动参与打分（去掉手动发布门槛）
+                page.fill("#pref-model-name", "UI 风格口味")
+                page.locator("#pref-model-confirm").click()
+                page.wait_for_selector("#pref-model-overlay", state="hidden", timeout=10000)
+                add_hit_ok = page.evaluate("""() => {
+                  const b = document.getElementById('pref-model-add-btn');
+                  b.scrollIntoView({block: 'center'});
+                  const r = b.getBoundingClientRect();
+                  const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  return !!(h && (h === b || b.contains(h)));
+                }""")
+                self.require(add_hit_ok, "training module must remain interactive (not blocked/pinned) right after launching training")
+                wait_train_idle(90)
+                card = page.locator('.pref-model-item[data-model-kind="sub"]', has_text="UI 风格口味").first
+                card.wait_for(state="visible", timeout=10000)
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  return c && c.textContent.indexOf('参与打分') >= 0 && c.textContent.indexOf('只投 👍') >= 0;
+                }""", arg="UI 风格口味", timeout=30000)
+                c_txt = card.text_content()
+                self.require("绑定歌单文件夹 1 个" in c_txt and "合并曲目 2 首" in c_txt and "不投 👎" in c_txt, f"sub card status/merge info wrong: {c_txt}")
+                created_models = [m for m in api_models() if m.get("name") == "UI 风格口味"]
+                self.require(len(created_models) == 1 and created_models[0]["status"] == "published" and created_models[0]["hasWeights"] is True,
+                             f"model must auto-publish to voting right after training: {created_models}")
+                mid = int(created_models[0]["id"])
+                created_ids.append(mid)
+                self.require(len([m for m in api_models() if m.get("kind") != "sub"]) == 1, "creating sub model must never create another main model")
+
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="publish"]');
+                  return b && !b.disabled;
+                }""", arg="UI 风格口味", timeout=30000)
+                card.locator('[data-model-act="publish"]').click()
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="publish"]');
+                  return c && c.textContent.indexOf('已暂停打分') >= 0 && b && b.textContent.trim() === '恢复打分';
+                }""", arg="UI 风格口味", timeout=15000)
+                voters_paused = page.locator("#pref-voters").text_content()
+                self.require("UI 风格口味" not in voters_paused, f"paused model must leave scoring banner: {voters_paused}")
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="publish"]');
+                  return b && !b.disabled;
+                }""", arg="UI 风格口味", timeout=10000)
+                card.locator('[data-model-act="publish"]').click()
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="publish"]');
+                  return c && c.textContent.indexOf('参与打分') >= 0 && b && b.textContent.trim() === '暂停打分';
+                }""", arg="UI 风格口味", timeout=15000)
+                voters_resumed = page.locator("#pref-voters").text_content()
+                self.require("UI 风格口味" in voters_resumed, f"resumed model must join scoring banner: {voters_resumed}")
+                self.check("sub model auto-joins voting after training + 暂停打分/恢复打分 toggles voters live", lambda: voters_resumed.strip())
+
+                # 4. 文件夹加曲：同步新曲 + 重新训练自动带上新增歌、跳过排除项；命名搜索筛选
+                shutil.copy2(src_flacs[0], style_dir / "ZZExtra1.flac")
+                shutil.copy2(src_flacs[0], style_dir / "ZZExtra2.flac")
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="sync"]');
+                  return b && !b.disabled;
+                }""", arg="UI 风格口味", timeout=30000)
+                card.locator('[data-model-act="sync"]').click()
+                page.wait_for_timeout(800)
+                wait_train_idle(90)
+                page.wait_for_function("""(args) => {
+                  return fetch('/api/preference/models').then(r => r.json()).then(d => {
+                    const m = (d.models || []).find(x => x.name === args[0]);
+                    return !!(m && (m.trainTracks || []).length === args[1] && !(d.training || {}).running);
+                  }).catch(() => false);
+                }""", arg=["UI 风格口味", 4], timeout=60000)
+                m_sync = next(m for m in api_models() if int(m["id"]) == mid)
+                names_sync = [os.path.basename((t.get("path") or "").replace("local:", "")) for t in m_sync["trainTracks"]]
+                self.require(s0_name not in names_sync and "ZZExtra1.flac" in names_sync and "ZZExtra2.flac" in names_sync and len(names_sync) == 4,
+                             f"sync must append new folder songs and keep excluded song out: {names_sync}")
+
+                shutil.copy2(src_flacs[0], style_dir / "ZZExtra3.flac")
+                page.wait_for_function("""(nm) => {
+                  const c = Array.from(document.querySelectorAll('.pref-model-item')).find(x => (x.dataset.modelName || '') === nm);
+                  const b = c && c.querySelector('[data-model-act="train"]');
+                  return b && !b.disabled;
+                }""", arg="UI 风格口味", timeout=30000)
+                card.locator('[data-model-act="train"]').click()
+                page.wait_for_timeout(800)
+                wait_train_idle(90)
+                m_re = next(m for m in api_models() if int(m["id"]) == mid)
+                names_re = [os.path.basename((t.get("path") or "").replace("local:", "")) for t in m_re["trainTracks"]]
+                self.require(s0_name not in names_re and "ZZExtra3.flac" in names_re and len(names_re) == 5 and m_re["status"] == "published",
+                             f"retrain must auto-merge newly added folder songs and still exclude removed one: {names_re}, status={m_re['status']}")
+                self.check("submodel folder auto-append on 同步新曲 & 重新训练 with persistent exclusion memory", lambda: f"{len(names_sync)} -> {len(names_re)} songs")
+
+                page.locator("#pref-models-search").fill("UI 风格口味")
+                page.wait_for_timeout(150)
+                self.require(page.locator(".pref-model-item").count() == 1 and "UI 风格口味" in page.locator(".pref-model-item").first.text_content(),
+                             "model name search must isolate target sub model")
+                page.locator("#pref-models-search").fill("")
+                page.wait_for_timeout(150)
+
+                # 5. 投票打分 + 大拇指票数标签 + 点开浮窗看哪个模型投的 + 文件徽标高对比色
+                open_mod("browse")
+                browse_to(fx["pref_dir"] + "/like")
+                page.locator("#browse-seg-pref").click()
+                page.wait_for_timeout(200)
+                browse_run = page.locator("#browse-pref-run")
+                try:
+                    with page.expect_response(lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST", timeout=6000):
+                        browse_run.click()
+                except Exception:
+                    if browse_run.is_visible():
+                        browse_run.click()
+                page.wait_for_function("() => document.querySelectorAll('.pref-result-row .pref-vote-chip').length >= 1", timeout=120000)
+                _t0 = time.time()
+                while time.time() - _t0 < 120:
+                    try:
+                        _cc = page.request.get(self.base + "/api/preference/analysis_cache", params={"dir": fx["pref_dir"] + "/like", "includeSubdirs": "0"}, timeout=15000).json()
+                        _st = _cc.get("state") or {}
+                        _n = sum(len(_st.get(k) or []) for k in ("liked", "disliked", "uncertain"))
+                        if _n >= 3:
+                            break
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(500)
+                page.wait_for_timeout(400)
+
+                chips_info = page.evaluate("""() => {
+                  const chips = Array.from(document.querySelectorAll('.pref-result-row .pref-vote-chip'));
+                  return {n: chips.length,
+                          bad: chips.map(c => c.textContent.trim()).filter(t => /喜欢|不喜欢|票/.test(t) || !/[👍👎—]/.test(t)),
+                          samples: chips.slice(0, 4).map(c => c.textContent.trim())};
+                }""")
+                self.require(chips_info["n"] >= 1 and not chips_info["bad"], f"vote chips must show only 👍/👎/— + counts: {chips_info}")
+
+                cc = page.request.get(self.base + "/api/preference/analysis_cache", params={"dir": fx["pref_dir"] + "/like", "includeSubdirs": "0"}, timeout=15000).json()
+                cstate = cc.get("state") or {}
+                crows = (cstate.get("liked") or []) + (cstate.get("disliked") or []) + (cstate.get("uncertain") or [])
+                expected_names = sorted(set(str(v.get("name")) for r in crows for v in (r.get("voteDetail") or []) if v.get("name")))
+                self.require(len(expected_names) >= 2, f"expected multiple voting models in voteDetail, got {expected_names}")
+
+                page.locator(".pref-result-row .pref-vote-chip").first.click()
+                page.wait_for_selector("#pref-vote-pop:not(.hidden)", state="visible", timeout=5000)
+                page.wait_for_timeout(200)
+                pop = page.evaluate("""() => {
+                  const pop = document.getElementById('pref-vote-pop');
+                  const r = pop.getBoundingClientRect();
+                  const rows = Array.from(pop.querySelectorAll('.pref-vote-model')).map(el => ({
+                    name: (el.querySelector('b') || {}).textContent || '',
+                    isSub: !!(el.querySelector('i.k-sub')),
+                    text: el.textContent || ''
+                  }));
+                  return {n: rows.length, names: rows.map(x => x.name.trim()), rows,
+                          secCount: pop.querySelectorAll('.pref-vote-pop-sec').length,
+                          txt: pop.textContent || '',
+                          rect: {l: r.left, t: r.top, r: r.right, b: r.bottom, w: innerWidth, h: innerHeight}};
+                }""")
+                self.require(pop["n"] >= 2 and pop["secCount"] == 3, f"popover should list voter rows in 3 sections (👍/👎/—): {pop}")
+                self.require(sorted(pop["names"]) == expected_names, f"popover model names must match actual voting models: pop={sorted(pop['names'])} expected={expected_names}")
+                self.require("不喜欢" not in pop["txt"] and "喜欢" not in pop["txt"], f"popover must not use Chinese 喜欢/不喜欢: {pop['txt'][:240]}")
+                self.require(pop["rect"]["l"] >= -1 and pop["rect"]["t"] >= -1 and pop["rect"]["r"] <= pop["rect"]["w"] + 1 and pop["rect"]["b"] <= pop["rect"]["h"] + 1,
+                             f"vote popover must stay inside viewport: {pop['rect']}")
+                sub_dislike_rows = [x for x in pop["rows"] if x["isSub"] and "排斥" in x["text"]]
+                self.require(len(sub_dislike_rows) == 0, f"sub models must never appear as dislike voters in popover: {sub_dislike_rows}")
+                page.locator("#pref-vote-pop .pref-vote-pop-x").click()
+                page.wait_for_selector("#pref-vote-pop", state="hidden", timeout=3000)
+
+                page.locator("#browse-seg-files").click()
+                page.wait_for_selector('#view1 .pref-row-badge[data-vote-badge="1"]', timeout=15000)
+                page.wait_for_timeout(200)
+                binfo = page.evaluate("""() => {
+                  const bs = Array.from(document.querySelectorAll('#view1 .pref-row-badge[data-vote-badge="1"]'));
+                  const bad = bs.map(b => b.textContent.trim()).filter(t => /喜欢|不喜欢|待定/.test(t) || !/^(👍 [0-9]+|👎 [0-9]+|—)$/.test(t));
+                  const likeB = bs.find(b => b.classList.contains('like'));
+                  const disB = bs.find(b => b.classList.contains('dislike'));
+                  return {n: bs.length, bad, likeColor: likeB ? getComputedStyle(likeB).color : null,
+                          disColor: disB ? getComputedStyle(disB).color : null};
+                }""")
+                self.require(binfo["n"] >= 1 and not binfo["bad"], f"file list badges must be 👍 N / 👎 N / — only: {binfo}")
+                if binfo["likeColor"]:
+                    self.require(binfo["likeColor"] == "rgb(74, 222, 128)", f"like badge must use high-contrast green #4ade80: {binfo}")
+                if binfo["disColor"]:
+                    self.require(binfo["disColor"] == "rgb(248, 113, 113)", f"dislike badge must use high-contrast coral #f87171: {binfo}")
+                page.locator('#view1 .pref-row-badge[data-vote-badge="1"]').first.click()
+                page.wait_for_selector("#pref-vote-pop:not(.hidden)", state="visible", timeout=5000)
+                page.locator("#pref-vote-pop .pref-vote-pop-x").click()
+                page.wait_for_selector("#pref-vote-pop", state="hidden", timeout=3000)
+                self.check("model vote results: 👍/👎 counts on chips & badges (#4ade80/#f87171), click opens per-model popover, sub models never dislike", lambda: "badges+popover OK")
+
+                page.locator("#browse-seg-pref").click()
+                page.wait_for_selector(".pref-result-row .pref-row-like", timeout=10000)
+                page.locator(".pref-result-row .pref-row-like").first.click()
+                page.wait_for_selector("#pref-rate-overlay:not(.hidden)", state="visible", timeout=5000)
+                page.keyboard.press("Escape")
+                page.wait_for_selector("#pref-rate-overlay", state="hidden", timeout=3000)
+                page.locator("#browse-seg-files").click()
+
+                # 6. 真点删除测试子模型，主模型仍唯一
+                open_mod("pref")
+                page.locator("#pref-models-search").fill("UI 风格口味")
+                page.wait_for_timeout(200)
+                dc = page.locator('.pref-model-item[data-model-name="UI 风格口味"]')
+                if dc.count():
+                    dc.first.locator('[data-model-act="del"]').click()
+                    page.wait_for_timeout(250)
+                    dc2 = page.locator('.pref-model-item[data-model-name="UI 风格口味"] [data-model-act="del"]')
+                    self.require(dc2.count() > 0 and '确认删除' in (dc2.first.inner_text() or ''), "first del click must show inline confirm label")
+                    dc2.first.click()
+                    page.wait_for_function("() => !Array.from(document.querySelectorAll('.pref-model-item')).some(c => c.dataset.modelName === 'UI 风格口味')", timeout=10000)
+                    if mid in created_ids:
+                        created_ids.remove(mid)
+                self.require(len([m for m in api_models() if m.get("kind") != "sub"]) == 1, "after deleting sub model there must still be exactly 1 main model")
+                page.locator("#pref-models-search").fill("")
+                return "unique main + picker exclusion memory + auto-scoring + pause/resume + folder append/retrain + vote popover & badges"
+            finally:
+                try:
+                    ms = api_models()
+                    for m in ms:
+                        if m.get("kind") == "sub" and (m.get("name") == "UI 风格口味" or int(m.get("id") or 0) in created_ids):
+                            try:
+                                page.request.delete(self.base + "/api/preference/models/%d" % int(m["id"]), timeout=10000)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                shutil.rmtree(style_dir, ignore_errors=True)
 
         self.check("preference: multi-model manager + vote popup", multi_model_manager_and_vote_pop)
 
+
         def playback_pause_and_vfx_ui():
-            # 1) VFx 面板选项展示：可见、可点、与频谱/声谱互斥高亮、无 JS 异常
+            # 1) VFx 面板：真实点击展开、无假开关、可见开关充足、普通开关原地联动不销毁节点、跟随节奏切换后手动滑杆可用、分组折叠与页签互斥
             before_errs = len(self.page_errors)
-            page.evaluate("App.openModule('play')")
-            page.wait_for_function("() => { const w = document.getElementById('fw-play') || document.querySelector('.play-float'); return !!w && !w.classList.contains('hidden'); }", timeout=6000)
+            if page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
+                page.locator("#module-fab").click()
+            page.locator('#module-menu [data-mod="play"]').first.click()
+            page.wait_for_function("() => { const w = document.getElementById('play-float'); return !!w && !w.classList.contains('hidden'); }", timeout=6000)
+            page.wait_for_function("() => !document.getElementById('play-float').classList.contains('pf-idle-dim')", timeout=3000)
+            page.evaluate("""() => {
+              window.__vfxDiag = {opens: [], clicks: 0};
+              const b = document.getElementById('pf-vfx-btn');
+              b.addEventListener('click', () => { window.__vfxDiag.clicks++; }, true);
+              if (window.VfxPanel && !VfxPanel.__diagWrapped) {
+                VfxPanel.__diagWrapped = true;
+                const orig = VfxPanel.open;
+                VfxPanel.open = function(on) {
+                  const r = orig.apply(this, arguments);
+                  const s = document.getElementById('pf-vfx-sec');
+                  window.__vfxDiag.opens.push({arg: on === undefined ? 'undef' : on, ret: r, hiddenAfter: s ? s.classList.contains('hidden') : null, sw: s ? s.querySelectorAll('.vfx-switch').length : -1, tab: VfxPanel.tab});
+                  return r;
+                };
+              }
+            }""")
+            vfx_open_now = page.evaluate("() => { const s = document.getElementById('pf-vfx-sec'); return !!(s && !s.classList.contains('hidden')); }")
+            if vfx_open_now:
+                # 先真点收起，确保从已知的关闭态起步验证一次点击能展开
+                page.locator("#pf-vfx-btn").click(timeout=5000)
+                page.wait_for_function("() => document.getElementById('pf-vfx-sec').classList.contains('hidden')", timeout=4000)
             page.locator("#pf-vfx-btn").click(timeout=5000)
-            page.wait_for_timeout(400)
+            try:
+                page.wait_for_function("() => { const s = document.getElementById('pf-vfx-sec'); return !!(s && !s.classList.contains('hidden')) && s.querySelectorAll('.vfx-switch').length >= 4; }", timeout=3000)
+            except Exception:
+                page.locator("#pf-vfx-btn").click(timeout=5000)
+                try:
+                    page.wait_for_function("() => { const s = document.getElementById('pf-vfx-sec'); return !!(s && !s.classList.contains('hidden')) && s.querySelectorAll('.vfx-switch').length >= 4; }", timeout=8000)
+                except Exception as ve:
+                    snap = page.evaluate("""() => ({diag: window.__vfxDiag, vfxHidden: document.getElementById('pf-vfx-sec').classList.contains('hidden'),
+                      swCount: document.querySelectorAll('#pf-vfx-sec .vfx-switch').length,
+                      fxHtmlLen: (document.getElementById('vfx-tab-fx') || {innerHTML: ''}).innerHTML.length,
+                      tab: (window.VfxPanel ? VfxPanel.tab : null), vfxOpenNow: """ + ("true" if vfx_open_now else "false") + """})""")
+                    raise AssertionError(f"VFx open timeout snapshot: {snap}") from ve
+            page.wait_for_timeout(350)
             vfx = page.evaluate("""() => {
               const sec = document.getElementById('pf-vfx-sec');
+              const body = document.getElementById('pf-vfx-body') || sec;
               const r = sec.getBoundingClientRect();
-              const sw = [...sec.querySelectorAll('.vfx-switch')].filter(x => {
+              const br = body.getBoundingClientRect();
+              const fxPane = document.getElementById('vfx-tab-fx') || sec;
+              const sw = Array.from(fxPane.querySelectorAll('.vfx-switch')).filter(x => {
                 const b = x.getBoundingClientRect();
-                return b.width > 0 && b.height > 0 && b.top >= 0 && b.bottom <= window.innerHeight && b.bottom <= r.bottom + 1;
+                return b.width > 8 && b.height > 8 && b.top >= br.top - 2 && b.bottom <= br.bottom + 2 && b.top >= 0 && b.bottom <= window.innerHeight;
               });
-              return {open: !sec.classList.contains('hidden'), h: r.height, visSwitches: sw.length,
-                      activeSf: [...document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]')].filter(x => x.classList.contains('active')).length,
+              const advHead = document.querySelector('.vfx-group[data-grp="adv"] .vfx-group-head');
+              const shimHead = document.querySelector('.vfx-group[data-grp="shim"] .vfx-group-head');
+              return {open: !sec.classList.contains('hidden'), h: r.height, bodyH: br.height,
+                      visSwitches: sw.length, totalSw: fxPane.querySelectorAll('.vfx-switch').length,
+                      groupCount: fxPane.querySelectorAll('.vfx-group').length,
+                      advFakeSwitch: advHead ? advHead.querySelectorAll('.vfx-switch').length : -1,
+                      shimRealSwitch: shimHead ? shimHead.querySelectorAll('.vfx-switch').length : -1,
+                      activeSf: document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode].active').length,
                       vfxActive: document.getElementById('pf-vfx-btn').classList.contains('active')};
             }""")
-            self.require(vfx["open"] and vfx["h"] >= 180 and vfx["visSwitches"] >= 3 and vfx["activeSf"] == 0 and vfx["vfxActive"],
-                         f"VFx panel options must be visible and mutually exclusive with spectrum tabs: {vfx}")
-            # 切换内部 tab 与开关点击
+            self.require(vfx["open"] and vfx["h"] >= 220 and vfx["bodyH"] >= 170 and vfx["visSwitches"] >= 3 and vfx["totalSw"] >= 5 and vfx["groupCount"] >= 3,
+                         f"VFx panel must be tall enough to show multiple groups and >=3 visible switches: {vfx}")
+            self.require(vfx["advFakeSwitch"] == 0 and vfx["shimRealSwitch"] == 1,
+                         f"adv group must not show fake toggle switch while real group heads keep working switches: {vfx}")
+            self.require(vfx["activeSf"] == 0 and vfx["vfxActive"], f"opening VFx must clear spectrum mode active highlight: {vfx}")
+
+            # 普通开关原地同步：light 开关真实点击后 CoverFx.options().fx.light 变化且原 DOM 节点不被重建销毁
+            light_cb = page.locator('#vfx-tab-fx input[data-fx="light"]').first
+            light_label = page.locator('#vfx-tab-fx label.vfx-switch:has(input[data-fx="light"])').first
+            light_label.scroll_into_view_if_needed()
+            light_before = page.evaluate("() => CoverFx.options().fx.light !== false")
+            before_handle = light_cb.element_handle()
+            light_label.click()
+            page.wait_for_timeout(250)
+            light_after = page.evaluate("() => CoverFx.options().fx.light !== false")
+            survived = before_handle.evaluate("(el) => el.isConnected")
+            self.require(light_after != light_before and survived, f"toggling light switch must update CoverFx and not rebuild DOM node: {light_before}->{light_after}, connected={survived}")
+            light_label.click()  # 还原
+            page.wait_for_timeout(150)
+
+            # 「跟随节奏」切换：先真点 shim 分组折叠箭头展开其内容体，再切「跟随节奏」出现手调滑杆
+            shim_body = page.locator('.vfx-group[data-grp="shim"] .vfx-group-body').first
+            if shim_body.evaluate("el => el.classList.contains('hidden')"):
+                shim_caret = page.locator('.vfx-group[data-grp="shim"] .vfx-caret').first
+                shim_caret.scroll_into_view_if_needed()
+                shim_caret.click()
+                page.wait_for_function("() => !document.querySelector('.vfx-group[data-grp=\"shim\"] .vfx-group-body').classList.contains('hidden')", timeout=4000)
+            sa1 = page.locator('#vfx-tab-fx label.vfx-switch:has(input[data-fx="shimAuto"])').first
+            sa1.scroll_into_view_if_needed()
+            auto_before = page.evaluate("() => CoverFx.options().fx.shimAuto !== false")
+            sa1.click()
+            page.wait_for_timeout(350)
+            auto_after = page.evaluate("() => CoverFx.options().fx.shimAuto !== false")
+            self.require(auto_after != auto_before, f"shimAuto switch must toggle CoverFx shimAuto: {auto_before}->{auto_after}")
+            amt_loc = page.locator('.vfx-group[data-grp="shim"] input[data-shim="amt"]').first
+            amt_w = 0
+            if not auto_after:
+                amt_loc.wait_for(state="visible", timeout=5000)
+                amt_w = amt_loc.bounding_box()["width"]
+                self.require(amt_w >= 90, f"manual shimmer slider must not be squeezed: width={amt_w}")
+            sa2 = page.locator('#vfx-tab-fx label.vfx-switch:has(input[data-fx="shimAuto"])').first
+            sa2.scroll_into_view_if_needed()
+            sa2.click()
+            page.wait_for_timeout(350)
+            self.require(page.evaluate("() => CoverFx.options().fx.shimAuto !== false") == auto_before,
+                         "restoring shimAuto must restore original CoverFx shimAuto state")
+
+            # 分组折叠箭头真点 + 元素页签切换渲染正常
+            caret = page.locator('.vfx-group[data-grp="light"] .vfx-caret').first
+            caret.scroll_into_view_if_needed()
+            lb_was_hid = page.locator('.vfx-group[data-grp="light"] .vfx-group-body').first.evaluate("el => el.classList.contains('hidden')")
+            caret.click()
+            page.wait_for_timeout(120)
+            lb_now_hid = page.locator('.vfx-group[data-grp="light"] .vfx-group-body').first.evaluate("el => el.classList.contains('hidden')")
+            self.require(lb_now_hid != lb_was_hid, "clicking group caret must collapse/expand group body")
+
             page.locator('[data-vfx-tab="elems"]').click()
-            page.wait_for_timeout(200)
-            self.require(page.evaluate("() => !document.getElementById('vfx-tab-elems').classList.contains('hidden')"), "VFx elems tab not shown")
+            page.wait_for_timeout(250)
+            elems_ok = page.evaluate("() => { const t = document.getElementById('vfx-tab-elems'); return !!t && !t.classList.contains('hidden') && t.children.length >= 1; }")
+            self.require(elems_ok, "VFx elements tab must render element cards without errors")
             page.locator('[data-vfx-tab="fx"]').click()
             page.wait_for_timeout(200)
-            # 收起 VFx 后恢复互斥状态
-            page.locator("#pf-vfx-btn").click(timeout=5000)
-            page.wait_for_timeout(300)
+            self.require(page.evaluate("() => !document.getElementById('vfx-tab-fx').classList.contains('hidden')"), "switching back to VFx fx tab failed")
+
+            # 点频谱模式按钮互斥收起 VFx，再打开后关闭恢复
+            sf_mode = page.locator('#pf-sf-sec .pf-sf-mode[data-sf-mode]').first
+            if sf_mode.count() and sf_mode.is_visible():
+                sf_mode.click()
+                page.wait_for_timeout(200)
+            else:
+                page.locator("#pf-vfx-btn").click(timeout=5000)
+                page.wait_for_timeout(200)
             self.require(page.evaluate("() => document.getElementById('pf-vfx-sec').classList.contains('hidden') && !document.getElementById('pf-vfx-btn').classList.contains('active')"),
-                         "closing VFx panel should clear VFx button active state")
+                         "switching to spectrum must hide VFx and clear VFx active highlight")
             self.require(len(self.page_errors) == before_errs, f"VFx interaction raised page errors: {self.page_errors[before_errs:]}")
 
             # 2) 暂停语义（隔离 mock，finally 恢复原 Api，零副作用）：
@@ -3044,7 +3436,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.click("#browse-seg-files")
                 page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=3000)
                 self.require(page.evaluate("() => App.path") == before_path, "analysis changed App.path")
-                # 5b) 回到文件列表：第一列显示每首曲目自身的分析标签（喜欢/不喜欢/待定）；手动评价仍优先
+                # 5b) 回到文件列表：模型评分结果一律用大拇指+票数（👍 N / 👎 N / —），点击可看各模型明细；配色高对比
                 page.wait_for_function("""() => {
                   const rows = [...document.querySelectorAll('#view1 .item.file')];
                   if (rows.length < 3) return false;
@@ -3052,10 +3444,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     const el = r.querySelector('.pref-badge-slot .pref-row-badge');
                     if (!el) return false;
                     const t = (el.textContent || '').trim();
-                    const manual = PrefUI.labelOf(el.dataset.prefBadgePath || '');
-                    if (manual.disliked) return t === '不喜欢';
-                    if (Number(manual.rating) > 0) return t === ('★' + manual.rating);
-                    return /^(👍|👎)\\s*\\d+$/.test(t) || t === '待定';
+                    return /^(👍 [0-9]+|👎 [0-9]+|—)$/.test(t);
                   });
                 }""", timeout=8000)
                 badges = page.evaluate("""() => {
@@ -3063,27 +3452,35 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                   return rows.map(r => {
                     const slot = r.querySelector(':scope > .pref-badge-slot');
                     const el = r.querySelector('.pref-badge-slot .pref-row-badge');
-                    // 正在播放的行会在最前面插入绝对定位的 .row-wave 背景，不算布局列
                     const kids = [...r.children].filter(x => !x.classList.contains('row-wave'));
                     const path = el ? (el.dataset.prefBadgePath || '') : '';
                     const manual = PrefUI.labelOf(path);
                     return {path: path.split('/').pop(), slotIndex: slot ? kids.indexOf(slot) : -1,
                             cls: el ? el.className : '', text: el ? (el.textContent || '').trim() : '',
                             title: el ? (el.title || '') : '', display: el ? getComputedStyle(el).display : '',
+                            vote: el ? el.getAttribute('data-vote-badge') : '',
+                            color: el ? getComputedStyle(el).color : '',
                             manual: !!(manual.disliked || Number(manual.rating) > 0)};
                   });
                 }""")
                 self.require(len(badges) >= 3 and all(b["slotIndex"] == 1 for b in badges),
                              f"file analysis badge should sit in first column: {badges}")
-                analysis_b = [b for b in badges if not b["manual"]]
-                # 模型投票徽标用大拇指+票数（👍 N / 👎 N），手动评价为 ★N / 不喜欢
-                self.require(len(analysis_b) >= 1 and all(
-                    (b["text"] == "待定" or bool(re.match(r"^(👍|👎)\s*\d+$", b["text"]))) and
-                    ("like" in b["cls"] or "dislike" in b["cls"] or "uncertain" in b["cls"]) and
-                    b["display"] != "none" and "喜好分析" in b["title"] for b in analysis_b),
-                             f"analyzed files should show own analysis badge in first column: {badges}")
-                self.require(all(("手动评价" in b["title"]) for b in badges if b["manual"]),
-                             f"manual ratings should keep priority over analysis badge: {badges}")
+                self.require(all((re.match(r"^(👍 [0-9]+|👎 [0-9]+|—)$", b["text"]) is not None) and
+                                 b["vote"] == "1" and b["display"] != "none" and
+                                 ("模型投票" in b["title"] or "模型弃权" in b["title"]) for b in badges),
+                             f"analyzed file badges must be thumb votes only: {badges}")
+                self.require(all(("我的" in b["title"]) for b in badges if b["manual"]),
+                             f"manual rating/dislike note should appear in analyzed badge title: {badges}")
+                for b in badges:
+                    if "like" in b["cls"].split():
+                        self.require(b["color"] == "rgb(74, 222, 128)", f"like badge must be #4ade80 green: {b}")
+                    if "dislike" in b["cls"].split():
+                        self.require(b["color"] == "rgb(248, 113, 113)", f"dislike badge must be #f87171 coral: {b}")
+                page.locator('#view1 .item.file .pref-badge-slot .pref-row-badge[data-vote-badge="1"]').first.click()
+                page.wait_for_selector("#pref-vote-pop:not(.hidden)", state="visible", timeout=5000)
+                self.require(page.evaluate("() => App.path") == before_path, "clicking vote badge must not change browse path")
+                page.locator("#pref-vote-pop .pref-vote-pop-x").click()
+                page.wait_for_selector("#pref-vote-pop", state="hidden", timeout=3000)
                 self.require(page.locator("#view1 .item.file").count() == before_rows, "returning from analysis changed browse rows")
                 self.require(not page.evaluate("() => document.querySelector('#fw-browse .sortbar').classList.contains('hidden')"),
                              "sortbar should return with normal browse view")

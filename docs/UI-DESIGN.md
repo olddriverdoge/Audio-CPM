@@ -26,7 +26,8 @@
 | `header` | 数据源切换、缩放、全屏、设置入口 | 全局常驻，不承载业务状态 |
 | `scene-bar` / `scene-home` | 场景工作台：模块布局的保存/恢复 | 布局管理，不是业务入口 |
 | `player-bar` | 底部播放条：当前曲目、播放/暂停、进度、音量、喜好、展开 | 始终反映「当前播放」，与播放管理共享同一播放状态 |
-| `module-fab` / `module-menu` | 模块入口聚合 | 展开显示所有可打开模块，是唯一模块总入口 |
+| `module-fab` / `module-menu` | 模块入口聚合（桌面/横屏多窗模式） | 展开显示全部 11 个功能模块；在桌面与多窗模式下打开/收起模块 |
+| `phone-module-dock`（`#phone-module-dock`） | 手机单主窗模式（宽 ≤820px）底部场景模块坞 | 常用模块芯片（`#pd-chips .pd-chip[data-phone-mod]`）一键切换当前唯一主工作窗；`#pd-all` 打开全模块菜单；`#pd-mini` 仅在播放时有曲目时显示迷你播放控制 |
 
 ### 2.2 模块清单、职责与唯一入口
 
@@ -40,8 +41,14 @@
 | 播放管理 | `play-float` | 播放控制、队列、声谱/频谱、封面动效 VFX 的全部开关与调参 | 不含缓存清理（在空间管理） |
 | 空间管理 | `fw-space` | 缓存/数据库/模型占用统计、缓存策略（TTL/上限）、封面动效维护（计算/跳过专辑/清缓存）、数据库压缩 | 不承载训练 |
 | 个人喜好模型 | `fw-pref` | 训练、AI 理解报告、语义诊断 | 不承载文件夹任务列表 |
-| 元数据 | `meta-float` | 单曲元数据查看/编辑 | 不做批处理（在任务面板） |
+| 元数据 | `meta-float`（模块菜单 `meta`） | 单曲元数据查看/编辑 | 不做批处理（在任务面板） |
+| 日志 | `log-float`（模块菜单 `log`） | 运行日志查看与排查 | 不承载业务配置 |
 | 喜好分析任务中心 | `pref-analysis`（模块菜单 `analysis`） | 全局分析任务视图：离线队列 + 立即分析 + 已分析文件夹 + 调度状态；停止/继续/查看/移除 | 不直接展示曲目结果（跳文件浏览内嵌视图） |
+
+**桌面多窗与手机单主窗并存（0.9.0）**：
+- 保留全部 **11 个功能模块**与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存），场景是用户组织多个模块工作流的载体，不砍模块、不砍场景。
+- `innerWidth <= 820` 且非 `?float=1` 浮窗模式时由 `PhoneWork` 进入 `body.phone-single`：**同屏只有 1 个主工作窗可见**，切换模块统一经 `PhoneWork.openMain(mod)` / 底部场景坞芯片 / `#module-menu [data-mod]` 分发，禁止模块间互相覆盖叠罗汉；主窗矩形必须落在 `WinMgr.viewportBounds()`（场景栏底与底部坞/底部播放条顶之间）内。
+- 桌面与 `844×390` 横屏（宽 >820px）保持多窗口工作台，由 `WinMgr` 统一限制在安全视口与画布内。
 
 ### 2.3 「喜好分析」三入口职责（重点，不再反复改）
 
@@ -188,31 +195,33 @@
 
 ---
 
-## 10. 个人喜好多模型（2026-12-28 0.8.36 统一口径）
+## 10. 个人喜好多模型（2026-12-28 0.9.0 产品与职责统一口径）
 
-支持按不同喜欢的曲目类别训练多个可命名模型；打分时**所有已发布模型**同时投票。
+支持按不同喜好训练多个可命名模型，但**主模型与子模型是不同职责**，不是“多个同类打分器一起投喜欢/不喜欢”。
 
-- **单一管理体系，无顶部双轨**：
-  - 顶部「个人喜好」卡只做数据池统计（喜欢/不喜欢/待分析/封存记录）、自动重训开关与**「参与打分」名单**展示；已移除顶部独立的「当前模型 pref-… / 开始训练 / 回滚」旧入口，所有训练、重训、选曲、改名、发布、删除统一在「我的模型」卡片上完成。
-  - 列表卡片标题永远显示用户起的**模型名 `name`**（绝不显示内部 `id` 或 `pref-…` 版本串）；模型名**全局唯一**（重名新建/改名接口返回 400 并提示换名区分）。
-  - **旧库无名模型迁移**：旧版 `name=''` 的无名历史行一次性收编（`pref_meta` 幂等标记）：正在使用或最新一条有权重者原地命名为「原模型」（重名自动加序号）、标为已发布，保留原权重与原投票连续性；其余无名空壳/历史行清除。旧「开始训练 / 自动训练」收敛到 `default_main_model_id` 的命名主模型原地更新（`id` 不变），不再产生新无名行。
-- **主模型与子模型**：
-  - 主模型（`kind='main'`）只能通过打星（喜欢）曲目训练（一键全选全部打星曲目）；子模型（`kind='sub'`）只能通过曲库已有歌曲训练。不喜欢曲目**所有模型共享**（永久封存表），任何模型训练时自动带上。
-  - 主/子只区分**训练曲目来源**，不再区分「谁才有资格投票」。
-- **子模型曲库勾选流**：选中子模型训练（新建/选曲）时自动拉起曲库进入待勾选状态；勾选跨视图/文件夹累计；回训练面板点「一键导入曲库已选歌曲」同步进该模型。已同步曲目按 `path` 精确持久化去重（同一内容不同路径各保留，训练采样时才按 `fingerprint` 去重），重新打开编辑器自动回显与预勾选，方便重复训练。
-- **主/子筛选与重复训练**：模型卡带「主模型/子模型」「已发布/草稿」徽标，支持按主/子筛选 + 按命名搜索；重训会刷新模型权重与 `version`（`pref-日期-时间-微秒后缀` 防同秒碰撞），**已发布模型重训或改选曲目后保持「已发布」状态**（不自动掉回草稿）。
-- **发布 = 唯一投票资格**：
-  - **只有 `status='published'` 且有名字有 `weights` 的模型参与打分投票**，不再额外注入 `active_model()`；草稿无论是否训练过都不投票。
-  - 未训练的模型点「发布」：前端将其加入自动发布队列，自动先执行训练，训练完成后自动调用发布（刷新页面后若训练仍在进行会恢复轮询接续）；API 层保留严格保护（未训练直接调 publish 接口返回 400）。
-  - 发布、取消发布、改名、删除模型后自动刷新底层分析结果展示；`_reconcile_votes_payload` 按当前已发布模型集合调和缓存的 `voteDetail`（撤下已取消发布模型的票、同步最新模型名、重算票数与分组 `liked/disliked/uncertain`），取消发布模型后**无需重跑分析**，缓存列表与投票浮窗立即只反映当前已发布模型，并提示「部分结果来自之前的模型组合…点立即分析刷新所有票数」。
-- **多模型投票结果展示（只用大拇指图标 + 数字，不出现中文文字）**：
-  - 分析结果行右侧独立竖列 `.pref-row-side` 展示投票芯片 `👍 L`（`.pv-liked` 内 `<i>👍</i><b>L</b>`）和 `👎 D`（`<i>👎</i><b>D</b>`），以及手动评价按钮 `★` / `×`（手动标记后 `.on-like`/`.on-disc` 持久高亮）。
-  - 芯片按所在分组（喜欢/不喜欢/不确定）高亮对应大拇指；**窄屏（手机）同样显示大拇指芯片，绝不 `display:none`**；平票归入「不确定」的行也照常显示两个芯片与票数。
-  - **点开明细小浮窗**：点击芯片（或在键盘无坐标触发时贴芯片定位，鼠标点击时紧贴鼠标坐标并自动翻边防超界）弹出小浮窗，分区标题只用 `👍`、`👎` 与 `弃权`（`弃权` 仅在弃权票 > 0 时显示对应分区），逐行列出「哪个模型投了哪边」；**只列出当前已发布模型**，已取消发布或草稿模型绝不出现在明细里。
-  - **防误触播放**：结果行内点击投票芯片、`★`、`×` 或其他按钮一律拦截冒泡（不触发 `PlayMgr.play`）。
-  - **文件浏览列表第一列徽标同步**：模型分析徽标同样显示 `👍 N` / `👎 N` / `待定`（手动评价仍优先显示 `★N` / `不喜欢`），悬停 `title` 给出中文完整解释与票数占比。
+- **主模型全局唯一（只管整体 👍 / 👎）**：
+  - 全局恰好 1 个 `kind='main'` 模型，固定排在模型列表第 1 位，徽标 `主模型 · 唯一`，不显示「删除」按钮（API `DELETE` 主模型只重置权重为初始主模型、保留唯一主模型槽位；`POST /models kind='main'` 幂等返回该唯一主模型 `alreadyExists=true`）。
+  - 训练集只能来自**全部打星曲目**（一键自动全选，用户不可只挑部分喜欢曲目），训练时自动带上共享差评作负样本；主模型卡操作：`重新训练`、`暂停打分/恢复打分`（如权重在训）、`查看曲目`、`改名`（可按自定义名搜索找回并重复训练）。
+- **子模型 = 某个文件夹歌单 / 风格的偏好推荐器**：
+  - 数据源是用户选定的文件夹歌单（`sourceFolders` 绑定 + 可选 `includeSubdirs`）加上少量手动补充曲目（`manual`），并持久记录单首排除清单（`excludedPaths` / 模型 `excludedPaths`）。
+  - 训练时同样导入共享差评作负样本帮助模型学会边界；**打分时子模型只输出两类票：正向风格推荐 `liked`（👍）或弃权 `abstain`（`—`），绝不输出 `disliked`**（`_model_vote` 后端强制约束，与子模型是否喜欢其他风格无关）。
+  - 整体分组 `bucket` 规则：`dislikedVotes > 0`（即主模型投 👎）→ `disliked`；否则 `likedVotes > 0` → `liked`；两者都为 0 → `uncertain`。多个子模型都投 👍 也不能推翻主模型的 👎。
+- **子模型全屏歌单选曲页（`#pref-pick-screen` `.ppk-screen`）**：
+  - 从新建/编辑弹窗 `#pref-model-browse-pick` 打开，`z-index`（2147483400）高于模型编辑弹窗（2147483300）与训练面板；全屏铺满且不超出视口（`position: fixed; inset: 0`），顶部固定「✕ 取消」（`#ppk-cancel`）与「完成选曲 (N)」（`#ppk-done`），不叠浮窗、不锁死训练模块、不靠返回系统手势。
+  - 支持页签 `文件夹 / 曲目浏览`（`data-ppk-tab="folders"`）与 `✓ 已选曲目`（`data-ppk-tab="selected"`）；面包屑 `[data-ppk-crumb]`、上一级 `#ppk-up`、根目录芯片 `[data-ppk-root]`、子目录勾选框 `.ppk-dir-check[data-ppk-bind-dir]`、进入目录 `.ppk-dir-main[data-ppk-enter]`；`✓ 全选并绑定本文件夹歌单`（`#ppk-bind-cur`）、`全选本页歌曲`（`#ppk-all-page`）、`取消本页勾选`（`#ppk-none-page`）、单首 `.ppk-file-check[data-ppk-file]`。
+  - **排除记忆**：在已绑定文件夹里手动取消勾选某一首 → 加入 `excluded`，之后文件夹新增曲目通过「同步新曲」（`[data-model-act="sync"]`）或「重新训练」（`[data-model-act="train"]`）自动合并进来时，已排除的曲目仍然被排除（`bindFolderInto` 只有用户主动重新「全选并绑定」整个文件夹时才清空该文件夹内的排除）。再次打开选曲页时，被排除曲目复选框保持未勾选。
+  - 关闭选曲页「完成」回填 `modelEdit.folders / manual / excluded` 并刷新 `#pref-model-merge-sum`（「合并后共 X 首曲目（文件夹歌曲 F + 手动补充 M，已排除 E 首）…」）与 `#pref-model-folder-count`（`N 个`）；若名称输入框为空，自动填入文件夹建议名。点「取消」不改 `modelEdit`。
+- **训完自动参与打分，提供「暂停打分 / 恢复打分」**：
+  - 新建或重训子模型结束后直接置 `status='published'` 且有 `hasWeights=true` → 状态徽标 `参与打分`，立即加入投票与顶部 `#pref-voters`（提示文案明确「子模型只投👍，👎由主模型决定」）。去掉「训完还要手动点发布才参与」的门槛。
+  - 卡片按钮 `[data-model-act="publish"]` 在参与时显示「暂停打分」，点后变 `status='draft'` 但保留权重，徽标显示「已暂停打分」、按钮变「恢复打分」；暂停态改选曲保持暂停，参与态改选曲保持参与；API 对未训练模型直接 `publish(true)` 仍返回 400 保护。
+- **模型评分展示规范（纯图标 + 数字 + 高对比色，禁止中文“喜欢/不喜欢/票”标签）**：
+  - 适用位置：分析结果行投票芯片 `.pref-vote-chip`、文件列表第一列分析徽标 `.pref-row-badge[data-vote-badge="1"]`、投票明细小浮窗 `#pref-vote-pop`、分析分组标题图标。
+  - 结果行投票芯片按票数展示 `👍 L`（`.pv-liked` / `.pv-l`）与 `👎 D`（`.pv-d`，有票时展示）或弃权 `—`，高对比绿 `#4ade80`（`--acp-like-fg`）与珊瑚红 `#f87171`（`--acp-dislike-fg`）；窄屏同样显示。
+  - 文件列表徽标宽度固定在第一列槽位内（避免 `👍 L 👎 D` 双组撑爆 46px 槽位）：`bucket='disliked'` 显示 `👎 D`，`bucket='liked'` 显示 `👍 L`，弃权显示 `—`；未分析但有手动差评显示 `👎`、手动打星显示 `★N`；分析过的徽标一律带 `voteable` 与 `data-vote-badge="1"`，手动评价在 `title`（含「我的差评」「我的打星 N★」）备注，不覆盖模型票显示。点击徽标弹投票浮窗、不触发播放。
+  - 小浮窗 `#pref-vote-pop` 固定在视口内（宽 `min(348px, calc(100vw - 16px))`、自适应贴边），分 `.pref-vote-pop-sec` 三组：`👍`、`👎`、`—`（弃权/未达阈值），每个 `.pref-vote-model` 行显示模型名、`i.k-main`（主）/ `i.k-sub`（子）徽标和 `em` 匹配/排斥度（`👍 匹配 X%` / `👎 排斥 X%` / `— 未达阈值`），绝不出现中文「喜欢 / 不喜欢」。已暂停打分模型的票在浮窗与缓存中立即消失（`_reconcile_votes_payload`）。
+  - 手动评价入口（用户给歌打标）保留：分析行右侧 `★`（打星浮窗）与 `×`（一键差评）按钮、播放管理内 `#pf-pref-dislike` 等属于**输入侧**按钮，与模型输出的评分标签严格区分。
 
-## 11. 播放暂停可靠性与播放管理 VFx 面板（0.8.36）
+## 11. 播放暂停可靠性、通知栏控制与播放管理 VFx 面板（0.9.0 加固）
 
 - **暂停 = 最高优先级的明确意图**：
   - 前端 `Player.pause()` 无条件执行 `openSeq++`（作废所有在途 `open()` / 队列切换请求的迟到回调）、设 `userPaused = true` 与 1.5s `pauseHoldUntil` 保护窗，并**双路齐停**（同时发网页 `<audio>` pause 与原生 `playbackPause`，不依赖前端缓存的 `hifi` / `hifiPlaying` 标志）；保护窗内轮询发现原生未停会立即补发暂停。
@@ -229,3 +238,19 @@
   - 点 `VFx` 展开面板时：收起播放列表与声谱画布、窗口自动撑高（并上移 `top` 保证完整落在视口内），VFx 面板标题栏之下整块主体区域都用于展示选项；点「频谱/声谱」立即收起 VFx 面板并展示对应谱面；进目录/专辑视图也自动收起 VFx。
   - `#pf-vfx-sec` 位于 `.pf-body` 内，`#pf-vfx-body` **只挂 `.vfx-body` 类**（不挂 `.pf-sf-body`，避开 `.pf-sf-sec .pf-sf-body{display:none}` 规则导致列表不显示），可纵向滚动（`padding-bottom` 避开右下缩放手柄）。
   - 效果分组默认全部折叠成紧凑单行（说明单行省略，完整说明在 `title`），点 `▸` 展开参数组后重绘保持展开状态与滚动位置，正在拖动滑块时不销毁重建 DOM；切换「效果 / 元素 / 调参」内部 tab 时滚动归零；调参页读数条在窄面板内为单列自适应布局不重叠。
+
+### 11.1 0.9.0 原生与通知栏补强（不回归暂停后自启 / 一卡一卡 / 通知栏失灵）
+
+- **通知栏按钮严格对齐 Media3 1.5.1 协议**：自定义通知按钮的 `PendingIntent` 必须是 `Intent(MediaSessionService.SERVICE_INTERFACE / ACTION_MEDIA_BUTTON)` 且 `setComponent(PlaybackService)`、`putExtra(EXTRA_KEY_EVENT, KeyEvent(ACTION_DOWN, keyCode))`，带 `FLAG_IMMUTABLE`；仅 `KEYCODE_MEDIA_PLAY` 在 API≥26 用 `getForegroundService`，其余（`KEYCODE_MEDIA_PAUSE`、`KEYCODE_MEDIA_PREVIOUS`、`KEYCODE_MEDIA_NEXT`）用 `getService`，避免 Media3 对 `PLAY_PAUSE` 的双击延迟分发。`PlaybackService.onStartCommand` 对媒体键事件先交 `super.onStartCommand`（由 `MediaSessionService` 解析会话并分发），返回 `START_NOT_STICKY`；拉起前台服务兜底 `pendingFgsStart` 时立即 `ensureForegroundNow()`，防止前台服务启动超时 ANR。
+- **跨通道用户意图单调时钟与代际锁**：`PlaybackService` 记录单调递增 `userIntentAtMs` 与 `userPauseSeq`/`userPlaySeq`（`onPlayWhenReadyChanged` 中 USER_REQUEST/REMOTE 等用户原因更新）；网页 `Player.syncExternalIntent` 只在外部意图更新时同步 UI 与暂停态，慢轮询旧快照不回写覆盖用户刚点的暂停。`AudioCpmBridge` 维护 `intentEpoch` 与 `userPausedNative`，`open/play` 入队前和 `prepare()` 后双重校验 epoch（不匹配立即 `p.pause()`），主线程回调超时后的迟到任务用 `AtomicBoolean cancelled` 拦截执行。后端 `native_bridge.py` 用 `_ctrl_lock`（`RLock`）串行化 open/queue/control/queue_play，状态查询非阻塞单飞（忙时返回 `ok:false, error:'state_busy'`，前端直接忽略本次快照）。浮窗服务返回 `START_NOT_STICKY`。
+- **AAudio 原生层（HiFi 模式）防自启与防一卡一卡铁律**：
+  1. `playing/paused/closed/baseFrames` 全部 `std::atomic`；`nativePause` 先置 `paused=true, playing=false` 再 `requestPause`（仅 STARTED/STARTING/PAUSING 合法状态）。
+  2. `nativeWrite` 入口检查 `closed` 与 `paused`（暂停直接返回 0）；**绝不从写数据或 flush 里调用 `requestStart`**（消除「缓冲/flush 完自动又播起来」）；单次调用最多写 20ms 帧量、超时 10ms，遇到部分写/超时立即返回已写字节数让出解码线程锁，由 `AaudioAudioSink.drainPipeline()` 保留剩余字节并在硬件满时跳出本轮循环，杜绝底层阻塞造成的断续卡顿。
+  3. `nativeFlush` 先 `playing=false, paused=true`，确认落到 `PAUSED/STOPPED` 后才在 `OPEN/PAUSED/STOPPED` 调 `requestFlush`，等待 `FLUSHING` 状态结束（最长 30ms）后再锚定 `baseFrames = getFramesRead()`；`positionAdvancingSent` 每个播放周期只回调一次 `onPositionAdvancing`，`handleDiscontinuity` 同步重锚 `startMediaTimeUs`。
+  4. 标签提取 `MediaMetadataRetriever` 只允许在专用后台单线程 `acpm-meta` 执行（主线程未命中缓存直接用文件名，绝不同步读大文件）；通知刷新 60ms 防抖合并。
+
+### 11.2 VFx 面板真实控件与可视布局补充（0.9.0）
+
+- **禁止假开关**：`row(opt)` 只有当 `typeof opt.change === 'function'` 时才渲染 `.vfx-switch`；「高级」分组（`data-grp="adv"`）内含计算上限与节奏下拉框，**分组头不显示开关**，只有 `.vfx-caret` 负责展开/折叠 `.vfx-group-body`。所有下拉框统一类名 `.vfx-select`。元素卡 `CoverFx.OVER_KEYS[k]` 为空直接跳过、标签信息缺失时用「全部场景」兜底，任何一张卡异常都不能阻断后续元素卡渲染。
+- **开关原地同步与 DOM 存活**：普通参数开关（`data-fx="light"`、`master`、`shim` 等）变化走 `syncAll() -> syncFxControls()` 原地同步 `checked` 与调参组件，不整表 `paintFx()` 销毁正在交互的节点；只有改变子项结构的开关（如 `shimAuto` 跟随节奏 ↔ 手动滑杆组切换）才重绘对应分组内容。
+- **VFx 与频谱/声谱互斥**：`vfxOpen()` 为真时所有 `#pf-sf-sec .pf-sf-mode` 去掉 `.active`、`#pf-vfx-btn` 保持 `.active`；点击任一频谱模式按钮或再次点击 `#pf-vfx-btn` 收起 VFx 后恢复当前谱面模式唯一高亮。VFx 打开期间暂停 10 秒闲置降暗（不隐藏 `.pf-sf-head`，不盖 `.pf-idle-guard` 拦截层）；VFx 参数区 `.pf-vfx-sec` 允许纵向滚动且最小可视高度充足，`.vfx-row` 允许换行、说明文字不截断成单行省略、参数滑杆占满整行宽度（实测轨道宽度 >140px）。

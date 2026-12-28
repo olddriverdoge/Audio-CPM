@@ -5,9 +5,11 @@ const App = (() => {
   let currentPath = '';
   let currentParent = '';
   let fwBrowse = null, fwTask = null, fwTree = null, fwLibrary = null, fwPref = null, fwSpace = null;
+  let colsMain = null;
   const MODULE_REGISTRY = {};
 
-  function viewMode() { return Store.get(K.viewMode, 'list') === 'grid' ? 'grid' : 'list'; }
+  let runtimeViewMode = '';
+  function viewMode() { return runtimeViewMode || (Store.get(K.viewMode, 'list') === 'grid' ? 'grid' : 'list'); }
   function gridSize() { return Number(Store.get(K.gridSize, 128)) || 128; }
   // 网格视图 → 显示底部播放条；列表视图 → 行内波形
   function isGridView() { return viewMode() === 'grid'; }
@@ -54,7 +56,7 @@ const App = (() => {
     if (mode === 'window') {
       openModule('play');
     } else if (openModules().indexOf('play') >= 0) {
-      toggleModule('play');
+      closeModule('play');
     }
     try { if (typeof Player !== 'undefined' && Player.syncBar) Player.syncBar(); } catch (_) {}
     return true;
@@ -173,7 +175,7 @@ const App = (() => {
     Store.set(K.lastPath, d.path);
     renderCrumbs('pb1-crumbs', d.path, p => loadDir(p));
     const track = document.getElementById('browse-track');
-    if (track) track.textContent = d.path;
+    if (track) track.textContent = String(d.path || '').replace(/^local:/, '');
     bv.setData(d);
     if (typeof Memo !== 'undefined') {
       Memo.set('dir:' + d.path, d);
@@ -224,8 +226,17 @@ const App = (() => {
       sb.classList.toggle('hidden', viewMode() !== 'grid');
     }
   }
+  function applyPhoneListDefault() {
+    // 手机主窗首屏默认紧凑列表，不改 defaults.json 注入的 localStorage 契约值；用户手动点切换后仍尊重用户选择
+    runtimeViewMode = 'list';
+    if (colsMain && colsMain.setRuntimeIds) colsMain.setRuntimeIds(['name', 'size']);
+    if (bv) bv.setMode('list');
+    paintViewButtons();
+    try { Player.syncBar(); } catch (_) {}
+  }
   function setViewMode(m) {
     if (m !== 'grid') m = 'list';
+    runtimeViewMode = '';
     Store.set(K.viewMode, m);
     if (bv) bv.setMode(m);
     paintViewButtons();
@@ -425,8 +436,9 @@ const App = (() => {
     if (!bar) return;
     const list = favs();
     const cur = currentPath;
+    bar.classList.toggle('no-fav', list.length === 0);
     bar.innerHTML =
-      '<button type="button" class="fav-add" id="fav-add" title="收藏当前目录">+</button>' +
+      '<button type="button" class="fav-add" id="fav-add" title="收藏当前目录">' + (list.length ? '+' : '＋ 收藏当前目录') + '</button>' +
       '<div class="fav-scroll">' +
       list.map((p, i) =>
         '<button type="button" class="tree-tab fav-chip' + (p === cur ? ' active' : '') +
@@ -570,7 +582,8 @@ const App = (() => {
     const quiet = !!(opts && opts.quiet);
     /* 底部简约纯标题 / 底部波形图模式下，底部播放条就是当前播放界面，
        点歌起播时不能再自动展开工作台内的播放管理窗口；只有窗口模式才自动拉起。 */
-    if (!quiet && Player.current && Player.current === path && playViewMode() === 'window') {
+    if (!quiet && Player.current && Player.current === path && playViewMode() === 'window' &&
+        !(typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle())) {
       /* 起播只拉起播放管理；频谱/声谱默认收起，用户自己点才展开（VFX 自动生效） */
       openModule('play');
     }
@@ -589,7 +602,7 @@ const App = (() => {
       const sf = document.getElementById('spectrum-float');
       if (sf) sf.classList.add('hidden');
     } catch (_) {}
-    try { if (openModules().indexOf('play') >= 0) toggleModule('play'); } catch (_) {}
+    try { closeModule('play'); } catch (_) {}
     try { document.body.classList.add('float-handoff'); } catch (_) {}
   }
   function thawAfterFloat() {
@@ -987,19 +1000,38 @@ const App = (() => {
     });
   }
   function closeAllModules() {
-    openModules().forEach(k => toggleModule(k));
+    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.closeAll(); syncMods(); return; }
+    Object.keys(MODULE_REGISTRY).forEach(k => toggleModule(k));
   }
   function openModule(name) {
     const m = MODULE_REGISTRY[name];
     if (!m) return;
+    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(name); return; }
     const win = document.getElementById(m.win);
     if (!win) return;
     if (win.classList.contains('hidden')) toggleModule(name);
     try { WinMgr.raise(win); } catch (_) {}
   }
+  function wakeModule(name) {
+    const m = MODULE_REGISTRY[name];
+    try { if (m && m.fw && typeof m.fw.wakeIdle === 'function') m.fw.wakeIdle(); } catch (_) {}
+  }
+  function closeModule(name) {
+    const m = MODULE_REGISTRY[name];
+    if (!m) return;
+    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) {
+      try { PhoneWork.closeAll(); } catch (_) {}
+      syncMods();
+      return;
+    }
+    if (m.fw) m.fw.close();
+    else { const btn = document.getElementById(m.min); if (btn) btn.click(); }
+    setTimeout(syncMods, 0);
+  }
   function toggleModule(name) {
     const m = MODULE_REGISTRY[name];
     if (!m) return;
+    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(name); setTimeout(syncMods, 0); return; }
     const win = document.getElementById(m.win);
     if (!win) return;
     const open = !win.classList.contains('hidden');
@@ -1083,29 +1115,30 @@ const App = (() => {
     if (typeof NavHub !== 'undefined') {
       NavHub.register({name: 'browse', el: document.body, priority: 0,
         label: '返回上级',
-        canBack: () => canBack(), back: () => back()});
+        canBack: () => (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle() && !PhoneWork.isMainVisible('browse')) ? false : canBack(), back: () => back()});
       NavHub.register({name: 'library', el: document.getElementById('fw-library'), priority: 30,
         title: '曲库', exitLabel: '关闭曲库',
         label: () => (fwLibrary && fwLibrary.backLabel) ? fwLibrary.backLabel() : '返回',
         canBack: () => !!(fwLibrary && fwLibrary.canBack && fwLibrary.canBack()),
         back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); },
-        exit: () => { if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
+        exit: () => { if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) PhoneWork.openMain('browse'); else if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
       NavHub.register({name: 'play', el: document.getElementById('play-float'), priority: 40,
         title: '播放管理', exitLabel: '关闭播放管理', label: '返回上级',
         canBack: () => !!(playPanel && playPanel.canBack && playPanel.canBack()),
         back: () => { if (playPanel && playPanel.back) playPanel.back(); },
-        exit: () => { if (playPanel && playPanel.close) playPanel.close(); }});
+        exit: () => { if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) PhoneWork.openMain('browse'); else if (playPanel && playPanel.close) playPanel.close(); }});
     }
 
     /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
-    const MODULE_LABEL = {
+    const MODULE_LABEL = (typeof PhoneWork !== 'undefined') ? PhoneWork.LABELS : {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
-      audio: '音频输出', pref: '个人喜好模型', analysis: '喜好分析', space: '空间管理', meta: '元数据', log: '日志'
+      audio: '音频输出', pref: '个人喜好模型', analysis: '分析任务', space: '空间管理', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
     if (menu) {
-      menu.innerHTML = Object.keys(MODULE_REGISTRY).map(k =>
+      if (typeof PhoneWork !== 'undefined') PhoneWork.renderMenu(menu);
+      else menu.innerHTML = Object.keys(MODULE_REGISTRY).map(k =>
         '<button type="button" class="module-item" data-mod="' + k + '">' +
         (MODULE_LABEL[k] || k) + '</button>').join('');
     }
@@ -1133,9 +1166,20 @@ const App = (() => {
     if (menu) {
       menu.addEventListener('pointerdown', bumpModuleMenu);
       menu.addEventListener('click', e => {
+        const j = e.target.closest('[data-jump]');
+        if (j) {
+          closeModuleMenu();
+          if (j.getAttribute('data-jump') === 'prefview') {
+            openModule('browse');
+            setTimeout(() => { const b = document.getElementById('browse-seg-pref'); if (b) b.click(); }, 100);
+          }
+          return;
+        }
         const b = e.target.closest('[data-mod]');
         if (!b) return;
-        toggleModule(b.dataset.mod);
+        if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(b.dataset.mod); closeModuleMenu(); return; }
+        openModule(b.dataset.mod);
+        wakeModule(b.dataset.mod);
         closeModuleMenu();
       });
     }
@@ -1145,6 +1189,9 @@ const App = (() => {
       const w = document.getElementById(m.win);
       if (w) obs.observe(w, {attributes: true, attributeFilter: ['class']});
     });
+    if (typeof PhoneWork !== 'undefined') {
+      try { PhoneWork.init(MODULE_REGISTRY, {closeMenu: closeModuleMenu, openMenu: openModuleMenu}); } catch (e) { try { console.error('PhoneWork init', e); } catch (_) {} }
+    }
     syncMods();
     // 启动停在场景预设页：由卡片决定要摆哪几个模块
     setTimeout(syncMods, 0);
@@ -1192,6 +1239,7 @@ const App = (() => {
     if (typeof BackgroundKeeper !== 'undefined') BackgroundKeeper.init();
     Columns.bindSheet();
     const columns1 = Columns.create(K.columns);
+    colsMain = columns1;
     bv = createBrowseView({
       container: document.getElementById('view1'),
       mode: viewMode(), gridSize: gridSize, folderOrder: 'first',
@@ -1358,7 +1406,7 @@ const App = (() => {
     applyCanvasPan(savedPan && savedPan.x, savedPan && savedPan.y, false);
     setUiScale(Store.get(K.uiScale, 1), false);
     initMods();
-    if (typeof PrefUI !== 'undefined') { try { PrefUI.init(); } catch (_) {} }
+    if (typeof PrefUI !== 'undefined') { try { PrefUI.init(); } catch (e) { try { console.error('PrefUI.init failed', e); Utils.log('err', '个人喜好初始化失败: ' + ((e && (e.stack || e.message)) || e), 'preference'); } catch (_) {} } }
     if (typeof StorageUI !== 'undefined') { try { StorageUI.init(); } catch (_) {} }
     initHandLock();
     if (typeof CoverFx !== 'undefined') CoverFx.init();
@@ -1368,6 +1416,14 @@ const App = (() => {
     /* 先加载浏览目录，目标目录树放后台（WebDAV 下不再拖住播放/元数据） */
     const last = Store.get(K.lastPath, '') || (await defaultRoot());
     await browse(last);
+    // 手机窄屏首屏不空停在场景卡片页：自动进入默认「听歌」场景并直接打开文件浏览主窗
+    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle() &&
+        !document.querySelector('.fw-win:not(.hidden), .play-float:not(.hidden)')) {
+      try {
+        PhoneWork.openScene(['browse', 'play'], 'builtin-listen');
+        if (typeof SceneStore !== 'undefined') setTimeout(() => SceneStore.render(), 80);
+      } catch (_) {}
+    }
     if (typeof Sources !== 'undefined') Sources.syncPick(last);
     const curRoot = (typeof Sources !== 'undefined') ? Sources.currentRoot() : null;
     const localRoot = curRoot ? curRoot.path : defaultRootUri();
@@ -1449,7 +1505,7 @@ const App = (() => {
     freezeForFloat, thawAfterFloat, get floatHandoff() { return floatHandoff; },
     playPanel: () => playPanel,
     libraryPanel: () => fwLibrary,
-    openModule, openModules, closeAllModules, openMod: openModule, openMeta,
+    openModule, wakeModule, openModules, closeAllModules, openMod: openModule, openMeta,
     openCoverEditor: path => { if (typeof TaskRunner !== 'undefined') TaskRunner.openCoverEditor(path); },
     setUiScale, previewUiScale, commitUiScale, currentUiScale, setCanvasPan, applyCanvasPan, canvasPan, addTargetCurrent, addFavCurrent, addFavorite,
     playbackQueueList: () => {
@@ -1467,6 +1523,11 @@ const App = (() => {
     back, canBack,
     get path() { return currentPath; },
     playViewMode, setPlayViewMode, applyPlayViewClasses,
+    get currentSceneId() { return (typeof PhoneWork !== 'undefined') ? PhoneWork.sceneId() : null; },
+    isPhoneSingle: () => (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()),
+    placePhoneMain: () => { if (typeof PhoneWork !== 'undefined') PhoneWork.placeMain(); },
+    applyPhoneListDefault,
+    arrangeMulti: mods => { if (typeof PhoneWork !== 'undefined') PhoneWork.arrangeMulti(mods); },
     selection: () => (bv ? bv.selected() : []),
     currentParent: () => currentParent,
     directories: () => (bv ? bv.dirs() : []),

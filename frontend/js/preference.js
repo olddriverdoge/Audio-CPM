@@ -212,31 +212,34 @@ const PrefUI = (() => {
   }
 
   /* ---------- 列表中的状态标记 ---------- */
-  // 第一列标签优先级：手动评价（★N / 不喜欢）> 喜好分析结果（👍 N / 👎 N / 待定）
+  // 第一列徽标：手动评价（★N / 不喜欢）优先；模型评分只用大拇指 + 票数（👍 N / 👎 N / 待定），点击可查看是哪个模型投的
   function badgeText(path) {
     const lab = labelOf(path);
-    if (lab.disliked) return {cls: 'dislike', text: '不喜欢', title: '手动评价：不喜欢'};
-    if (Number(lab.rating) > 0) return {cls: 'like', text: '★' + lab.rating, title: '手动评价：' + lab.rating + ' 星'};
     const info = fileStatusMap.get(keyOf(path));
-    if (!info || info.pending || !info.bucket) return null;
+    const analyzed = !!(info && !info.pending && info.bucket);
+    if (!analyzed) {
+      if (lab.disliked) return {cls: 'dislike', text: '👎', title: '我的差评（所有模型共享此负样本；分析后显示各模型票数）'};
+      if (Number(lab.rating) > 0) return {cls: 'like', text: '★' + lab.rating, title: '我的打星：' + lab.rating + ' 星（所有模型共享）'};
+      return null;
+    }
+    const lv = Number(info.likedVotes) || 0;
+    const dv = Number(info.dislikedVotes) || 0;
     const src = (info.inherited && info.sourceName)
-      ? (' · 继承自上层目录「' + info.sourceName + '」的含子目录分析') : ' · 来自当前文件夹的喜好分析';
-    const stale = info.stale ? '（旧模型结果，重新分析后会更新）' : '';
-    const score = info.bucket === 'liked' ? info.likeScore : (info.bucket === 'disliked' ? info.dislikeScore : null);
-    const sc = (score != null && isFinite(Number(score))) ? ' ' + Math.round(Number(score)) : '';
-    if (info.bucket === 'liked') {
-      const v = Number(info.likedVotes) > 0 ? Number(info.likedVotes) : 1;
-      const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
-      return {cls: 'like', text: '👍 ' + v,
-              title: '喜好分析：可能喜欢（匹配' + sc + ' · 喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
-    }
+      ? (' · 继承自上层目录「' + info.sourceName + '」的分析') : '';
+    const stale = info.stale ? '（模型有更新，重新分析后刷新）' : '';
+    const manualNote = lab.disliked ? ' · 含我的差评' : (Number(lab.rating) > 0 ? ' · 我的打星 ' + lab.rating + '★' : '');
+    // 徽标颜色与大拇指方向严格跟随整体 bucket（👎 只由主模型决定），
+    // 即使某风格子模型投了 👍，主模型判 👎 时也不会显示成绿色推荐；点浮窗可看每个模型明细。
     if (info.bucket === 'disliked') {
-      const v = Number(info.dislikedVotes) > 0 ? Number(info.dislikedVotes) : 1;
-      const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
-      return {cls: 'dislike', text: '👎 ' + v,
-              title: '喜好分析：可能不喜欢（排斥' + sc + ' · 不喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
+      return {cls: 'dislike voteable', text: '👎 ' + dv, vote: true,
+              title: '模型投票 👎 ' + dv + '（主模型判不喜欢；点击查看各模型明细）' + manualNote + src + stale};
     }
-    return {cls: 'uncertain', text: '待定', title: '喜好分析：待定（两组特征边界附近）' + src + stale};
+    if (info.bucket === 'liked') {
+      return {cls: 'like voteable', text: '👍 ' + lv, vote: true,
+              title: '模型投票 👍 ' + lv + '（点击查看各模型明细）' + manualNote + src + stale};
+    }
+    return {cls: 'uncertain voteable', text: '—', vote: true,
+            title: '模型弃权（未达阈值；点击查看各模型明细）' + manualNote + src + stale};
   }
 
   function paintBadges() {
@@ -244,7 +247,8 @@ const PrefUI = (() => {
     badgeRaf = requestAnimationFrame(() => {
       badgeRaf = 0;
       document.querySelectorAll('[data-pref-badge-path]').forEach(el => {
-        const b = badgeText(el.dataset.prefBadgePath);
+        const p = el.dataset.prefBadgePath || '';
+        const b = badgeText(p);
         const cls = 'pref-row-badge' + (b ? ' ' + b.cls : '');
         const text = b ? b.text : '';
         if (el.className !== cls) el.className = cls;
@@ -252,6 +256,13 @@ const PrefUI = (() => {
         const t = b ? (b.title || '') : '';
         if (t) { if (el.title !== t) el.title = t; }
         else if (el.title) el.removeAttribute('title');
+        if (b && b.vote) {
+          el.setAttribute('data-vote-badge', '1');
+          el.setAttribute('role', 'button');
+        } else {
+          el.removeAttribute('data-vote-badge');
+          el.removeAttribute('role');
+        }
       });
     });
   }
@@ -271,8 +282,20 @@ const PrefUI = (() => {
       const items = (r && r.items) || {};
       paths.forEach(p => {
         const k = keyOf(p);
-        if (items[p]) fileStatusMap.set(k, items[p]);
-        else fileStatusMap.delete(k);
+        if (items[p]) {
+          fileStatusMap.set(k, items[p]);
+          if (Array.isArray(items[p].voteDetail)) {
+            const vo = {
+              title: items[p].title || Utils.basename(p), artist: items[p].artist || '',
+              detail: items[p].voteDetail,
+              likedVotes: Number(items[p].likedVotes || 0),
+              dislikedVotes: Number(items[p].dislikedVotes || 0),
+              modelCount: Number(items[p].modelCount || items[p].voteDetail.length || 1)
+            };
+            voteRowMap.set(p, vo);
+            voteRowMap.set(plain(p), vo);
+          }
+        } else fileStatusMap.delete(k);
       });
     } catch (_) {}
     paintBadges();
@@ -291,7 +314,8 @@ const PrefUI = (() => {
 
   function badgeHtml(path) {
     const b = badgeText(path);
-    return '<span class="pref-row-badge' + (b ? ' ' + b.cls : '') +
+    return '<span class="pref-row-badge' + (b ? ' ' + b.cls : '') + '"' +
+      (b && b.vote ? ' data-vote-badge="1" role="button"' : '') +
       '" data-pref-badge-path="' + esc(path) + '">' + (b ? esc(b.text) : '') + '</span>';
   }
 
@@ -383,11 +407,12 @@ const PrefUI = (() => {
     const votersEl = document.getElementById('pref-voters');
     if (votersEl) {
       if (pubList.length) {
-        const names = pubList.map(m => (m && m.name) ? m.name : '未命名').join('、');
-        votersEl.innerHTML = '<b>参与打分</b>：' + esc(names) + '（' + pubList.length + ' 个已发布模型）';
+        const parts = pubList.map(m => esc((m && m.name) ? m.name : '未命名'));
+        votersEl.innerHTML = '<b>正在打分</b>：' + parts.join('、') +
+          '（共 ' + pubList.length + ' 个 · 子模型只投👍，👎由主模型决定）';
         votersEl.classList.remove('empty');
       } else {
-        votersEl.innerHTML = '<b>参与打分</b>：暂无已发布模型 · 训练后点模型卡「发布」加入投票';
+        votersEl.innerHTML = '<b>参与打分</b>：暂无模型 · 给主模型点「开始训练」（自动全选打星曲目，训完自动参与打分）';
         votersEl.classList.add('empty');
       }
     }
@@ -401,8 +426,9 @@ const PrefUI = (() => {
         report.classList.remove('empty');
         if (fromEl) {
           const m = state.model;
-          fromEl.textContent = '来自模型：' + (m.name || '未命名') +
-            (m.kind ? '（' + (m.kind === 'sub' ? '子模型' : '主模型') + '）' : '');
+          const nm = m.name || '主模型';
+          const kindWord = m.kind === 'sub' ? '子模型' : '主模型';
+          fromEl.textContent = '来自模型：' + nm + (nm === kindWord ? '' : '（' + kindWord + '）');
         }
       } else {
         report.textContent = '完成一次训练后，这里会用文字写出模型目前对你喜好的理解。';
@@ -412,7 +438,7 @@ const PrefUI = (() => {
     }
     const head = document.getElementById('pref-head-state');
     if (head && state) {
-      head.textContent = pubList.length ? ('已发布 ' + pubList.length + ' 个模型') : '暂无已发布模型';
+      head.textContent = pubList.length ? (pubList.length + ' 个模型投票中') : '暂无投票模型';
     }
   }
 
@@ -481,10 +507,14 @@ const PrefUI = (() => {
     }
   }
 
-  /* ---------- 多模型管理（主模型 / 子模型、发布、追加重训） ---------- */
+  /* ---------- 多模型管理（唯一主模型 + 口味子模型、文件夹歌单选曲、自动参与打分） ---------- */
   let modelsData = null;
   let modelPollTimer = 0;
-  const modelEdit = {mode: 'create', id: 0, kind: 'main', fps: new Set(), tracks: new Map()};
+  let modelKindFilter = 'all';
+  let modelSearch = '';
+  let modelSaveBusy = false;
+  let modelPreviewSeq = 0;
+  const modelEdit = {mode: 'create', id: 0, kind: 'sub', folders: [], manual: [], excluded: [], tracksMap: new Map(), lastTotal: 0};
 
   function modelDisplayName(m) {
     return (m && m.name) ? m.name : ((m && m.kind === 'sub') ? '子模型' : '主模型');
@@ -498,22 +528,31 @@ const PrefUI = (() => {
     } catch (_) { return ''; }
   }
 
+  function findModelById(id) {
+    return ((modelsData && modelsData.models) || []).find(x => Number(x.id) === Number(id)) || null;
+  }
+
   async function refreshModels() {
     try {
       const r = await Api.prefModels();
       if (r && r.ok) {
         modelsData = r;
-        // 保持顶部「参与打分」名单与列表「已发布」徽标即时同步（即使 state 还没重新拉）
         if (state) {
-          state.publishedModels = (r.publishedModels || (r.models || []).filter(m => m.status === 'published' && m.hasWeights).map(m => ({id: m.id, name: m.name, kind: m.kind})));
+          state.publishedModels = r.publishedModels || (r.models || [])
+            .filter(m => m.status === 'published' && m.hasWeights)
+            .map(m => ({id: m.id, name: m.name, kind: m.kind}));
+        }
+        const model = (state && state.model) || null;
+        const activeModel = (r.models || []).find(m => m.kind !== 'sub' && m.hasWeights) || null;
+        if (model && activeModel && state) {
+          state.model = Object.assign({}, model, {name: model.name || activeModel.name});
         }
       }
     } catch (_) {}
     renderModels();
   }
 
-  let modelKindFilter = 'all';
-  let modelSearch = '';
+  let pendingDelConfirm = {id: 0, until: 0};
 
   function renderModels() {
     const el = document.getElementById('pref-models-list');
@@ -525,232 +564,683 @@ const PrefUI = (() => {
     const busy = !!tr.running;
     const trainMid = busy ? Number(tr.modelId || 0) : 0;
     const kw = modelSearch.trim().toLowerCase();
-    let models = (d.models || []).filter(m =>
-      (modelKindFilter === 'all' || (m.kind || 'main') === modelKindFilter) &&
+    const all = (d.models || []).slice().sort((a, b) => {
+      const am = a.kind === 'sub' ? 1 : 0, bm = b.kind === 'sub' ? 1 : 0;
+      return am !== bm ? am - bm : Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+    });
+    const models = all.filter(m =>
+      (modelKindFilter === 'all' || (m.kind === 'sub' ? 'sub' : 'main') === modelKindFilter) &&
       (!kw || ((m.name || '') + ' ' + (modelDisplayName(m) || '')).toLowerCase().indexOf(kw) >= 0));
+    const subsAll = all.filter(m => m.kind === 'sub');
     if (!models.length) {
-      el.innerHTML = '<div class="pref-models-empty">' + ((d.models || []).length
+      el.innerHTML = '<div class="pref-models-empty">' + (all.length
         ? '没有匹配当前筛选的模型。'
-        : '还没有模型。点「新建模型」按不同喜好类别分别建主模型或子模型，训练后点「发布」即可参与打分；打星曲目 ' + likedTotal +
-          ' 首，共享不喜欢 ' + dislikedTotal + ' 首。') + '</div>';
+        : '正在准备主模型…') + '</div>' + (!all.length ? '' : '');
       paintTraining();
       return;
     }
     el.innerHTML = models.map(m => {
+      const isMain = m.kind !== 'sub';
       const isTraining = busy && trainMid === Number(m.id);
       const isPub = m.status === 'published';
-      const kindChip = m.kind === 'sub'
-        ? '<span class="pref-model-chip">子模型</span>'
-        : '<span class="pref-model-chip main">主模型</span>';
-      const statusChip = isPub
-        ? '<span class="pref-model-chip pub">已发布</span>'
-        : '<span class="pref-model-chip draft">草稿</span>';
+      const kindChip = isMain
+        ? '<span class="pref-model-chip main">主模型 · 唯一</span>'
+        : '<span class="pref-model-chip sub">子模型</span>';
+      const statusChip = isPub && m.hasWeights
+        ? '<span class="pref-model-chip pub">参与打分</span>'
+        : (m.hasWeights
+          ? '<span class="pref-model-chip off">已暂停打分</span>'
+          : '<span class="pref-model-chip draft">待训练</span>');
       const nTracks = (m.trainTracks || []).length;
+      const folders = m.sourceFolders || [];
       const prog = isTraining
         ? '<div class="pref-model-prog">' + esc(tr.message || '训练中…') + ' ' + Number(tr.done || 0) + '/' + Number(tr.total || 0) + '</div>'
         : '';
-      const srcLine = m.kind === 'sub'
-        ? ('训练曲目：曲库已选 ' + nTracks + ' 首；共享不喜欢 ' + dislikedTotal + ' 首')
-        : ('训练曲目：全部打星喜欢 ' + likedTotal + ' 首；共享不喜欢 ' + dislikedTotal + ' 首');
-      const voteLine = isPub
-        ? '<div class="pref-model-vote on">● 正在参与打分投票（已发布模型全部投票）</div>'
+      const srcLine = !isMain
+        ? (folders.length
+            ? ('绑定歌单文件夹 ' + folders.length + ' 个 · 合并曲目 ' + nTracks + ' 首 · 共享差评 ' + dislikedTotal + ' 首（作负样本）')
+            : ('已选曲目 ' + nTracks + ' 首 · 共享差评 ' + dislikedTotal + ' 首（作负样本）'))
+        : ('训练曲目：自动全选全部打星喜欢 ' + likedTotal + ' 首 + 共享差评 ' + dislikedTotal + ' 首');
+      const folderNames = (!isMain && folders.length)
+        ? ('<div class="pref-model-fnames">' + folders.slice(0, 4).map(f => '<span class="pref-f-tag">📁 ' + esc(f.name || plain(f.path)) + '</span>').join('') +
+            (folders.length > 4 ? '<span class="pref-f-tag">+' + (folders.length - 4) + '</span>' : '') + '</div>')
+        : '';
+      const voteLine = isPub && m.hasWeights
+        ? '<div class="pref-model-vote on">● 正在参与打分：' + (isMain ? '判定整体 👍 / 👎' : '只投 👍 风格推荐或弃权，不投 👎') + '</div>'
         : (m.hasWeights
-          ? '<div class="pref-model-vote draft">○ 草稿不参与打分：点「发布」立即加入投票</div>'
-          : '<div class="pref-model-vote off">○ 尚未训练：点「训练」或「发布」（会自动先训练、完成后自动发布）</div>');
-      const act = (a, label, cls) => '<button type="button" class="small' + (cls ? ' ' + cls : '') + '" data-model-act="' + a + '" data-id="' +
-        Number(m.id) + '"' + (busy ? ' disabled' : '') + '>' + label + '</button>';
-      const trainBtn = act('train', m.hasWeights ? '重新训练' : '训练', !m.hasWeights && !isPub ? 'primary' : '');
-      const pubBtn = act('publish', isPub ? '取消发布' : '发布', (!isPub && m.hasWeights) ? 'primary' : '');
-      return '<div class="pref-model-item' + (isPub ? ' is-pub' : '') + '">' +
+          ? '<div class="pref-model-vote draft">○ 已暂停打分：点「恢复打分」重新加入投票</div>'
+          : '<div class="pref-model-vote off">○ 尚未训练：训练完成后会自动开启打分</div>');
+      const act = (a, label, cls, title) => '<button type="button" class="small' + (cls ? ' ' + cls : '') +
+        '" data-model-act="' + a + '" data-id="' + Number(m.id) + '"' +
+        (title ? ' title="' + esc(title) + '"' : '') + (busy ? ' disabled' : '') + '>' + label + '</button>';
+      const trainBtn = act('train', m.hasWeights ? '重新训练' : '开始训练', (!isPub || !m.hasWeights) ? 'primary' : '',
+        isMain ? '全选全部打星喜欢 + 共享差评重新训练' : '自动同步绑定文件夹新曲后重新训练');
+      const pubBtn = act('publish', isPub && m.hasWeights ? '暂停打分' : (m.hasWeights ? '恢复打分' : '训练并打分'), '', '切换该模型是否参与打分投票');
+      const actions = [trainBtn, pubBtn, act('tracks', isMain ? '查看曲目' : '选曲/歌单', isMain ? '' : 'primary')];
+      if (!isMain && folders.length) actions.push(act('sync', '同步新曲', '', '把绑定文件夹里新增的歌曲追加进来并自动重训'));
+      actions.push(act('rename', '改名'));
+      if (!isMain) {
+        const confirming = pendingDelConfirm.id === Number(m.id) && pendingDelConfirm.until > Date.now();
+        actions.push(act('del', confirming ? '确认删除?' : '删除',
+          confirming ? 'danger-ghost pref-danger-solid' : 'danger-ghost',
+          confirming ? '再次点击确认删除该子模型' : '删除子模型（需连点两次确认）'));
+      }
+      return '<div class="pref-model-item' + (isMain ? ' is-main' : '') + (isPub && m.hasWeights ? ' is-pub' : '') +
+        '" data-model-id="' + Number(m.id) + '" data-model-kind="' + (isMain ? 'main' : 'sub') + '" data-model-name="' + esc(m.name || '') + '">' +
         '<div class="pref-model-head"><b>' + esc(modelDisplayName(m)) + '</b>' + kindChip + statusChip +
         '<span class="pref-model-date">' + esc(fmtWhen(m.updatedAt)) + '</span></div>' +
-        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + voteLine +
+        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + folderNames + voteLine +
         prog +
-        '<div class="pref-model-actions">' +
-        trainBtn + pubBtn +
-        act('tracks', m.kind === 'sub' ? '选曲' : '查看曲目') +
-        act('rename', '改名') +
-        act('del', '删除') +
-        '</div></div>';
-    }).join('');
+        '<div class="pref-model-actions">' + actions.join('') + '</div></div>';
+    }).join('') + (modelKindFilter === 'all' && !kw && subsAll.length === 0
+      ? '<div class="pref-models-empty pref-sub-cta">还没有子模型。点上方「新建子模型」，按某个文件夹歌单/风格训练一个专门推荐这类歌的模型。</div>' : '');
     paintTraining();
   }
 
-  function renderModelPool() {
-    const box = document.getElementById('pref-model-pool');
-    const poolHead = box ? box.closest('.pref-model-sheet').querySelector('.pref-model-pool-head') : null;
-    const libflow = document.getElementById('pref-model-libflow');
-    const poolTitle = document.getElementById('pref-model-pool-title');
-    const note = document.getElementById('pref-model-dislike-note');
-    const liked = (modelsData && modelsData.pools && modelsData.pools.liked) || [];
-    const disliked = (modelsData && modelsData.pools && modelsData.pools.disliked) || [];
-    if (note) note.textContent = '不喜欢曲目所有模型共享：' + disliked.length + ' 首，训练时自动带上';
-    const main = modelEdit.kind === 'main';
-    if (poolHead) poolHead.classList.toggle('hidden', !main);
-    if (box) box.classList.toggle('hidden', !main);
-    if (libflow) libflow.classList.toggle('hidden', main);
-    if (poolTitle) poolTitle.textContent = '喜欢曲目（打星曲目，主模型一键全选）';
-    if (main) {
-      const ov = document.getElementById('pref-model-overlay');
-      if (ov) ov.classList.remove('picking');
-    }
-    if (!main) { renderPicked(); updatePoolCount(); return; }
-    if (!box) return;
-    if (!liked.length) {
-      box.innerHTML = '<div class="pref-models-empty">还没有打星的曲目。先到播放页或曲库给喜欢的歌打星，再来建主模型。</div>';
-      modelEdit.fps = new Set();
-      updatePoolCount();
-      return;
-    }
-    box.innerHTML = liked.map(l => {
-      const chk = main || modelEdit.fps.has(l.fingerprint);
-      const sub = [l.artist, l.album].filter(Boolean).join(' · ');
-      return '<label class="pref-model-track' + (chk ? ' on' : '') + '">' +
-        '<input type="checkbox" data-fp="' + esc(l.fingerprint) + '"' + (chk ? ' checked' : '') + ' disabled>' +
-        '<span class="pref-model-track-main"><b>' + esc(l.title || '未命名曲目') + '</b>' +
-        (sub ? '<i>' + esc(sub) + '</i>' : '') + '</span>' +
-        '<span class="pref-model-track-star">★' + Number(l.rating || 0) + '</span></label>';
-    }).join('');
-    modelEdit.fps = new Set(liked.map(l => l.fingerprint));
-    updatePoolCount();
-  }
-
-  function renderPicked() {
-    const box = document.getElementById('pref-model-picked');
-    if (!box) return;
-    const arr = Array.from(modelEdit.tracks.values());
-    if (!arr.length) {
-      box.innerHTML = '<div class="pref-models-empty">还没有同步曲目：点「去曲库勾选」，在曲库任意视图/文件夹勾选歌曲，再回来点「一键导入曲库已选歌曲」。</div>';
-      updatePoolCount();
-      return;
-    }
-    box.innerHTML = arr.map(t => {
-      return '<div class="pref-model-picked-item" data-pick-path="' + esc(t.path) + '">' +
-        '<span class="pref-model-picked-title">' + esc(t.title || Utils.basename(t.path)) + '</span>' +
-        '<button type="button" class="small pref-model-picked-del" data-pick-path="' + esc(t.path) + '" title="移除">✕</button></div>';
-    }).join('');
-    updatePoolCount();
-  }
-
-  function updatePoolCount() {
-    const n = document.getElementById('pref-model-pool-count');
-    if (n) n.textContent = modelEdit.kind === 'main' ? '已选 ' + modelEdit.fps.size : '已同步 ' + modelEdit.tracks.size;
-  }
-
-  function libPanel() {
-    try { return (typeof App !== 'undefined' && App.libraryPanel) ? App.libraryPanel() : null; } catch (_) { return null; }
-  }
-
-  function startLibPick() {
-    // 选中子模型训练/选曲：自动拉起曲库并进入待勾选状态（跨文件夹累计）
-    const lp = libPanel();
-    if (!lp || typeof lp.enterPick !== 'function') { Utils.toast('曲库未初始化', 'warn'); return; }
+  /* ---------- 模型编辑弹窗（口味子模型设置 / 主模型曲目查看） ---------- */
+  function openModelEditor(mode, model) {
     const ov = document.getElementById('pref-model-overlay');
-    if (ov) ov.classList.add('picking');
-    const name = (document.getElementById('pref-model-name') || {}).value || modelEdit.title || '子模型';
-    const paths = Array.from(modelEdit.tracks.keys());
-    try { App.openModule('library'); } catch (_) {}
-    lp.enterPick(paths, name.trim() || '子模型');
-  }
+    if (!ov) return;
+    const titleEl = document.getElementById('pref-model-title');
+    const nameIn = document.getElementById('pref-model-name');
+    const subBox = document.getElementById('pref-model-sub-edit');
+    const mainBox = document.getElementById('pref-model-main-view');
+    const okBtn = document.getElementById('pref-model-confirm');
+    const stEl = document.getElementById('pref-model-status');
+    if (stEl) stEl.textContent = '';
 
-  function importLibPick() {
-    const lp = libPanel();
-    if (!lp || typeof lp.selected !== 'function') { Utils.toast('曲库未初始化', 'warn'); return; }
-    const paths = lp.selected() || [];
-    if (!paths.length) { Utils.toast('曲库里还没有勾选歌曲，先点「去曲库勾选」', 'warn'); return; }
-    let added = 0;
-    paths.forEach(p => {
-      if (!modelEdit.tracks.has(p)) {
-        modelEdit.tracks.set(p, {path: p, title: ''});
-        added++;
+    if (mode === 'edit' && model && model.kind !== 'sub') {
+      modelEdit.mode = 'viewMain';
+      modelEdit.id = Number(model.id);
+      modelEdit.kind = 'main';
+      if (titleEl) titleEl.textContent = '主模型曲目来源';
+      if (nameIn) { nameIn.value = modelDisplayName(model); nameIn.readOnly = true; }
+      if (subBox) subBox.classList.add('hidden');
+      if (mainBox) mainBox.classList.remove('hidden');
+      if (okBtn) okBtn.textContent = '开始训练主模型';
+      const liked = (modelsData && modelsData.pools && modelsData.pools.liked) || [];
+      const disliked = (modelsData && modelsData.pools && modelsData.pools.disliked) || [];
+      const tip = document.getElementById('pref-model-main-tip');
+      if (tip) tip.textContent = '主模型全局唯一：每次训练自动全选当前全部 ' + liked.length + ' 首打星喜欢曲目 + 全部 ' + disliked.length + ' 首差评曲目，无需手动勾选。打分时负责整体👍/👎判断。';
+      const box = document.getElementById('pref-model-main-liked');
+      if (box) box.innerHTML = liked.map(l => '<div class="pref-model-picked-item"><span class="pref-model-picked-title">★' + Number(l.rating || 0) + ' ' + esc(l.title || '未命名') + (l.artist ? ' · ' + esc(l.artist) : '') + '</span></div>').join('') || '<div class="pref-models-empty">还没有打星喜欢曲目。</div>';
+      if (titleEl && nameIn) nameIn.placeholder = '主模型';
+    } else {
+      const editing = (mode === 'edit' && model && model.kind === 'sub');
+      modelEdit.mode = editing ? 'edit' : 'create';
+      modelEdit.id = editing ? Number(model.id) : 0;
+      modelEdit.kind = 'sub';
+      modelEdit.folders = editing ? (model.sourceFolders || []).map(f => ({
+        path: plain(f.path), name: f.name || Utils.basename(plain(f.path)), includeSubdirs: !!f.includeSubdirs
+      })) : [];
+      let manual = editing && Array.isArray(model.manualPaths) && model.manualPaths.length
+        ? model.manualPaths.map(plain)
+        : (editing && !(model.sourceFolders || []).length ? (model.trainTracks || []).map(t => plain(t.path || '')).filter(Boolean) : []);
+      manual = manual.filter((v, i) => v && manual.indexOf(v) === i);
+      modelEdit.manual = manual;
+      modelEdit.excluded = editing ? (model.excludedPaths || []).map(plain).filter(Boolean) : [];
+      modelEdit.tracksMap = new Map();
+      if (editing) {
+        (model.trainTracks || []).forEach(t => {
+          const p = plain(t.path || '');
+          if (p) modelEdit.tracksMap.set(p, t.title || Utils.basename(p));
+        });
       }
-    });
-    renderPicked();
-    Utils.toast('已导入曲库勾选的 ' + paths.length + ' 首（新增 ' + added + ' 首），点击「保存并训练」生效');
-  }
-
-  async function openModelEditor(mode, model) {
-    // 曲目池随时会变（新打星），打开编辑器前总是拉取最新池
-    await refreshModels().catch(() => {});
-    modelEdit.mode = mode || 'create';
-    modelEdit.id = model ? Number(model.id) : 0;
-    modelEdit.kind = model ? (model.kind || 'sub') : 'main';
-    modelEdit.title = model ? (model.name || '') : '';
-    modelEdit.fps = new Set();
-    modelEdit.tracks = new Map();
-    if (model && model.trainTracks) {
-      model.trainTracks.forEach(t => {
-        if (t && t.path) modelEdit.tracks.set(t.path, {path: t.path, title: t.title || ''});
-      });
+      if (titleEl) titleEl.textContent = editing ? ('子模型「' + modelDisplayName(model) + '」选曲设置') : '新建子模型';
+      if (nameIn) { nameIn.value = editing ? modelDisplayName(model) : ''; nameIn.readOnly = false; }
+      if (subBox) subBox.classList.remove('hidden');
+      if (mainBox) mainBox.classList.add('hidden');
+      if (okBtn) okBtn.textContent = editing ? '保存并重新训练' : '保存并训练';
     }
-    const ov = document.getElementById('pref-model-overlay');
-    const title = document.getElementById('pref-model-title');
-    const nameBox = document.getElementById('pref-model-name');
-    const nameRow = nameBox ? nameBox.closest('.pref-model-name-row') : null;
-    const kindEl = document.getElementById('pref-model-kind');
-    const edit = modelEdit.mode === 'edit';
-    if (title) title.textContent = edit ? '编辑训练曲目' : '新建模型';
-    if (nameRow) nameRow.classList.toggle('hidden', edit);
-    if (nameBox && !edit) nameBox.value = '';
-    if (kindEl) {
-      kindEl.classList.toggle('locked', edit);
-      kindEl.querySelectorAll('input[type=radio]').forEach(r => {
-        r.checked = (r.value === modelEdit.kind);
-        r.disabled = edit;
-      });
-      kindEl.querySelectorAll('.pref-model-kind-opt').forEach(l => {
-        l.classList.toggle('on', l.querySelector('input').value === modelEdit.kind);
-      });
+    const note = document.getElementById('pref-model-dislike-note');
+    const disCount = ((modelsData && modelsData.pools && modelsData.pools.disliked) || []).length;
+    if (note) {
+      note.textContent = modelEdit.kind === 'main'
+        ? '差评曲目所有模型共享；主模型判定的「不喜欢」不会因为子模型推荐而被推翻。'
+        : '共享差评 ' + disCount + ' 首会自动作为负样本导入训练；子模型打分时只投👍风格推荐或弃权（不投👎）。绑定歌单文件夹后，下次文件夹新增歌曲会在重新训练时自动追加（已手动排除的曲目不会被加回）。';
     }
-    renderModelPool();
-    if (ov) ov.classList.remove('hidden');
-    if (modelEdit.kind === 'sub') startLibPick();
+    renderEditorLists();
+    if (modelEdit.kind === 'sub') refreshEditorPreview();
+    ov.classList.remove('picking');
+    ov.classList.remove('hidden');
   }
 
   function closeModelEditor() {
+    closeFolderPicker(false);
     const ov = document.getElementById('pref-model-overlay');
-    if (ov) { ov.classList.add('hidden'); ov.classList.remove('picking'); }
-    const lp = libPanel();
-    if (lp && typeof lp.exitPick === 'function' && lp.pickActive()) lp.exitPick();
+    if (ov) { ov.classList.remove('picking'); ov.classList.add('hidden'); }
   }
 
-  async function saveModelEditor() {
-    const nameBox = document.getElementById('pref-model-name');
-    const payload = modelEdit.kind === 'main'
-      ? []   // 主模型：后端一键全选全部打星曲目
-      : Array.from(modelEdit.tracks.values()).map(t => ({path: t.path, title: t.title || ''}));
-    let id = modelEdit.id;
-    try {
-      if (modelEdit.mode === 'create') {
-        const name = ((nameBox && nameBox.value) || '').trim();
-        if (!name) { Utils.toast('请先给模型起个名字', 'warn'); return; }
-        if (modelEdit.kind !== 'main' && !payload.length) { Utils.toast('请先到曲库勾选歌曲并「一键导入」', 'warn'); return; }
-        const r = await Api.prefModelCreate(name, modelEdit.kind, payload);
-        if (!r || !r.ok || !r.model) throw new Error((r && r.error) || '创建失败');
-        id = Number(r.model.id);
-      } else {
-        if (modelEdit.kind !== 'main' && !payload.length) { Utils.toast('请先到曲库勾选歌曲并「一键导入」', 'warn'); return; }
-        const r = await Api.prefModelTracks(id, payload);
-        if (!r || !r.ok) throw new Error((r && r.error) || '保存失败');
-      }
-      closeModelEditor();
-      await refreshModels();
-      Utils.toast('已保存，开始训练…');
-      await startModelTrain(id);
-    } catch (e) {
-      Utils.toast('保存失败: ' + (e.message || e), 'err');
+  function renderEditorLists() {
+    const fbox = document.getElementById('pref-model-folders');
+    const mbox = document.getElementById('pref-model-picked');
+    const fc = document.getElementById('pref-model-folder-count');
+    const mc = document.getElementById('pref-model-picked-count');
+    if (fc) fc.textContent = modelEdit.folders.length + ' 个';
+    if (mc) mc.textContent = modelEdit.manual.length + ' 首';
+    if (fbox) {
+      fbox.innerHTML = modelEdit.folders.length ? modelEdit.folders.map(f =>
+        '<span class="pref-fchip"><span class="pref-fchip-name">📁 ' + esc(f.name || Utils.basename(f.path)) + '</span>' +
+        '<span class="pref-fchip-meta">' + (f.includeSubdirs ? '含子目录' : '仅本层') + '</span>' +
+        '<button type="button" class="pref-fchip-del" data-unbind-folder="' + esc(f.path) + '" title="解绑该文件夹歌单">✕</button></span>'
+      ).join('') : '<div class="pref-f-empty">尚未绑定文件夹歌单：点下方「浏览文件夹歌单选曲」，勾选文件夹即可全选并自动同步。</div>';
+    }
+    if (mbox) {
+      mbox.innerHTML = modelEdit.manual.length ? modelEdit.manual.map(p =>
+        '<div class="pref-model-picked-item"><span class="pref-model-picked-title" title="' + esc(p) + '">' +
+        esc(modelEdit.tracksMap.get(p) || Utils.basename(p)) + '</span>' +
+        '<button type="button" class="small pref-model-picked-del" data-manual-del="' + esc(p) + '" title="移除">✕</button></div>'
+      ).join('') : '<div class="pref-f-empty">没有单独勾选的曲目。</div>';
     }
   }
 
-  const AUTO_PUB_KEY = 'ac2_auto_publish_after_train';
-  function _autoPubSet() {
-    try { return new Set(JSON.parse(sessionStorage.getItem(AUTO_PUB_KEY) || '[]').map(Number)); }
-    catch (_) { return new Set(); }
-  }
-  function _saveAutoPub(s) {
-    try { sessionStorage.setItem(AUTO_PUB_KEY, JSON.stringify(Array.from(s || []))); } catch (_) {}
+  function foldersPayload() {
+    return modelEdit.folders.map(f => ({path: f.path, includeSubdirs: !!f.includeSubdirs}));
   }
 
+  async function refreshEditorPreview() {
+    if (modelEdit.kind === 'main') return;
+    const seq = ++modelPreviewSeq;
+    const sum = document.getElementById('pref-model-merge-sum');
+    try {
+      const r = await Api.prefPickPreview(foldersPayload(), modelEdit.manual, modelEdit.excluded, null);
+      if (seq !== modelPreviewSeq || !r || !r.ok) return;
+      modelEdit.lastTotal = Number(r.total || 0);
+      (r.items || []).forEach(it => {
+        const p = plain(it.path || '');
+        if (p) modelEdit.tracksMap.set(p, it.title || it.name || Utils.basename(p));
+      });
+      if (sum) sum.textContent = '合并后共 ' + (r.total || 0) + ' 首曲目（文件夹歌曲 ' + (r.folderSongs || 0) + ' + 手动补充 ' +
+        (r.manualCount || 0) + '，已排除 ' + (r.excludedCount || 0) + ' 首）' + (modelEdit.folders.length ? ' · 重训时自动带上歌单新增曲目' : '');
+    } catch (e) {
+      if (sum && seq === modelPreviewSeq) sum.textContent = '曲目合并预览失败：' + (e.message || e);
+    }
+  }
+
+  async function syncEditorFoldersNow() {
+    if (!modelEdit.folders.length) { Utils.toast('还没有绑定文件夹歌单，请先点「浏览文件夹歌单选曲」', 'warn'); return; }
+    const r = await Api.prefPickPreview(foldersPayload(), modelEdit.manual, modelEdit.excluded, modelEdit.manual);
+    if (r && r.ok) {
+      (r.items || []).forEach(it => {
+        const p = plain(it.path || '');
+        if (p) modelEdit.tracksMap.set(p, it.title || it.name || Utils.basename(p));
+      });
+      Utils.toast('已按当前歌单同步选曲预览（共 ' + (r.total || 0) + ' 首）；点「保存并训练」即可训练这些曲目');
+      refreshEditorPreview();
+    }
+  }
+
+  async function saveModelEditor() {
+    if (modelSaveBusy) return;
+    const stEl = document.getElementById('pref-model-status');
+    if (modelEdit.mode === 'viewMain') {
+      const id = modelEdit.id;
+      closeModelEditor();
+      Utils.toast('主模型开始训练（自动全选打星曲目），完成后自动参与打分');
+      startModelTrain(id);
+      return;
+    }
+    const folders = foldersPayload();
+    const manual = modelEdit.manual.slice();
+    if (!folders.length && !manual.length) {
+      if (stEl) { stEl.textContent = '请先点「浏览文件夹歌单选曲」，至少绑定一个文件夹歌单或勾选曲目。'; stEl.classList.add('err'); }
+      Utils.toast('请先选择文件夹歌单或勾选曲目', 'warn');
+      return;
+    }
+    let name = (document.getElementById('pref-model-name') || {}).value || '';
+    name = name.trim();
+    if (!name) name = (modelEdit.folders[0] && modelEdit.folders[0].name) || '口味模型';
+    modelSaveBusy = true;
+    const btn = document.getElementById('pref-model-confirm');
+    if (btn) btn.disabled = true;
+    if (stEl) { stEl.textContent = '正在保存曲目来源…'; stEl.classList.remove('err'); }
+    try {
+      let mid = modelEdit.id;
+      if (modelEdit.mode === 'edit' && mid) {
+        const old = findModelById(mid);
+        if (old && old.name !== name) {
+          const rr = await Api.prefModelRename(mid, name);
+          if (!rr || !rr.ok) throw new Error((rr && rr.error) || '改名失败');
+        }
+        const r = await Api.prefModelTracks(mid, manual, folders, modelEdit.excluded);
+        if (!r || !r.ok) throw new Error((r && r.error) || '保存选曲失败');
+      } else {
+        const r = await Api.prefModelCreate(name, 'sub', manual, folders, modelEdit.excluded);
+        if (!r || !r.ok) throw new Error((r && r.error) || '新建模型失败');
+        mid = Number(r.model && r.model.id);
+      }
+      closeModelEditor();
+      await refreshModels();
+      try { await refresh(); } catch (_) {}
+      Utils.toast('「' + name + '」开始训练，完成后自动参与打分');
+      await startModelTrain(mid);
+    } catch (e) {
+      if (stEl) { stEl.textContent = e.message || String(e); stEl.classList.add('err'); }
+      Utils.toast('保存失败: ' + (e.message || e), 'err');
+    } finally {
+      modelSaveBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /* ---------- 全屏独立文件夹歌单选曲页（不叠浮窗、不遮挡，返回键可退出） ---------- */
+  const ppk = {
+    folders: [], manual: [], excluded: [], tracksMap: new Map(), prevPaths: [],
+    dirPath: '', parentPath: '', includeSubdirs: false, tab: 'folders',
+    dirs: [], files: [], roots: [], preview: {total: 0, items: [], folderSongs: 0, manualCount: 0, excludedCount: 0},
+    seq: 0, previewSeq: 0, prevSet: new Set(), suggestedName: ''
+  };
+
+  function ensurePickerDom() {
+    let el = document.getElementById('pref-pick-screen');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'pref-pick-screen';
+    el.className = 'ppk-screen hidden';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-modal', 'true');
+    el.setAttribute('aria-label', '文件夹歌单选曲');
+    el.innerHTML =
+      '<div class="ppk-top">' +
+        '<button type="button" class="small ppk-back" id="ppk-cancel">✕ 取消</button>' +
+        '<div class="ppk-title-wrap"><b>给「<span id="ppk-model-name">口味模型</span>」选歌单</b>' +
+        '<span class="ppk-sub">勾选文件夹 = 全选并绑定，下次文件夹加曲自动同步</span></div>' +
+        '<button type="button" class="small primary ppk-done" id="ppk-done">完成选曲 (0)</button>' +
+      '</div>' +
+      '<div class="ppk-tabs" role="tablist">' +
+        '<button type="button" class="ppk-tab active" data-ppk-tab="folders" role="tab">📁 文件夹 / 曲目浏览</button>' +
+        '<button type="button" class="ppk-tab" data-ppk-tab="selected" role="tab">✓ 已选曲目 <b id="ppk-sel-tab-n">0</b></button>' +
+      '</div>' +
+      '<div id="ppk-browse-pane" class="ppk-pane">' +
+        '<div class="ppk-bar-row">' +
+          '<button type="button" class="small" id="ppk-up">‹ 上一级</button>' +
+          '<div class="ppk-crumb" id="ppk-crumb"></div>' +
+          '<label class="ppk-subdir-opt"><input type="checkbox" id="ppk-subdirs"> 含子文件夹</label>' +
+        '</div>' +
+        '<div class="ppk-roots" id="ppk-roots"></div>' +
+        '<div class="ppk-sel-bar">' +
+          '<button type="button" class="ppk-bind-cur" id="ppk-bind-cur">✓ 全选并绑定本文件夹歌单</button>' +
+          '<div class="ppk-sel-mini">' +
+            '<button type="button" class="small" id="ppk-all-page">全选本页歌曲</button>' +
+            '<button type="button" class="small" id="ppk-none-page">取消本页勾选</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="ppk-list" id="ppk-list">' +
+          '<div id="ppk-dirs" class="ppk-dirs"></div>' +
+          '<div id="ppk-files" class="ppk-files"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div id="ppk-selected-pane" class="ppk-pane hidden">' +
+        '<div class="ppk-sel-summary" id="ppk-sel-summary"></div>' +
+        '<div class="ppk-list" id="ppk-sel-list"></div>' +
+        '<div class="ppk-sel-foot">' +
+          '<button type="button" class="small" id="ppk-clear-all">清空全部选曲与绑定</button>' +
+          '<button type="button" class="small primary" id="ppk-done-2">完成选曲</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(el);
+
+    el.querySelectorAll('[data-ppk-tab]').forEach(b => b.addEventListener('click', () => {
+      ppk.tab = b.dataset.ppkTab || 'folders';
+      ppkRenderTabs();
+    }));
+    document.getElementById('ppk-cancel').addEventListener('click', () => closeFolderPicker(false));
+    document.getElementById('ppk-done').addEventListener('click', () => closeFolderPicker(true));
+    document.getElementById('ppk-done-2').addEventListener('click', () => closeFolderPicker(true));
+    document.getElementById('ppk-up').addEventListener('click', () => { if (ppk.parentPath) ppkLoadDir(ppk.parentPath); });
+    document.getElementById('ppk-subdirs').addEventListener('change', e => {
+      ppk.includeSubdirs = !!e.target.checked;
+      // 若当前所在文件夹已绑定，同步更新它的含子目录设置
+      ppk.folders.forEach(f => {
+        if (plain(f.path) === ppk.dirPath) f.includeSubdirs = ppk.includeSubdirs;
+      });
+      ppkRenderRoots();
+      ppkRenderBindCur();
+      ppkLoadDir(ppk.dirPath);
+      ppkRefreshPreview();
+    });
+    document.getElementById('ppk-bind-cur').addEventListener('click', () => {
+      if (!ppk.dirPath) return;
+      const idx = ppk.folders.findIndex(f => plain(f.path) === ppk.dirPath);
+      if (idx >= 0) {
+        ppk.folders.splice(idx, 1);
+        Utils.toast('已解绑本文件夹歌单');
+      } else {
+        bindFolderInto(ppk.dirPath, ppk.includeSubdirs);
+      }
+      ppkRenderDirList();
+      ppkRenderRoots();
+      ppkRenderBindCur();
+      ppkRefreshPreview();
+    });
+    document.getElementById('ppk-all-page').addEventListener('click', () => {
+      let n = 0;
+      ppk.files.forEach(f => {
+        const p = plain(f.path || '');
+        if (!p) return;
+        ppk.excluded = ppk.excluded.filter(x => x !== p);
+        if (ppk.manual.indexOf(p) < 0) { ppk.manual.push(p); n++; }
+        ppk.tracksMap.set(p, f.title || f.name || Utils.basename(p));
+      });
+      el.querySelectorAll('.ppk-file-check').forEach(c => { c.checked = true; });
+      Utils.toast('已勾选本页全部 ' + ppk.files.length + ' 首音频' + (n ? '' : '（之前已全部勾选）'));
+      ppkRefreshPreview();
+    });
+    document.getElementById('ppk-none-page').addEventListener('click', () => {
+      ppk.files.forEach(f => {
+        const p = plain(f.path || '');
+        if (!p) return;
+        ppk.manual = ppk.manual.filter(x => x !== p);
+        if (ppk.excluded.indexOf(p) < 0) ppk.excluded.push(p);
+      });
+      el.querySelectorAll('.ppk-file-check').forEach(c => { c.checked = false; });
+      Utils.toast('已取消本页全部勾选');
+      ppkRefreshPreview();
+    });
+    document.getElementById('ppk-clear-all').addEventListener('click', () => {
+      ppk.folders = [];
+      ppk.manual = [];
+      ppk.excluded = [];
+      ppkRefreshPreview().then(() => ppkRenderSelected());
+      ppkRenderBindCur();
+    });
+
+    // 文件夹勾选（事件委托在 change，兼容触屏 label 点击与无障碍）
+    el.addEventListener('change', e => {
+      const t = e.target;
+      if (!t || !t.matches) return;
+      const bd = t.getAttribute('data-ppk-bind-dir');
+      if (bd) {
+        const fp = plain(bd);
+        if (t.checked) bindFolderInto(fp, ppk.includeSubdirs);
+        else ppk.folders = ppk.folders.filter(f => plain(f.path) !== fp);
+        ppkRenderDirList();
+        ppkRenderBindCur();
+        ppkRefreshPreview();
+        return;
+      }
+      const ff = t.getAttribute('data-ppk-file');
+      if (ff) {
+        togglePpkFile(plain(ff), !!t.checked);
+        ppkRefreshPreview();
+      }
+    });
+    el.addEventListener('click', e => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const crumb = t.closest('[data-ppk-crumb]');
+      if (crumb) { ppkLoadDir(crumb.getAttribute('data-ppk-crumb') || ''); return; }
+      const rootB = t.closest('[data-ppk-root]');
+      if (rootB) { ppkLoadDir(rootB.getAttribute('data-ppk-root') || ''); return; }
+      const ent = t.closest('[data-ppk-enter]');
+      if (ent && !t.closest('label')) { ppkLoadDir(ent.getAttribute('data-ppk-enter') || ''); return; }
+      const rm = t.closest('[data-ppk-rm]');
+      if (rm) {
+        const rp = plain(rm.getAttribute('data-ppk-rm') || '');
+        ppk.manual = ppk.manual.filter(x => x !== rp);
+        if (ppk.excluded.indexOf(rp) < 0) ppk.excluded.push(rp);
+        ppkRefreshPreview().then(() => { ppkRenderSelected(); ppkSyncVisibleChecks(); });
+      }
+    });
+    return el;
+  }
+
+  function bindFolderInto(p, includeSubdirs) {
+    if (!p) return;
+    if (ppk.folders.some(f => plain(f.path) === p)) return;
+    const name = Utils.basename(p) || p;
+    ppk.folders.push({path: p, name, includeSubdirs: !!includeSubdirs});
+    // 用户明确勾选「全选该文件夹歌单」：清掉本文件夹下的旧排除记录，确保真全选
+    ppk.excluded = ppk.excluded.filter(x => !(x === p || x.indexOf(p + '/') === 0));
+    // 只在选曲草稿里生成建议名：点「完成选曲」才写入模型名输入框，取消时零副作用
+    if (!ppk.suggestedName) {
+      const nameIn = document.getElementById('pref-model-name');
+      if (!nameIn || !nameIn.value.trim()) {
+        const taken = ((modelsData && modelsData.models) || []).map(m => m.name);
+        let cand = name;
+        if (taken.indexOf(cand) >= 0) cand = name + '口味';
+        let n = 2;
+        const base = cand;
+        while (taken.indexOf(cand) >= 0 && n < 50) { cand = base + n; n++; }
+        ppk.suggestedName = cand.slice(0, 24);
+        const headName = document.getElementById('ppk-model-name');
+        if (headName) headName.textContent = ppk.suggestedName;
+      }
+    }
+  }
+
+  function togglePpkFile(p, checked) {
+    if (!p) return;
+    if (checked) {
+      ppk.excluded = ppk.excluded.filter(x => x !== p);
+      if (ppk.manual.indexOf(p) < 0) ppk.manual.push(p);
+      const f = ppk.files.find(x => plain(x.path || '') === p);
+      if (f) ppk.tracksMap.set(p, f.title || f.name || Utils.basename(p));
+    } else {
+      ppk.manual = ppk.manual.filter(x => x !== p);
+      if (ppk.excluded.indexOf(p) < 0) ppk.excluded.push(p);
+    }
+  }
+
+  function pickerIsOpen() {
+    const el = document.getElementById('pref-pick-screen');
+    return !!(el && !el.classList.contains('hidden'));
+  }
+
+  function openFolderPicker() {
+    ensurePickerDom();
+    ppk.folders = modelEdit.folders.map(f => ({path: plain(f.path), name: f.name, includeSubdirs: !!f.includeSubdirs}));
+    ppk.manual = modelEdit.manual.slice();
+    ppk.excluded = modelEdit.excluded.slice();
+    ppk.tracksMap = new Map(modelEdit.tracksMap);
+    ppk.includeSubdirs = ppk.folders.length ? !!ppk.folders[0].includeSubdirs : false;
+    ppk.tab = 'folders';
+    ppk.suggestedName = '';
+    const prevList = [];
+    (modelEdit.manual || []).forEach(p => prevList.push(p));
+    ppk.prevSet = new Set(prevList);
+    const nameIn = document.getElementById('pref-model-name');
+    document.getElementById('ppk-model-name').textContent = (nameIn && nameIn.value.trim()) || '新口味';
+    document.getElementById('ppk-subdirs').checked = ppk.includeSubdirs;
+    ppkRenderTabs();
+    document.getElementById('pref-pick-screen').classList.remove('hidden');
+    const startDir = ppk.folders.length ? plain(ppk.folders[0].path) : (plain(App.path || '') || '');
+    ppkLoadDir(startDir);
+    ppkRefreshPreview();
+  }
+
+  function closeFolderPicker(apply) {
+    const el = document.getElementById('pref-pick-screen');
+    if (!el || el.classList.contains('hidden')) return;
+    // 作废未完成的目录/预览响应，避免关闭后迟到响应污染下一次选曲
+    ppk.seq++;
+    ppk.previewSeq++;
+    if (apply) {
+      modelEdit.folders = ppk.folders.map(f => ({path: plain(f.path), name: f.name, includeSubdirs: !!f.includeSubdirs}));
+      modelEdit.manual = ppk.manual.slice();
+      modelEdit.excluded = ppk.excluded.slice();
+      modelEdit.tracksMap = new Map(ppk.tracksMap);
+      const nameIn = document.getElementById('pref-model-name');
+      if (nameIn && !nameIn.value.trim() && modelEdit.folders.length) {
+        nameIn.value = (ppk.suggestedName || modelEdit.folders[0].name || '口味模型').slice(0, 24);
+      }
+      renderEditorLists();
+      refreshEditorPreview();
+    }
+    el.classList.add('hidden');
+  }
+
+  function ppkRenderTabs() {
+    const el = document.getElementById('pref-pick-screen');
+    if (!el) return;
+    el.querySelectorAll('[data-ppk-tab]').forEach(b => b.classList.toggle('active', b.dataset.ppkTab === ppk.tab));
+    document.getElementById('ppk-browse-pane').classList.toggle('hidden', ppk.tab !== 'folders');
+    document.getElementById('ppk-selected-pane').classList.toggle('hidden', ppk.tab !== 'selected');
+    if (ppk.tab === 'selected') ppkRenderSelected();
+  }
+
+  function ppkRenderCrumb() {
+    const box = document.getElementById('ppk-crumb');
+    if (!box) return;
+    const cur = ppk.dirPath || '/';
+    const parts = cur.split('/').filter(Boolean);
+    let html = '<button type="button" class="ppk-crumb-btn" data-ppk-crumb="/">/</button>';
+    let acc = '';
+    parts.forEach(seg => {
+      acc += '/' + seg;
+      html += '<button type="button" class="ppk-crumb-btn" data-ppk-crumb="' + esc(acc) + '">' + esc(seg) + '</button>';
+    });
+    box.innerHTML = html;
+    box.scrollLeft = box.scrollWidth;
+    const up = document.getElementById('ppk-up');
+    if (up) up.disabled = !ppk.parentPath || ppk.parentPath === ppk.dirPath;
+  }
+
+  function ppkRenderRoots() {
+    const box = document.getElementById('ppk-roots');
+    if (!box) return;
+    box.innerHTML = (ppk.roots || []).map(r => {
+      const rp = plain(r.path);
+      const on = ppk.dirPath === rp || ppk.dirPath.indexOf(rp + '/') === 0;
+      return '<button type="button" class="ppk-root-chip' + (on ? ' on' : '') + '" data-ppk-root="' + esc(rp) + '">🏠 ' + esc(r.name) + '</button>';
+    }).join('');
+  }
+
+  function ppkRenderBindCur() {
+    const b = document.getElementById('ppk-bind-cur');
+    if (!b) return;
+    const bound = ppk.folders.some(f => plain(f.path) === ppk.dirPath);
+    b.classList.toggle('bound', bound);
+    b.textContent = bound
+      ? '✓ 本文件夹歌单已绑定（点按取消绑定）'
+      : '✓ 全选并绑定本文件夹歌单' + (ppk.includeSubdirs ? '（含子文件夹）' : '');
+  }
+
+  function ppkRenderDirList() {
+    const box = document.getElementById('ppk-dirs');
+    if (!box) return;
+    const boundPaths = new Set(ppk.folders.map(f => plain(f.path)));
+    let html = '<div class="ppk-sec-h"><b>子文件夹歌单</b><span>勾选左边方框 = 全选并绑定 · ' + ppk.dirs.length + ' 个</span></div>';
+    if (!ppk.dirs.length) {
+      html += '<div class="ppk-empty">本层没有子文件夹</div>';
+    } else {
+      html += ppk.dirs.map(d => {
+        const dp = plain(d.path || '');
+        const bound = boundPaths.has(dp);
+        return '<div class="ppk-dir-row' + (bound ? ' bound' : '') + '" data-dir-path="' + esc(dp) + '">' +
+          '<label class="ppk-dir-check-wrap" title="勾选全选并绑定此文件夹歌单">' +
+            '<input type="checkbox" class="ppk-dir-check" data-ppk-bind-dir="' + esc(dp) + '"' + (bound ? ' checked' : '') + '>' +
+            '<span>' + (bound ? '已绑' : '全选') + '</span></label>' +
+          '<div class="ppk-dir-main" data-ppk-enter="' + esc(dp) + '" role="button" tabindex="0">' +
+            '<b>📁 ' + esc(d.name) + '</b><small>' + (Number(d.audioCount || 0) + ' 首音频') + (bound ? ' · 已加入训练集' : '') + '</small></div>' +
+          '<button type="button" class="small ppk-enter-btn" data-ppk-enter="' + esc(dp) + '">进入 ›</button>' +
+          '</div>';
+      }).join('');
+    }
+    box.innerHTML = html;
+  }
+
+  function ppkRenderFileList() {
+    const box = document.getElementById('ppk-files');
+    if (!box) return;
+    let html = '<div class="ppk-sec-h"><b>本层音频文件</b><span>可单首勾选或取消 · ' + ppk.files.length + ' 首</span></div>';
+    if (!ppk.files.length) html += '<div class="ppk-empty">本层没有音频文件（可在上方勾选子文件夹歌单）</div>';
+    box.innerHTML = html + '<div class="ppk-file-list" id="ppk-file-rows"></div>';
+    ppkSyncVisibleChecks(true);
+  }
+
+  function ppkSyncVisibleChecks(rebuild) {
+    const wrap = document.getElementById('ppk-file-rows');
+    if (!wrap) return;
+    const sel = new Set();
+    (ppk.preview.items || []).forEach(it => sel.add(plain(it.path || '')));
+    const excl = new Set(ppk.excluded);
+    const folderSongSet = new Set();
+    // 判断某文件是否已在绑定文件夹内：避免仅凭 manual 判断选中状态
+    if (rebuild) {
+      wrap.innerHTML = ppk.files.map(f => {
+        const fp = plain(f.path || '');
+        const chk = !excl.has(fp) && (ppk.manual.indexOf(fp) >= 0 || sel.has(fp) ||
+          ppk.folders.some(fl => fp.indexOf(plain(fl.path) + '/') === 0 && (fl.includeSubdirs || fp.lastIndexOf('/') === plain(fl.path).length)));
+        return '<label class="ppk-file-row' + (chk ? ' on' : '') + '">' +
+          '<input type="checkbox" class="ppk-file-check" data-ppk-file="' + esc(fp) + '"' + (chk ? ' checked' : '') + '>' +
+          '<span class="ppk-file-name">' + esc(f.name || Utils.basename(fp)) + '</span></label>';
+      }).join('');
+    } else {
+      wrap.querySelectorAll('.ppk-file-check').forEach(c => {
+        const fp = plain(c.getAttribute('data-ppk-file') || '');
+        const chk = !excl.has(fp) && (ppk.manual.indexOf(fp) >= 0 || sel.has(fp) ||
+          ppk.folders.some(fl => fp.indexOf(plain(fl.path) + '/') === 0 && (fl.includeSubdirs || fp.lastIndexOf('/') === plain(fl.path).length)));
+        c.checked = chk;
+        const row = c.closest('.ppk-file-row');
+        if (row) row.classList.toggle('on', chk);
+      });
+    }
+  }
+
+  function ppkRenderSelected() {
+    const sum = document.getElementById('ppk-sel-summary');
+    const list = document.getElementById('ppk-sel-list');
+    const p = ppk.preview || {};
+    if (sum) sum.textContent = '合计 ' + (p.total || 0) + ' 首：来自文件夹歌单 ' + (p.folderSongs || 0) +
+      ' 首 + 手动补充 ' + (p.manualCount || 0) + ' 首；手动排除 ' + (p.excludedCount || 0) + ' 首（重训时自动跳过）。';
+    if (!list) return;
+    const items = p.items || [];
+    if (!items.length) {
+      list.innerHTML = '<div class="ppk-empty">还没有选中曲目：回到「文件夹 / 曲目浏览」，勾选文件夹歌单或音频即可。</div>';
+      return;
+    }
+    list.innerHTML = items.map(it => {
+      const fp = plain(it.path || '');
+      return '<div class="ppk-sel-row"><div class="ppk-sel-main"><b>' + esc(it.name || Utils.basename(fp)) + '</b>' +
+        '<small>' + (it.fromFolder ? ('来自歌单：' + esc(it.fromFolder)) : '手动勾选') + '</small></div>' +
+        '<button type="button" class="small" data-ppk-rm="' + esc(fp) + '">移除</button></div>';
+    }).join('');
+  }
+
+  async function ppkLoadDir(path) {
+    const seq = ++ppk.seq;
+    try {
+      const r = await Api.prefPickFolders(path || '', ppk.includeSubdirs);
+      if (seq !== ppk.seq || !r || !r.ok) return;
+      ppk.dirPath = plain(r.path || '');
+      ppk.parentPath = plain(r.parent || '');
+      ppk.dirs = r.dirs || [];
+      ppk.files = r.files || [];
+      ppk.roots = r.roots || [];
+      ppkRenderCrumb();
+      ppkRenderRoots();
+      ppkRenderBindCur();
+      ppkRenderDirList();
+      ppkRenderFileList();
+    } catch (e) {
+      if (seq === ppk.seq) Utils.toast('读取目录失败：' + (e.message || e), 'err');
+    }
+  }
+
+  async function ppkRefreshPreview() {
+    const seq = ++ppk.previewSeq;
+    try {
+      const r = await Api.prefPickPreview(ppk.folders.map(f => ({path: f.path, includeSubdirs: !!f.includeSubdirs})),
+        ppk.manual, ppk.excluded, null);
+      if (seq !== ppk.previewSeq || !r || !r.ok) return;
+      ppk.preview = r;
+      (r.items || []).forEach(it => {
+        const p = plain(it.path || '');
+        if (p) ppk.tracksMap.set(p, it.title || it.name || Utils.basename(p));
+      });
+      const tot = Number(r.total || 0);
+      const done = document.getElementById('ppk-done');
+      if (done) done.textContent = '完成选曲 (' + tot + ')';
+      const tabN = document.getElementById('ppk-sel-tab-n');
+      if (tabN) tabN.textContent = String(tot);
+      ppkSyncVisibleChecks(false);
+      if (ppk.tab === 'selected') ppkRenderSelected();
+      return r;
+    } catch (_) { return null; }
+  }
+
+  /* ---------- 训练 / 参与打分开关 / 改名 / 删除 ---------- */
   async function startModelTrain(id) {
     try {
       const r = await Api.prefModelTrain(Number(id));
@@ -782,19 +1272,9 @@ const PrefUI = (() => {
           try { await refresh(); } catch (_) {}
           try { if (bprefActive) bprefLoad(); } catch (_) {}
           if (t.phase === 'done') {
-            const autoIds = _autoPubSet();
-            const tid = Number(t.modelId || 0);
-            if (tid && autoIds.has(tid)) {
-              autoIds.delete(tid);
-              _saveAutoPub(autoIds);
-              await publishModel(tid, true);
-            } else {
-              Utils.toast(t.message || '模型训练完成');
-            }
-          } else {
-            const tid = Number(t.modelId || 0);
-            if (tid) { const s = _autoPubSet(); s.delete(tid); _saveAutoPub(s); }
-            if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
+            Utils.toast(t.message || '训练完成，已自动参与打分');
+          } else if (t.phase === 'error' && t.error) {
+            Utils.toast('训练失败: ' + t.error, 'err');
           }
         }
       } catch (e) {
@@ -805,27 +1285,17 @@ const PrefUI = (() => {
   }
 
   async function publishModel(id, forceWant) {
-    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
+    const m = findModelById(id);
     const want = typeof forceWant === 'boolean' ? forceWant : !(m && m.status === 'published');
     if (want && m && !m.hasWeights) {
-      if (m.kind === 'sub' && !(m.trainTracks || []).length) {
-        Utils.toast('「' + modelDisplayName(m) + '」还没有训练曲目：请先点「选曲」勾选曲目并保存训练。', 'err');
-        return;
-      }
-      const s = _autoPubSet();
-      s.add(Number(id));
-      _saveAutoPub(s);
-      Utils.toast('「' + modelDisplayName(m) + '」尚未训练：先开始训练，完成后自动发布并参与打分');
-      const started = await startModelTrain(id);
-      if (!started) {
-        const s2 = _autoPubSet(); s2.delete(Number(id)); _saveAutoPub(s2);
-      }
+      Utils.toast('「' + modelDisplayName(m) + '」尚未训练：先开始训练，完成后自动参与打分');
+      await startModelTrain(id);
       return;
     }
     try {
       const r = await Api.prefModelPublish(id, want);
       if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
-      Utils.toast(want ? '已发布，开始参与打分投票' : '已取消发布，不再参与打分投票');
+      Utils.toast(want ? '已开启打分：「' + modelDisplayName(m) + '」参与投票' : '已暂停打分：「' + modelDisplayName(m) + '」不再参与投票');
       await refreshModels();
       try { if (bprefActive) bprefLoad(); } catch (_) {}
     } catch (e) {
@@ -833,28 +1303,61 @@ const PrefUI = (() => {
     }
   }
 
-  async function renameModel(id) {
-    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
-    const name = prompt('新的模型名称：', modelDisplayName(m));
-    if (!name || !String(name).trim()) return;
-    try {
-      const r = await Api.prefModelRename(id, String(name).trim());
-      if (!r || !r.ok) throw new Error((r && r.error) || '改名失败');
-      Utils.toast('已改名');
-      await refreshModels();
-      try { if (bprefActive) bprefLoad(); } catch (_) {}
-    } catch (e) {
-      Utils.toast('改名失败: ' + (e.message || e), 'err');
-    }
+  function ensureRenameDom() {
+    let ov = document.getElementById('pref-rename-overlay');
+    if (ov) return ov;
+    ov = document.createElement('div');
+    ov.id = 'pref-rename-overlay';
+    ov.className = 'pref-overlay pref-rename-overlay hidden';
+    ov.setAttribute('role', 'dialog');
+    ov.setAttribute('aria-modal', 'true');
+    ov.innerHTML = '<div class="pref-sheet pref-rename-sheet">' +
+      '<div class="pref-sheet-head"><b>模型改名</b><button type="button" class="small" id="pref-rename-x">✕</button></div>' +
+      '<div class="pref-model-body"><div class="pref-model-name-row">' +
+      '<input type="text" id="pref-rename-input" maxlength="24" placeholder="输入新的模型名称"></div>' +
+      '<div class="pref-model-merge-sum">按命名可在上方搜索筛选模型，方便找回后重复训练。</div></div>' +
+      '<div class="pref-sheet-actions"><button type="button" class="small" id="pref-rename-cancel">取消</button>' +
+      '<button type="button" class="small primary" id="pref-rename-ok">保存名称</button></div></div>';
+    document.body.appendChild(ov);
+    return ov;
+  }
+
+  function openRenameDialog(id) {
+    const m = findModelById(id);
+    if (!m) return;
+    const ov = ensureRenameDom();
+    const input = document.getElementById('pref-rename-input');
+    input.value = modelDisplayName(m);
+    ov.classList.remove('hidden');
+    const close = () => ov.classList.add('hidden');
+    document.getElementById('pref-rename-x').onclick = close;
+    document.getElementById('pref-rename-cancel').onclick = close;
+    const ok = async () => {
+      const nm = String(input.value || '').trim();
+      if (!nm) { Utils.toast('名称不能为空', 'warn'); return; }
+      try {
+        const r = await Api.prefModelRename(id, nm);
+        if (!r || !r.ok) throw new Error((r && r.error) || '改名失败');
+        close();
+        Utils.toast('已改名为「' + nm + '」');
+        await refreshModels();
+        try { if (bprefActive) bprefLoad(); } catch (_) {}
+      } catch (e) {
+        Utils.toast('改名失败: ' + (e.message || e), 'err');
+      }
+    };
+    document.getElementById('pref-rename-ok').onclick = ok;
+    input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ok(); } };
+    setTimeout(() => { try { input.focus(); input.select(); } catch (_) {} }, 30);
   }
 
   async function deleteModel(id) {
-    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
-    if (!confirm('删除模型「' + modelDisplayName(m) + '」？删除后不再参与打分投票。')) return;
+    const m = findModelById(id);
+    if (!m || m.kind !== 'sub') { Utils.toast('主模型全局唯一，不能删除（可点「重新训练」更新）', 'warn'); return; }
     try {
       const r = await Api.prefModelDelete(id);
       if (!r || !r.ok) throw new Error((r && r.error) || '删除失败');
-      Utils.toast('已删除模型');
+      Utils.toast('已删除子模型「' + modelDisplayName(m) + '」');
       await refreshModels();
       try { if (bprefActive) bprefLoad(); } catch (_) {}
     } catch (e) {
@@ -885,49 +1388,121 @@ const PrefUI = (() => {
       const act = b.dataset.modelAct;
       if (act === 'train') startModelTrain(id);
       else if (act === 'publish') publishModel(id);
-      else if (act === 'rename') renameModel(id);
-      else if (act === 'del') deleteModel(id);
-      else if (act === 'tracks') {
-        const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === id);
-        openModelEditor('edit', m);
+      else if (act === 'rename') openRenameDialog(id);
+      else if (act === 'del') {
+        const now = Date.now();
+        if (pendingDelConfirm.id === id && pendingDelConfirm.until > now) {
+          pendingDelConfirm = {id: 0, until: 0};
+          deleteModel(id);
+          return;
+        }
+        pendingDelConfirm = {id: id, until: now + 3000};
+        renderModels();
+        setTimeout(() => {
+          if (pendingDelConfirm.id === id && pendingDelConfirm.until <= Date.now()) {
+            pendingDelConfirm = {id: 0, until: 0};
+            try { renderModels(); } catch (_) {}
+          }
+        }, 3050);
+      } else if (act === 'sync') {
+        (async () => {
+          try {
+            const r = await Api.prefModelSync(id);
+            if (!r || !r.ok) throw new Error((r && r.error) || '同步失败');
+            await refreshModels();
+            if (Number(r.added || 0) > 0 || Number(r.removed || 0) > 0) {
+              Utils.toast('歌单有变化（新增 ' + (r.added || 0) + ' 首），开始同步训练…');
+              startModelTrain(id);
+            } else {
+              Utils.toast('文件夹暂无新增曲目（当前共 ' + (r.total || 0) + ' 首），如需更新模型请点「重新训练」');
+            }
+          } catch (err) {
+            Utils.toast('同步失败: ' + (err.message || err), 'err');
+          }
+        })();
+      } else if (act === 'tracks') {
+        openModelEditor('edit', findModelById(id));
       }
     });
+
     const ov = document.getElementById('pref-model-overlay');
     if (ov) {
       const close = document.getElementById('pref-model-close');
       if (close) close.addEventListener('click', closeModelEditor);
+      const cancel = document.getElementById('pref-model-cancel');
+      if (cancel) cancel.addEventListener('click', closeModelEditor);
       const confirmBtn = document.getElementById('pref-model-confirm');
       if (confirmBtn) confirmBtn.addEventListener('click', saveModelEditor);
-      const kindEl = document.getElementById('pref-model-kind');
-      if (kindEl) kindEl.addEventListener('change', e => {
-        modelEdit.kind = e.target.value === 'sub' ? 'sub' : 'main';
-        kindEl.querySelectorAll('.pref-model-kind-opt').forEach(l => {
-          l.classList.toggle('on', l.querySelector('input').value === modelEdit.kind);
-        });
-        renderModelPool();
-        // 选中子模型训练：自动拉起曲库进入待勾选状态
-        if (modelEdit.kind === 'sub') startLibPick();
+      const browse = document.getElementById('pref-model-browse-pick');
+      if (browse) browse.addEventListener('click', openFolderPicker);
+      const syncNow = document.getElementById('pref-model-sync-now');
+      if (syncNow) syncNow.addEventListener('click', syncEditorFoldersNow);
+      const fbox = document.getElementById('pref-model-folders');
+      if (fbox) fbox.addEventListener('click', e => {
+        const b = e.target.closest ? e.target.closest('[data-unbind-folder]') : null;
+        if (!b) return;
+        const p = plain(b.getAttribute('data-unbind-folder') || '');
+        modelEdit.folders = modelEdit.folders.filter(f => plain(f.path) !== p);
+        renderEditorLists();
+        refreshEditorPreview();
       });
-      const pool = document.getElementById('pref-model-pool');
-      if (pool) pool.addEventListener('change', e => {
-        const fp = e.target.getAttribute('data-fp');
-        if (!fp) return;
-        if (e.target.checked) modelEdit.fps.add(fp);
-        else modelEdit.fps.delete(fp);
-        updatePoolCount();
-      });
-      const gopick = document.getElementById('pref-model-gopick');
-      if (gopick) gopick.addEventListener('click', startLibPick);
-      const imp = document.getElementById('pref-model-import');
-      if (imp) imp.addEventListener('click', importLibPick);
-      const picked = document.getElementById('pref-model-picked');
-      if (picked) picked.addEventListener('click', e => {
-        const del = e.target.closest('[data-pick-path]');
-        if (!del) return;
-        modelEdit.tracks.delete(del.dataset.pickPath);
-        renderPicked();
+      const mbox = document.getElementById('pref-model-picked');
+      if (mbox) mbox.addEventListener('click', e => {
+        const b = e.target.closest ? e.target.closest('[data-manual-del]') : null;
+        if (!b) return;
+        const p = plain(b.getAttribute('data-manual-del') || '');
+        modelEdit.manual = modelEdit.manual.filter(x => x !== p);
+        renderEditorLists();
+        refreshEditorPreview();
       });
     }
+
+    // 系统返回 / 键盘 Escape 依次关闭最上层浮层（均注册为 NavHub 组件层，按 z-index 排序压过曲库/播放浮窗）
+    ensurePickerDom();
+    ensureRenameDom();
+    ensureVotePop();
+    if (typeof NavHub !== 'undefined' && NavHub && typeof NavHub.register === 'function') {
+      try {
+        NavHub.register({
+          name: 'pref-pick-screen', el: document.getElementById('pref-pick-screen'),
+          title: '歌单选曲', priority: 900,
+          canBack: () => true, back: () => closeFolderPicker(false),
+          exit: () => closeFolderPicker(false), exitLabel: '关闭选曲页', label: '返回模型设置'
+        });
+        NavHub.register({
+          name: 'pref-rename-overlay', el: document.getElementById('pref-rename-overlay'),
+          title: '模型改名', priority: 910,
+          canBack: () => true,
+          back: () => document.getElementById('pref-rename-overlay').classList.add('hidden'),
+          exit: () => document.getElementById('pref-rename-overlay').classList.add('hidden'),
+          exitLabel: '取消改名'
+        });
+        NavHub.register({
+          name: 'pref-vote-pop', el: document.getElementById('pref-vote-pop'),
+          title: '投票明细', priority: 920,
+          canBack: () => true, back: () => closeVotePop(),
+          exit: () => closeVotePop(), exitLabel: '关闭投票明细'
+        });
+        if (ov) {
+          NavHub.register({
+            name: 'pref-model-overlay', el: ov,
+            title: '模型设置', priority: 880,
+            canBack: () => true, back: () => closeModelEditor(),
+            exit: () => closeModelEditor(), exitLabel: '关闭模型设置', label: '关闭模型设置'
+          });
+        }
+      } catch (_) {}
+    }
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      if (pickerIsOpen()) { closeFolderPicker(false); return; }
+      const rn = document.getElementById('pref-rename-overlay');
+      if (rn && !rn.classList.contains('hidden')) { rn.classList.add('hidden'); return; }
+      const vp = document.getElementById('pref-vote-pop');
+      if (vp && !vp.classList.contains('hidden')) { closeVotePop(); return; }
+      if (ov && !ov.classList.contains('hidden')) closeModelEditor();
+    });
+    ensurePickerDom();
   }
 
   /* ---------- 文件管理内嵌结果行 ---------- */
@@ -966,7 +1541,7 @@ const PrefUI = (() => {
     if (fmt) side.push(fmt.toUpperCase());
     const tags = isPending ? [] : rowTags(t);
     const icon = t.hasCover
-      ? '<span class="lib-row-ico thumb"><img class="lib-thumb" data-thumb="' +
+      ? '<span class="lib-row-ico thumb"><span class="lib-ico-fb">♪</span><img class="lib-thumb" data-thumb="' +
         esc(Api.thumbUrl(p, 48)) + '" alt="" onerror="ThumbMgr.onError(this)"></span>'
       : '<span class="lib-row-ico">' + (isPending ? '…' : (bucket === 'liked' ? '♪' : (bucket === 'disliked' ? '×' : '·'))) + '</span>';
     const tagsHtml = tags.length
@@ -988,12 +1563,17 @@ const PrefUI = (() => {
     if (!isPending && vd && vd.length) {
       const lv = Number(t.likedVotes || 0);
       const dv = Number(t.dislikedVotes || 0);
+      const pills = [];
+      if (lv > 0) pills.push('<span class="pv-num pv-l"><i>👍</i><b>' + lv + '</b></span>');
+      if (dv > 0) pills.push('<span class="pv-num pv-d"><i>👎</i><b>' + dv + '</b></span>');
+      if (!pills.length) pills.push('<span class="pv-num pv-none"><i>—</i></span>');
       voteHtml = '<span class="pref-vote-chip pv-' + (bucket || 'uncertain') + '" data-vote-path="' + esc(p) +
         '" title="点击查看每个模型的投票明细" role="button" aria-label="查看模型投票明细">' +
-        '<span class="pv-num pv-l"><i>👍</i><b>' + lv + '</b></span>' +
-        '<span class="pv-num pv-d"><i>👎</i><b>' + dv + '</b></span>' +
-        '</span>';
+        pills.join('') + '</span>';
       voteRowMap.set(p, {title: title, artist: artist, detail: vd,
+                         likedVotes: lv, dislikedVotes: dv,
+                         modelCount: vd.length});
+      voteRowMap.set(plain(p), {title: title, artist: artist, detail: vd,
                          likedVotes: lv, dislikedVotes: dv,
                          modelCount: vd.length});
     }
@@ -1001,9 +1581,9 @@ const PrefUI = (() => {
       ? '<span class="pref-row-side">' + voteHtml + rateHtml + '</span>'
       : '';
     const metaAll = metaParts.concat(['<span class="pref-meta-score">' + esc(side.join(' · ')) + '</span>']);
-    return '<div class="lib-row pref-result-row pv-bucket-' + (bucket || 'uncertain') + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
+    return '<div class="lib-row pref-result-row pv-bucket-' + (bucket || 'uncertain') + (bucket === 'disliked' ? ' pref-result-dislike' : '') +
       (isPending ? ' pref-row-pending' : '') +
-      '" data-path="' + esc(p) + '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
+      '" data-bucket="' + (bucket || 'uncertain') + '" data-path="' + esc(p) + '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
       icon +
       '<span class="lib-row-main"><span class="lib-row-title">' + esc(title) + '</span>' +
       '<span class="lib-row-meta pref-inline-meta">' + metaAll.join('<i class="pm-sep">·</i>') + '</span>' +
@@ -1026,18 +1606,30 @@ const PrefUI = (() => {
     try { if (typeof Player !== 'undefined' && Player.paintRows) Player.paintRows(); } catch (_) {}
   }
 
-  /* ---------- 投票明细浮窗 ---------- */
+  /* ---------- 投票明细浮窗（纯大拇指图标 + 模型归属，点开即看是谁投的） ---------- */
   function modelName(v) {
     return (v && v.name) ? v.name : ((v && v.kind === 'sub') ? '子模型' : '主模型');
   }
 
-  function voteNames(list) {
-    return (list || []).map(v => {
-      const sc = v.vote === 'liked' ? ('匹配 ' + Math.round(Number(v.likeScore) || 0))
-               : (v.vote === 'disliked' ? ('排斥 ' + Math.round(Number(v.dislikeScore) || 0)) : '未达判定阈值');
-      return '<span class="pref-vote-model"><b>' + esc(modelName(v)) + '</b>' +
-        '<i>' + esc(v.kind === 'sub' ? '子模型' : '主模型') + '</i><em>' + esc(sc) + '</em></span>';
-    }).join('') || '<span class="pref-vote-none">无</span>';
+  function voteNames(list, iconCls) {
+    const arr = (list || []).slice().sort((a, b) => {
+      const am = (a.kind || 'main') === 'sub' ? 1 : 0, bm = (b.kind || 'main') === 'sub' ? 1 : 0;
+      if (am !== bm) return am - bm;
+      return (Number(b.likeScore || 0)) - (Number(a.likeScore || 0));
+    });
+    return arr.map(v => {
+      const icon = v.vote === 'liked' ? '👍' : (v.vote === 'disliked' ? '👎' : '—');
+      const sc = v.vote === 'liked' ? ('匹配 ' + Math.round(Number(v.likeScore) || 0) + '%')
+               : (v.vote === 'disliked' ? ('排斥 ' + Math.round(Number(v.dislikeScore) || 0) + '%') : '未达阈值');
+      const nm = modelName(v);
+      const isSub = (v.kind || 'main') === 'sub';
+      const tagHtml = isSub
+        ? (!/子模型|口味/.test(nm) ? '<i class="k-sub">子模型</i>' : '')
+        : (nm !== '主模型' ? '<i class="k-main">主模型</i>' : '');
+      return '<span class="pref-vote-model">' +
+        '<b>' + esc(nm) + '</b>' + tagHtml +
+        '<em class="' + (iconCls || '') + '">' + icon + ' <small>' + esc(sc) + '</small></em></span>';
+    }).join('') || '<span class="pref-vote-none">无模型投这一票</span>';
   }
 
   function ensureVotePop() {
@@ -1046,18 +1638,19 @@ const PrefUI = (() => {
     pop.id = 'pref-vote-pop';
     pop.className = 'pref-vote-pop hidden';
     pop.innerHTML =
-      '<div class="pref-vote-pop-head"><b>投票明细</b>' +
+      '<div class="pref-vote-pop-head"><b>模型投票明细</b>' +
       '<button type="button" class="pref-vote-pop-x" aria-label="关闭">×</button></div>' +
       '<div class="pref-vote-pop-title"></div>' +
       '<div class="pref-vote-pop-sec">' +
-      '<div class="pref-vote-pop-cap like"><b>👍</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-cap like"><b>👍</b><span class="pref-vote-pop-n"></span><span class="pref-vote-cap-sub">票</span></div>' +
       '<div class="pref-vote-pop-names"></div></div>' +
       '<div class="pref-vote-pop-sec">' +
-      '<div class="pref-vote-pop-cap dislike"><b>👎</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-cap dislike"><b>👎</b><span class="pref-vote-pop-n"></span><span class="pref-vote-cap-sub">票</span></div>' +
       '<div class="pref-vote-pop-names"></div></div>' +
       '<div class="pref-vote-pop-sec">' +
-      '<div class="pref-vote-pop-cap abstain"><b>弃权</b><span class="pref-vote-pop-n"></span></div>' +
-      '<div class="pref-vote-pop-names"></div></div>';
+      '<div class="pref-vote-pop-cap abstain"><b>—</b><span class="pref-vote-pop-n"></span><span class="pref-vote-cap-sub">票</span></div>' +
+      '<div class="pref-vote-pop-names"></div></div>' +
+      '<div class="pref-vote-pop-legend">👍 风格/整体推荐票 · 👎 主模型差评票 · — 未达阈值/弃权</div>';
     document.body.appendChild(pop);
   }
 
@@ -1069,28 +1662,29 @@ const PrefUI = (() => {
   function openVotePop(chip, ev) {
     ensureVotePop();
     const pop = document.getElementById('pref-vote-pop');
-    const p = chip.getAttribute('data-vote-path') || '';
-    const row = voteRowMap.get(p) || {title: '', detail: null, likedVotes: 0, dislikedVotes: 0, modelCount: 1};
+    const p = chip.getAttribute('data-vote-path') ||
+      chip.getAttribute('data-pref-badge-path') ||
+      chip.getAttribute('data-vote-badge-path') || '';
+    const row = voteRowMap.get(p) || voteRowMap.get(plain(p)) || {title: Utils.basename(plain(p)), detail: null, likedVotes: 0, dislikedVotes: 0, modelCount: 0};
     const detail = Array.isArray(row.detail) && row.detail.length ? row.detail : null;
     const liked = detail ? detail.filter(v => v.vote === 'liked') : [];
     const disliked = detail ? detail.filter(v => v.vote === 'disliked') : [];
     const abstain = detail ? detail.filter(v => v.vote !== 'liked' && v.vote !== 'disliked') : [];
-    const tot = detail ? detail.length : (Number(row.modelCount) || 1);
     pop.querySelector('.pref-vote-pop-title').textContent =
-      (row.title || '这首曲目') + (row.artist ? ' · ' + row.artist : '') +
-      (detail ? '' : '（旧结果，无逐模型明细）');
+      (row.title || '这首曲目') + (row.artist ? ' · ' + row.artist : '');
     const secs = pop.querySelectorAll('.pref-vote-pop-sec');
     const set = (i, count, names) => {
       secs[i].querySelector('.pref-vote-pop-n').textContent = String(count);
       secs[i].querySelector('.pref-vote-pop-names').innerHTML = names;
-      secs[i].style.display = (count > 0 || detail === null) ? '' : 'none';
+      secs[i].style.display = count > 0 ? '' : 'none';
     };
-    set(0, detail ? liked.length : row.likedVotes,
-       detail ? voteNames(liked) : '<span class="pref-vote-none">—</span>');
-    set(1, detail ? disliked.length : row.dislikedVotes,
-       detail ? voteNames(disliked) : '<span class="pref-vote-none">—</span>');
-    set(2, detail ? abstain.length : (tot - Number(row.likedVotes || 0) - Number(row.dislikedVotes || 0)),
-       detail ? voteNames(abstain) : '<span class="pref-vote-none">—</span>');
+    set(0, detail ? liked.length : Number(row.likedVotes || 0),
+        detail ? voteNames(liked, 'vc-like') : '<span class="pref-vote-none">—</span>');
+    set(1, detail ? disliked.length : Number(row.dislikedVotes || 0),
+        detail ? voteNames(disliked, 'vc-dislike') : '<span class="pref-vote-none">—</span>');
+    set(2, detail ? abstain.length : 0,
+        detail ? voteNames(abstain, 'vc-abstain') : '<span class="pref-vote-none">—</span>');
+
     pop.classList.remove('hidden');
     const pad = 10;
     const r = chip.getBoundingClientRect();
@@ -1099,42 +1693,56 @@ const PrefUI = (() => {
     pop.style.visibility = 'hidden';
     const w = pop.offsetWidth || 300;
     const h = pop.offsetHeight || 220;
-    let x, y;
-    if (ev && ev.clientX) {
-      x = ev.clientX + pad;
-      y = ev.clientY + pad;
-      if (x + w > window.innerWidth - pad) x = Math.max(pad, ev.clientX - w - pad);
-    } else {
-      // 键盘回车 / 程序触发（无鼠标坐标）时贴着芯片展示
-      x = r.right + 8;
-      y = r.top - 6;
-      if (x + w > window.innerWidth - pad) x = r.left - w - 8;
+    let x = r.left, y = r.bottom + 8;
+    if (ev && ev.clientX && (ev.type === 'click' || ev.clientY)) {
+      x = ev.clientX - 20;
+      y = ev.clientY + 12;
     }
-    if (x + w > window.innerWidth - pad) x = Math.max(pad, window.innerWidth - pad - w);
-    x = Math.max(pad, x);
-    if (y + h > window.innerHeight - pad) y = Math.max(pad, (ev && ev.clientY ? ev.clientY : r.bottom) - h - pad);
-    y = Math.max(pad, y);
-    pop.style.left = x + 'px';
-    pop.style.top = y + 'px';
+    if (x + w > window.innerWidth - pad) x = window.innerWidth - pad - w;
+    if (x < pad) x = pad;
+    if (y + h > window.innerHeight - pad) y = (r.top - h - 8 >= pad) ? (r.top - h - 8) : Math.max(pad, window.innerHeight - pad - h);
+    if (y < pad) y = pad;
+    pop.style.left = Math.round(x) + 'px';
+    pop.style.top = Math.round(y) + 'px';
     pop.style.visibility = '';
   }
 
   function bindVotePop() {
+    // 捕获阶段拦截投票芯片与第一列分析徽标，防止点票数时误触发行播放/切目录
     document.addEventListener('click', e => {
       const t = e.target;
-      const chip = t && t.closest ? t.closest('.pref-vote-chip') : null;
-      if (chip) { e.preventDefault(); e.stopPropagation(); openVotePop(chip, e); return; }
-      const rate = t && t.closest ? t.closest('.pref-row-rate button') : null;
+      if (!t || !t.closest) return;
+      const chip = t.closest('.pref-vote-chip');
+      if (chip) {
+        e.preventDefault();
+        e.stopPropagation();
+        openVotePop(chip, e);
+        return;
+      }
+      const badge = t.closest('.pref-row-badge[data-vote-badge="1"]');
+      if (badge) {
+        e.preventDefault();
+        e.stopPropagation();
+        openVotePop(badge, e);
+      }
+    }, true);
+
+    document.addEventListener('click', e => {
+      const t = e.target;
+      if (!t) return;
+      const popClose = t.closest ? t.closest('#pref-vote-pop .pref-vote-pop-x') : null;
+      if (popClose) { closeVotePop(); return; }
+      const rate = t.closest ? t.closest('.pref-row-rate button') : null;
       if (rate) {
         e.preventDefault(); e.stopPropagation();
         const p = rate.getAttribute('data-rate-path') || '';
         if (!p) return;
         if (rate.classList.contains('pref-row-like')) {
-          openRateSheet(p); // 打星喜欢：走既有星级浮窗
+          openRateSheet(p);
         } else {
           applySingle(p, 'dislike', 0, '已标记不喜欢', true).then(ok => {
             if (!ok) return;
-            try { if (bprefLast) renderBrowsePref(bprefLast); } catch (_) {}
+            try { if (bprefActive && bprefLast) renderBrowsePref(bprefLast); } catch (_) {}
             try { bprefLoad(); } catch (_) {}
             refreshModels().catch(() => {});
           });
@@ -1143,7 +1751,7 @@ const PrefUI = (() => {
       }
       const pop = document.getElementById('pref-vote-pop');
       if (pop && !pop.classList.contains('hidden')) {
-        if (t && t.closest && !t.closest('#pref-vote-pop')) closeVotePop();
+        if (t.closest && !t.closest('#pref-vote-pop')) closeVotePop();
       }
     });
   }
@@ -1418,8 +2026,8 @@ const PrefUI = (() => {
     setText('bpv-disliked-count', (filterTag ? disliked.length : (counts.disliked || 0)) + ' 首');
     setText('bpv-uncertain-count', (filterTag ? uncertain.length : (counts.uncertain || 0)) + ' 首' +
       (!filterTag && pending > 0 ? '（待分析 ' + pending + ' 首）' : ''));
-    const emptyLiked = filterTag ? ('「' + filterTag + '」下没有可能喜欢的曲目') : (running ? '正在分析中…' : (cached ? '暂时没有明显可能喜欢的曲目' : '尚未分析，暂无喜欢判断'));
-    const emptyDisliked = filterTag ? ('「' + filterTag + '」下没有可能不喜欢的曲目') : (running ? '正在分析中…' : (cached ? '暂时没有明显可能不喜欢的曲目' : '尚未分析，暂无不喜欢判断'));
+    const emptyLiked = filterTag ? ('「' + filterTag + '」下暂无 👍 结果') : (running ? '正在分析中…' : (cached ? '暂无 👍 分组结果' : '尚未分析，分析后显示 👍 结果'))
+    const emptyDisliked = filterTag ? ('「' + filterTag + '」下暂无 👎 结果') : (running ? '正在分析中…' : (cached ? '暂无 👎 分组结果' : '尚未分析，分析后显示 👎 结果'))
     const emptyUncertain = filterTag ? ('「' + filterTag + '」下没有不确定的曲目') : (running ? '正在分析中…' : (total ? '没有不确定的曲目（未分析的曲目会归到这里）' : '这个文件夹没有音频'));
     renderResultList(document.getElementById('bpv-liked-list'), liked, 'liked', emptyLiked);
     renderResultList(document.getElementById('bpv-disliked-list'), disliked, 'disliked', emptyDisliked);
@@ -2008,10 +2616,10 @@ const PrefUI = (() => {
   function bindTraining() {
     const dbg = document.getElementById('pref-debug-btn');
     if (dbg) dbg.addEventListener('click', loadSemanticDebug);
-    // 页面刷新后若有「训练后自动发布」待办且训练仍在运行，恢复轮询
-    if (_autoPubSet().size) {
-      Api.prefTrainState().then(r => { if (r && r.training && r.training.running) startModelPoll(); }).catch(() => {});
-    }
+    // 页面刷新后若后端仍有模型正在训练，恢复进度轮询
+    Api.prefModels().then(r => {
+      if (r && r.ok && r.training && r.training.running) startModelPoll();
+    }).catch(() => {});
     const auto = document.getElementById('pref-auto-train');
     if (auto) auto.addEventListener('change', async () => {
       try {

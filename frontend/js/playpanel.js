@@ -145,12 +145,13 @@ function createPlayPanel() {
   }
   function armIdleTimer() {
     clearIdleTimer();
-    /* 已进入全封面沉浸态：倒计时不再重开，只有用户点/滑播放管理页才退出 */
-    if (idleDimmed) return;
+    /* 已进入全封面沉浸态：倒计时不再重开，只有用户点/滑播放管理页才退出。
+       VFx 选项面板打开时也不进降暗：VFx 用的是 .pf-sf-head，降暗会隐藏其标题/页签并盖全屏拦截层。 */
+    if (idleDimmed || vfxOpen()) return;
     if (!Player.isPlaying() || win.classList.contains('hidden')) return;
     idleTimer = setTimeout(() => {
       idleTimer = 0;
-      if (!Player.isPlaying() || win.classList.contains('hidden')) return;
+      if (vfxOpen() || !Player.isPlaying() || win.classList.contains('hidden')) return;
       idleDimmed = true;
       win.classList.add('pf-idle-dim');
       /* 淡出后整块界面透明，只留谱面数据：连坐标轴和网格一起收掉 */
@@ -790,6 +791,7 @@ function createPlayPanel() {
   });
 
   const vfxBtn = document.getElementById('pf-vfx-btn');
+  let lastVfxOpenState = false;
   function syncVfxBtn() {
     if (!vfxBtn) return;
     const open = vfxOpen();
@@ -799,6 +801,32 @@ function createPlayPanel() {
     vfxBtn.setAttribute('aria-pressed', open ? 'true' : 'false');
     vfxBtn.title = 'VFX 选项面板（当前动效总开关：' + (on ? '开' : '关') + '；长按快速开关）';
     win.classList.toggle('pf-vfx-open', open);
+    // 桌面多窗模式下刚展开 VFx 时，若窗口偏矮（默认 484px）自动给到舒适高度，避免参数区只露两行
+    if (open && !lastVfxOpenState &&
+        !document.body.classList.contains('phone-single') &&
+        !document.body.classList.contains('float-mode') && !window.__AC2_FLOAT_MODE) {
+      const wr = win.getBoundingClientRect();
+      const bar = document.getElementById('modbar') || document.getElementById('scene-bar');
+      const pb = document.getElementById('player-bar');
+      const topSafe = bar ? Math.round(bar.getBoundingClientRect().bottom) + 8 : 8;
+      let botSafe = window.innerHeight - 12;
+      if (pb && !pb.classList.contains('hidden')) {
+        const pt = Math.round(pb.getBoundingClientRect().top) - 8;
+        if (pt > topSafe + 160) botSafe = Math.min(botSafe, pt);
+      }
+      const targetH = Math.min(580, botSafe - wr.top);
+      if (targetH >= 360 && wr.height < Math.min(540, targetH)) {
+        win.style.height = Math.round(Math.min(targetH, Math.max(360, wr.height))) + 'px';
+        if (targetH - wr.height >= 40) win.style.height = Math.round(targetH) + 'px';
+      }
+      if (wr.top < topSafe - 2) {
+        win.style.top = topSafe + 'px';
+        win.style.height = Math.round(botSafe - topSafe) + 'px';
+      }
+    }
+    lastVfxOpenState = open;
+    // 展开 VFx：立即唤醒并暂停闲置降暗；收起 VFx：恢复正常闲置计时
+    if (open && idleDimmed) wakeFromIdle(); else armIdleTimer();
   }
   if (vfxBtn) {
     // 点 VFX = 打开/收起播放管理里的 VFx 选项面板（与频谱/声谱平级切换）
@@ -1115,6 +1143,7 @@ function createPlayPanel() {
   renderState();
   return Object.assign(fw, {
     back, canBack,
+    wakeIdle: () => { if (idleDimmed) wakeFromIdle(); },
     showSpectrum,
     showFloatLayout,
     startLive: () => {

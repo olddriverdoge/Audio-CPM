@@ -43,13 +43,88 @@ const Player = (() => {
   /* 点击文件行时带了比例但时长未知：等原生返回 durationMs 后补一次 seek */
   let pendingRatio = 0;
   let reportedError = '';
+  let handledErrSeq = 0;          // 已处理的 ExoPlayer errorSeq：每个原生错误只处理一次
+  let handlingNativeErr = false;  // 正在执行“停原生→回退网页”流程，避免重入
+  let resumeSeq = 0;              // 恢复播放代次：迟到的 resume 回调不得覆盖随后的暂停
+  let localCmdAtMs = 0;           // 本 WebView 最近一次本地播放/暂停意图时间（过滤自己旧指令的回声）
+  let lastNativeIntentAtMs = 0;   // 已消费的原生 userIntentAtMs（单调递增，绝不回退）
+  let nativeIntentInit = false;
+  let lastHoldPauseAt = 0;
+  let webPauseGuardUntil = 0;     // 代码主动停网页 <audio> 的保护窗（区分代码停与系统外部暂停）
+
   function reportPlaybackError(err) {
     if (!err || err === reportedError) return;
     reportedError = err;
-    // 所有 ExoPlayer/MediaSession 错误统一进日志模块，不只依赖 HiFi 轮询。
+    // 单首文件解码错误只记日志，绝不永久置 __ac2HifiBroken（以前一首坏歌导致整次会话所有 FLAC 都退回网页、频谱失效）。
+    window.__ac2LastHifiError = String(err);
     Utils.log('err', '播放错误: ' + err, 'workbench');
-    // 本轮会话已确认 HiFi 有问题；继续让网页播放兜底，避免反复起原生播放器。
-    window.__ac2HifiBroken = true;
+  }
+
+  function pauseWebSilently() {
+    // audio 'pause' 事件是异步派发的，用时间窗忽略本次代码触发的 pause 事件
+    webPauseGuardUntil = Date.now() + 450;
+    try { audio.pause(); } catch (_) {}
+  }
+
+  // 客户端控制指令串行链：open/queue/resume/seek/stop 严格按调用顺序发到后端。
+  // pause 不进这条链排队（不被慢 open 拖住），直接发送并由 Java intentEpoch 拦截过期 play。
+  let ctrlChain = Promise.resolve();
+  function enqueueCtrl(fn) {
+    const run = ctrlChain.then(() => fn(), () => fn());
+    ctrlChain = run.then(() => {}, () => {});
+    return run;
+  }
+  function sendPauseCmd() {
+    try { if (typeof Api !== 'undefined' && Api.playbackPause) return Api.playbackPause(); } catch (_) {}
+    return Promise.resolve();
+  }
+
+  /**
+   * 跨入口、跨 WebView 播放意图同步：
+   * 原生 ExoPlayer 把每次用户级 play/pause（通知栏、锁屏、蓝牙耳机、系统浮窗、主页面）记录为单调递增的
+   * userIntentAtMs（设备墙钟毫秒）。本页读到比上次更新且晚于本页最近本地操作的时间戳时，就把它当作
+   * 权威用户意图：外部点了暂停就置 userPaused=true（任何回前台/错误兜底都不再自动放），外部点了播放
+   * 就撤掉 userPaused 并接管到原生通道（绝不另起网页 <audio> 造成双路同时发声）。
+   */
+  function syncExternalIntent(s) {
+    if (!s || typeof s !== 'object') return;
+    const iat = Number(s.userIntentAtMs) || 0;
+    if (!nativeIntentInit) {
+      nativeIntentInit = true;
+      lastNativeIntentAtMs = iat;
+      return;
+    }
+    if (iat <= lastNativeIntentAtMs) return;
+    lastNativeIntentAtMs = iat;
+    if (iat < localCmdAtMs - 30) return; // 本页先前指令的迟到回声，忽略
+    localCmdAtMs = Math.max(localCmdAtMs, iat);
+    const want = (typeof s.playWhenReady === 'boolean') ? s.playWhenReady : !!s.playing;
+    if (want) {
+      userPaused = false;
+      pauseHoldUntil = 0;
+      if (!hifi) {
+        hifi = true;
+        hifiPos = Number(s.positionMs) || 0;
+        hifiDur = Number(s.durationMs) || 0;
+        pauseWebSilently();
+        try { audio.removeAttribute('src'); audio.load(); } catch (_) {}
+        const np = s.path ? ('local:' + s.path) : cur;
+        if (np && pathKey(np) !== pathKey(cur)) { cur = null; adoptNative(np); }
+        startHifiPoll();
+      }
+    } else {
+      userPaused = true;
+      wasPlaying = false;
+      openSeq++;
+      resumeSeq++;
+      pauseHoldUntil = Date.now() + 1200;
+      hifiPlaying = false;
+      hifiWantPlay = false;
+      pauseWebSilently();
+      setToggle(false);
+      paintButtons(cur);
+      syncMediaState(false);
+    }
   }
 
   function fmt(t) {
@@ -84,7 +159,7 @@ const Player = (() => {
     cur = p;
     try { if (typeof Spectrum !== 'undefined') Spectrum.onTrackChange(); } catch (_) {}
     /* 单一输出通道：原生接管后网页那路彻底释放，避免两路同时出声 */
-    try { audio.pause(); } catch (_) {}
+    pauseWebSilently();
     try { audio.removeAttribute('src'); } catch (_) {}
     try { audio.load(); } catch (_) {}
     titleEl.textContent = Utils.basename(p);
@@ -114,44 +189,92 @@ const Player = (() => {
     } catch (_) {}
   }
 
+  function paintNativeProgress() {
+    const d = hifiDur / 1000, p = hifiPos / 1000;
+    if (d > 0) { seek.max = String(d); durEl.textContent = fmt(d); }
+    if (!seeking) { seek.value = String(p); curEl.textContent = fmt(p); }
+    setPct(d > 0 ? p / d * 100 : 0);
+  }
+
+  async function handleNativePlaybackError(err) {
+    if (handlingNativeErr) return;
+    handlingNativeErr = true;
+    try {
+      reportPlaybackError(err);
+      const fallbackPath = cur;
+      const resumeSec = hifiPos / 1000;
+      // 关键顺序：先把原生 ExoPlayer 停干净，确认停稳后再决定是否回退网页 <audio>。
+      // 旧逻辑不停原生直接 audio.play()，原生若仍在解码就是两路同时混音（听起来重音/一卡一卡）。
+      try { if (typeof Api !== 'undefined' && Api.playbackStop) await Api.playbackStop(); } catch (_) {}
+      hifi = false;
+      hifiPlaying = false;
+      hifiWantPlay = false;
+      stopHifiPoll();
+      pauseWebSilently();
+      try { audio.removeAttribute('src'); audio.load(); } catch (_) {}
+      const stillWant = !userPaused && Date.now() >= pauseHoldUntil
+        && !!fallbackPath && cur === fallbackPath;
+      if (stillWant) {
+        Utils.log('warn', '原生播放中断，已停原生并回退网页单路播放（不影响后续 HiFi）');
+        audio.src = '/api/stream?path=' + encodeURIComponent(fallbackPath);
+        if (resumeSec > 1) {
+          audio.addEventListener('loadedmetadata', () => {
+            try {
+              if (!userPaused && isFinite(audio.duration)) {
+                audio.currentTime = Math.min(resumeSec, Math.max(0, audio.duration - 0.5));
+              }
+            } catch (_) {}
+          }, { once: true });
+        }
+        show();
+        try {
+          await audio.play();
+          setToggle(true); paintButtons(cur);
+        } catch (_) {
+          setToggle(false); paintButtons(cur);
+        }
+      } else {
+        setToggle(false);
+        paintButtons(cur);
+        syncMediaState(false);
+      }
+    } finally {
+      handlingNativeErr = false;
+    }
+  }
+
   function startHifiPoll() {
     stopHifiPoll();
     if (!remoteQueueTimer) {
       refreshRemoteQueue();
       remoteQueueTimer = setInterval(refreshRemoteQueue, 4000);
     }
+    let pollBusy = false;
     hifiTimer = setInterval(async () => {
-      if (!hifi) return;
+      if (!hifi || pollBusy) return;
+      pollBusy = true;
       try {
         const s = await Api.playbackState();
         if (!s || !s.ok) return;
+        syncExternalIntent(s);
         hifiPos = Number(s.positionMs) || 0;
         hifiDur = Number(s.durationMs) || 0;
-        if (pendingRatio > 0 && hifiDur > 0) {
+        if (pendingRatio > 0 && hifiDur > 0 && !userPaused) {
           const ms = Math.round(pendingRatio * hifiDur);
           pendingRatio = 0;
-          try { await Api.playbackSeek(ms); } catch (_) {}
+          enqueueCtrl(() => Api.playbackSeek(ms)).catch(() => {});
         }
-        if (s.error) {
-          reportPlaybackError(s.error);
-          stopHifiPoll();
-          hifi = false;
-          hifiPlaying = false;
-          hifiWantPlay = false;
-          // 仅在用户仍有播放意图时才回退网页续播；若用户已暂停/刚点了暂停，绝不在后台把歌放起来
-          if (!userPaused && Date.now() >= pauseHoldUntil) {
-            audio.src = '/api/stream?path=' + encodeURIComponent(cur || '');
-            audio.play().catch(() => {});
-          } else {
-            try { audio.pause(); } catch (_) {}
-            setToggle(false);
-          }
+        if (s.error && Number(s.errorSeq || 0) > 0 && Number(s.errorSeq) !== handledErrSeq) {
+          handledErrSeq = Number(s.errorSeq);
+          handleNativePlaybackError(s.error);
           return;
         }
-        if (Date.now() < pauseHoldUntil) {
-          // 暂停保护窗内：原生若还在播（或缓冲想播），持续补发暂停直到停稳
-          if (s.playing || s.playWhenReady) {
-            try { Api.playbackPause().catch(() => {}); } catch (_) {}
+        if (userPaused) {
+          // 用户明确暂停期间：保护窗内若发现原生仍想播立即补停（节流 400ms），
+          // 保护窗外也绝不把 hifiPlaying/hifiWantPlay 覆盖成 true。
+          if (Date.now() < pauseHoldUntil && (s.playing || s.playWhenReady)) {
+            const now = Date.now();
+            if (now - lastHoldPauseAt > 400) { lastHoldPauseAt = now; sendPauseCmd().catch(() => {}); }
           }
           hifiPlaying = false;
           hifiWantPlay = false;
@@ -166,8 +289,11 @@ const Player = (() => {
           const ref = 'local:' + s.path;
           if (hifiEndedPath !== ref) {
             hifiEndedPath = ref;
-            if (typeof App !== 'undefined' && App.playMode && App.playMode() === 'order') {
-              setTimeout(() => { try { App.autoplayNext(); } catch (_) {} }, 80);
+            if (typeof App !== 'undefined' && App.playMode && App.playMode() === 'order'
+                && !userPaused) {
+              setTimeout(() => {
+                try { if (!userPaused) App.autoplayNext(); } catch (_) {}
+              }, 80);
             }
           }
         } else if (hifiPlaying) {
@@ -181,15 +307,14 @@ const Player = (() => {
         // 原生队列自动下一首后，前端要跟着换标题/封面/波形
         if (s.path) {
           const ref = 'local:' + s.path;
-          if (ref !== cur) adoptNative(ref);
+          if (pathKey(ref) !== pathKey(cur)) adoptNative(ref);
         }
-        const d = hifiDur / 1000, p = hifiPos / 1000;
-        if (d > 0) { seek.max = String(d); durEl.textContent = fmt(d); }
-        if (!seeking) { seek.value = String(p); curEl.textContent = fmt(p); }
-        setPct(d > 0 ? p / d * 100 : 0);
-        setToggle(hifiWantPlay || hifiPlaying);
+        paintNativeProgress();
+        setToggle(!userPaused && (hifiWantPlay || hifiPlaying));
         paintButtons(cur);
-      } catch (_) {}
+      } catch (_) {} finally {
+        pollBusy = false;
+      }
     }, 250);
   }
   function syncMediaState(playing) {
@@ -356,13 +481,15 @@ const Player = (() => {
   }
   function close() {
     openSeq++;
+    resumeSeq++;
     userPaused = true;
+    localCmdAtMs = Date.now();
     wasPlaying = false;
-    pauseHoldUntil = Date.now() + 1500;
+    pauseHoldUntil = Date.now() + 2500;
     // 无条件停原生与网页两路（即使前端 hifi 标志已错位，也绝不让后台继续出声）
-    try { if (typeof Api !== 'undefined' && Api.playbackStop) Api.playbackStop().catch(() => {}); } catch (_) {}
+    try { if (typeof Api !== 'undefined' && Api.playbackStop) enqueueCtrl(() => Api.playbackStop()).catch(() => {}); } catch (_) {}
     hifi = false; hifiPlaying = false; hifiWantPlay = false; stopHifiPoll();
-    try { audio.pause(); } catch (_) {}
+    pauseWebSilently();
     audio.removeAttribute('src');
     try { audio.load(); } catch (_) {}
     cur = '';
@@ -385,7 +512,9 @@ const Player = (() => {
   async function open(path, startRatio) {
     if (!path) throw new Error('空路径');
     const seq = ++openSeq;
+    resumeSeq++;
     userPaused = false;
+    localCmdAtMs = Date.now();
     pauseHoldUntil = 0;
     const ratio = Math.max(0, Math.min(0.999, Number(startRatio) || 0));
     cur = path;
@@ -395,7 +524,7 @@ const Player = (() => {
     try { paintRows(); } catch (_) {}
     try { if (typeof Spectrum !== 'undefined') Spectrum.onTrackChange(); } catch (_) {}
     // 切歌前先停掉 WebView 那一路，避免 HiFi 与网页播放同时出声（爆音/叠音）
-    try { audio.pause(); } catch (_) {}
+    pauseWebSilently();
     titleEl.textContent = Utils.basename(path);
     titleEl.title = path;
     if (metaEl) metaEl.textContent = '';
@@ -412,11 +541,16 @@ const Player = (() => {
         pendingRatio = (startMs > 0 || ratio <= 0) ? 0 : ratio;
         const q = (typeof App !== 'undefined' && App.hifiQueue) ? App.hifiQueue(path) : null;
         const r = (q && q.paths && q.paths.length > 1)
-          ? await Api.playbackQueue(q.paths, q.index, startMs)
-          : await Api.playbackOpen(path, startMs, 0, 0, 0);
+          ? await enqueueCtrl(() => (seq !== openSeq || userPaused) ? null : Api.playbackQueue(q.paths, q.index, startMs))
+          : await enqueueCtrl(() => (seq !== openSeq || userPaused) ? null : Api.playbackOpen(path, startMs, 0, 0, 0));
+        if (!r) {
+          // 在排队期间用户已点了暂停或切了别的歌：本请求根本未发给原生，直接退出。
+          if (userPaused || seq !== openSeq) { setToggle(false); paintButtons(cur); return false; }
+          return false;
+        }
         if (seq !== openSeq || userPaused) {
           // 请求发出后用户已点暂停：撤掉刚起来的原生播放，绝不让迟到的响应把歌放出来
-          try { await Api.playbackPause(); } catch (_) {}
+          sendPauseCmd().catch(() => {});
           hifi = false; hifiPlaying = false; hifiWantPlay = false;
           setToggle(false); paintButtons(cur);
           return false;
@@ -427,7 +561,7 @@ const Player = (() => {
           /* 单一输出通道：原生 ExoPlayer(AAudio) 与网页 <audio> 是两条独立音频通路，
              AudioFlinger 会把它们混音后同时出声，系统不做互斥。这里必须把网页那路
              彻底停掉并释放 MediaPlayer，只 pause 不清 src 仍可能残留解码器。 */
-          try { audio.pause(); } catch (_) {}
+          pauseWebSilently();
           try { audio.removeAttribute('src'); } catch (_) {}
           try { audio.load(); } catch (_) {}
           try { if (typeof App !== 'undefined' && App.applyPlayMode) App.applyPlayMode(); } catch (_) {}
@@ -436,6 +570,9 @@ const Player = (() => {
         }
         // 失败不静默：写日志 + 一次性提示，便于真机排查（否则只会"悄悄退回网页播放"）
         const why = (r && (r.error || r.message)) || 'unknown';
+        if (String(why) === 'not_supported') window.__ac2HifiBroken = true;
+        // 若失败原因可能是原生已起流但响应超时，先确保停掉原生，杜绝后面两路同时放
+        try { await enqueueCtrl(() => Api.playbackStop ? Api.playbackStop() : null); } catch (_) {}
         Utils.log('warn', 'HiFi 打开失败，已回退网页播放: ' + why);
         if (!window.__ac2HifiWarned) {
           window.__ac2HifiWarned = true;
@@ -452,7 +589,7 @@ const Player = (() => {
        原生 ExoPlayer 必须停掉。原来只在 dav 分支停，导致“HiFi 曲目 → AIF”时
        ExoPlayer 还在放上一首，两路同时出声。系统不会替你互斥，必须显式停；
        这里 await 一下，确保停干净后再起网页音频，避免几十毫秒的叠音。 */
-    try { if (typeof Api !== 'undefined' && Api.playbackStop) await Api.playbackStop(); } catch (_) {}
+    try { if (typeof Api !== 'undefined' && Api.playbackStop) await enqueueCtrl(() => Api.playbackStop()); } catch (_) {}
     if (seq !== openSeq || userPaused) { setToggle(false); paintButtons(cur); return false; }
     setWave(path);
     paintRows();
@@ -479,7 +616,7 @@ const Player = (() => {
     try {
       if (seq !== openSeq || userPaused) { setToggle(false); return false; }
       await audio.play();
-      if (seq !== openSeq || userPaused) { try { audio.pause(); } catch (_) {} setToggle(false); return false; }
+      if (seq !== openSeq || userPaused) { pauseWebSilently(); setToggle(false); return false; }
       setToggle(true);
     } catch (e) {
       setToggle(false);
@@ -512,7 +649,7 @@ const Player = (() => {
   /* 播放管理面板用：位置/时长/播放状态/音量/重播 */
   function positionSec() { return hifi ? hifiPos / 1000 : (audio.currentTime || 0); }
   function durationSec() { return hifi ? (hifiDur > 0 ? hifiDur / 1000 : 0) : (isFinite(audio.duration) ? audio.duration : 0); }
-  function isPlaying() { return hifi ? hifiPlaying : !audio.paused; }
+  function isPlaying() { return hifi ? (!userPaused && (hifiPlaying || hifiWantPlay)) : !audio.paused; }
   function getVolume() {
     try { return Math.max(0, Math.min(1, Number(audio.volume))) || 0; } catch (_) { return 0; }
   }
@@ -529,12 +666,17 @@ const Player = (() => {
     seekRatio(Math.max(0, Math.min(1, Number(t) / d)));
   }
   function replay() {
+    const rs = ++resumeSeq;
     userPaused = false; pauseHoldUntil = 0;
+    localCmdAtMs = Date.now();
     if (hifi) {
-      try { Api.playbackSeek(0).catch(() => {}); } catch (_) {}
-      try { Api.playbackResume().catch(() => {}); } catch (_) {}
       hifiPlaying = true; hifiWantPlay = true;
       setToggle(true); paintButtons(cur);
+      enqueueCtrl(() => Api.playbackSeek(0)).catch(() => {});
+      enqueueCtrl(() => Api.playbackResume()).then(() => {
+        if (rs !== resumeSeq || userPaused) sendPauseCmd().catch(() => {});
+      }).catch(() => {});
+      startHifiPoll();
       return;
     }
     try { audio.currentTime = 0; audio.play().catch(() => {}); } catch (_) {}
@@ -547,7 +689,7 @@ const Player = (() => {
     const t = Math.max(0, Math.min(1, Number(r) || 0)) * d;
     if (hifi) {
       const ms = Math.round(t * 1000);
-      Api.playbackSeek(ms).catch(() => {});
+      enqueueCtrl(() => Api.playbackSeek(ms)).catch(() => {});
       hifiPos = ms; seek.value = String(t); curEl.textContent = fmt(t);
       setPct(d > 0 ? t / d * 100 : 0);
       return;
@@ -559,28 +701,42 @@ const Player = (() => {
     // 拖动进度条只做定位：原本暂停就保持暂停，绝不把暂停的歌自动放起来
   }
   function pause() {
-    // 取消一切在途 open / 队列切换的后续起播动作
+    // 取消一切在途 open / 队列切换 / resume 的后续起播动作
     openSeq++;
+    resumeSeq++;
     userPaused = true;
+    localCmdAtMs = Date.now();
     wasPlaying = false;
-    pauseHoldUntil = Date.now() + 1500;
+    pauseHoldUntil = Date.now() + 2500;
     hifiPlaying = false;
     hifiWantPlay = false;
-    // 双路齐停：不依赖前端缓存的 hifi/cur 判断，两路通道全部发停，杜绝另一路后台继续响
-    try { audio.pause(); } catch (_) {}
-    try { if (typeof Api !== 'undefined' && Api.playbackPause) Api.playbackPause().catch(() => {}); } catch (_) {}
+    // 双路齐停：不依赖前端缓存的 hifi/cur 判断，两路通道全部发停，杜绝另一路后台继续响。
+    // pause 请求立即发出（不排在慢 open 后面），迟到/乱序的 play 由 Java intentEpoch 拦截。
+    pauseWebSilently();
+    sendPauseCmd().catch(() => {});
     setToggle(false);
     paintButtons(cur);
     syncMediaState(false);
   }
   /* 从本机 HiFi 服务接管当前播放状态：全局浮窗是另一个页面，
-     不能依赖主工作台页面“起播过”的内存状态。 */
+     不能依赖主工作台页面“起播过”的内存状态；但也绝不覆盖本页明确的用户暂停意图。 */
   async function hydrateNative() {
     try {
       if (!Api.playbackState) return false;
       const s = await Api.playbackState();
       if (!s || !s.ok || !s.path) return false;
+      syncExternalIntent(s);
       const want = (typeof s.playWhenReady === 'boolean') ? s.playWhenReady : !!s.playing;
+      // 本页用户已明确暂停且保护窗未过：原生若还没停稳就补停，绝不撤销 userPaused 去跟着播
+      if (userPaused) {
+        if (s.playWhenReady || s.playing) {
+          pauseHoldUntil = Math.max(pauseHoldUntil, Date.now() + 800);
+          sendPauseCmd().catch(() => {});
+        }
+        hifiPlaying = false; hifiWantPlay = false;
+        setToggle(false); paintButtons(cur);
+        return false;
+      }
       // 原生里只是一个已暂停残留的旧曲目时，不要劫持当前网页播放或切走状态
       if (!want && !s.playing) {
         if (hifi) {
@@ -592,14 +748,15 @@ const Player = (() => {
       const ref = 'local:' + s.path;
       hifi = true;
       hifiPlaying = !!s.playing;
-      hifiWantPlay = true;
+      hifiWantPlay = want;
       hifiPos = Number(s.positionMs) || 0;
       hifiDur = Number(s.durationMs) || 0;
-      userPaused = false; pauseHoldUntil = 0;
-      if (cur !== ref) { cur = null; adoptNative(ref); }
+      pauseHoldUntil = 0;
+      pauseWebSilently();
+      if (pathKey(cur) !== pathKey(ref)) { cur = null; adoptNative(ref); }
       startHifiPoll();
       await refreshRemoteQueue();
-      setToggle(hifiPlaying);
+      setToggle(hifiPlaying || hifiWantPlay);
       if (hifiDur > 0) { seek.max = String(hifiDur / 1000); durEl.textContent = fmt(hifiDur / 1000); }
       seek.value = String(hifiPos / 1000);
       curEl.textContent = fmt(hifiPos / 1000);
@@ -611,15 +768,16 @@ const Player = (() => {
     const idx = Number(i);
     if (!isFinite(idx) || idx < 0) return;
     const seq = ++openSeq;
-    userPaused = false; pauseHoldUntil = 0;
+    const rs = ++resumeSeq;
+    userPaused = false; pauseHoldUntil = 0; localCmdAtMs = Date.now();
     try {
       /* 单一输出通道：切到原生队列前，先把网页那路停干净 */
-      try { audio.pause(); } catch (_) {}
+      pauseWebSilently();
       try { audio.removeAttribute('src'); } catch (_) {}
       try { audio.load(); } catch (_) {}
-      await Api.playbackQueuePlay(idx);
-      if (seq !== openSeq || userPaused) {
-        try { await Api.playbackPause(); } catch (_) {}
+      await enqueueCtrl(() => (seq !== openSeq || userPaused) ? null : Api.playbackQueuePlay(idx));
+      if (seq !== openSeq || rs !== resumeSeq || userPaused) {
+        sendPauseCmd().catch(() => {});
         return;
       }
       remoteIndex = idx;
@@ -628,28 +786,34 @@ const Player = (() => {
       hifi = true;
       hifiPlaying = true; hifiWantPlay = true;
       setToggle(true);
+      startHifiPoll();
     } catch (_) {}
   }
 
   function toggle() {
     if (!cur) return;
     if (hifi) {
-      // 用播放意图（playWhenReady）判断：缓冲中 isPlaying=false 但 wantPlay=true，
-      // 此时点暂停必须走 pause()，绝不能误走 resume() 把歌放出来。
-      if (hifiWantPlay || hifiPlaying) {
-        pause();
-      } else {
+      // 播放意图判断同时看 userPaused（含通知栏同步过来的暂停）：只要用户意图是暂停就恢复，否则暂停。
+      if (userPaused || (!hifiWantPlay && !hifiPlaying)) {
+        const rs = ++resumeSeq;
         userPaused = false;
         pauseHoldUntil = 0;
+        localCmdAtMs = Date.now();
         hifiWantPlay = true;
-        hifiPlaying = true;
-        try { Api.playbackResume().catch(() => {}); } catch (_) {}
         setToggle(true); paintButtons(cur);
         startHifiPoll();
+        enqueueCtrl(() => Api.playbackResume()).then(() => {
+          if (rs !== resumeSeq || userPaused) sendPauseCmd().catch(() => {});
+        }).catch(() => {});
+      } else {
+        pause();
       }
       return;
     }
-    if (audio.paused) { userPaused = false; audio.play().catch(() => {}); } else pause();
+    if (audio.paused) {
+      userPaused = false; localCmdAtMs = Date.now();
+      audio.play().catch(() => {});
+    } else pause();
   }
   function external() {
     if (cur) PlayMgr.playExternal(cur);
@@ -671,13 +835,19 @@ const Player = (() => {
   });
   audio.addEventListener('play', () => {
     // 单一输出通道保险丝：HiFi 模式下网页 <audio> 若因迟到回调漏出 play 事件，立即压停
-    if (hifi) { try { audio.pause(); } catch (_) {} return; }
+    if (hifi) { pauseWebSilently(); return; }
     userPaused = false;
     setToggle(true); paintButtons(cur); syncMediaState(true);
   });
   audio.addEventListener('pause', () => {
     if (hifi) return;   // HiFi 模式下不由网页 audio 事件覆盖按钮状态
     setToggle(false); paintButtons(cur); syncMediaState(false);
+    // 非代码主动停的 pause（蓝牙耳机断开、系统媒体键、浏览器后台策略暂停）同样记入 userPaused，
+    // 否则回前台 visibilitychange 会看到 wasPlaying=true && !userPaused 把歌又放出来。
+    if (Date.now() >= webPauseGuardUntil && !userPaused && audio.getAttribute('src')) {
+      userPaused = true;
+      wasPlaying = false;
+    }
   });
   audio.addEventListener('ended', () => {
     setToggle(false); paintButtons(cur);
@@ -703,30 +873,31 @@ const Player = (() => {
       // 先同步拉一次状态，再恢复轮询：亮度回归时不会再堆一堆请求
       Api.playbackState().then(s => {
         if (s && s.ok) {
+          syncExternalIntent(s); // 后台期间若在通知栏/耳机按过暂停或播放，在这里同步进 userPaused
           hifiPos = Number(s.positionMs) || 0;
           hifiDur = Number(s.durationMs) || 0;
           const want = (typeof s.playWhenReady === 'boolean') ? s.playWhenReady : !!s.playing;
           if (s.path && (want || s.playing || ('local:' + s.path) === cur)) {
             const ref = 'local:' + s.path;
-            if (ref !== cur && !userPaused) adoptNative(ref);
+            if (pathKey(ref) !== pathKey(cur) && !userPaused) adoptNative(ref);
           }
-          if (Date.now() < pauseHoldUntil) {
-            if (s.playing || want) { try { Api.playbackPause().catch(() => {}); } catch (_) {} }
+          if (userPaused) {
+            if (Date.now() < pauseHoldUntil && (s.playing || want)) {
+              sendPauseCmd().catch(() => {});
+            }
             hifiPlaying = false; hifiWantPlay = false;
           } else {
             hifiPlaying = !!s.playing;
             hifiWantPlay = want;
           }
-          const d = hifiDur / 1000, p = hifiPos / 1000;
-          if (d > 0) { seek.max = String(d); durEl.textContent = fmt(d); }
-          if (!seeking) { seek.value = String(p); curEl.textContent = fmt(p); }
-          setPct(d > 0 ? p / d * 100 : 0);
-          setToggle(hifiWantPlay || hifiPlaying);
+          paintNativeProgress();
+          setToggle(!userPaused && (hifiWantPlay || hifiPlaying));
+          paintButtons(cur);
         }
       }).catch(() => {});
       startHifiPoll();
     }
-    if (wasPlaying && !userPaused && cur && audio.paused && Settings.playMode() === 'web') {
+    if (!hifi && wasPlaying && !userPaused && cur && audio.paused && Settings.playMode() === 'web') {
       audio.play().catch(() => {});
     }
     wasPlaying = false;
@@ -745,9 +916,8 @@ const Player = (() => {
       if (hifi) {
         // 只清前端历史（不停链）：切歌那套 suspend/resume 用在 seek 上会因重试超时把频谱卡死
         try { if (typeof Spectrum !== 'undefined') Spectrum.onSeek(); } catch (_) {}
-        // 播放状态轮询也停半秒再起，让 hifiPlaying 这个缓存值在 seek 完成后重新同步
-        try { stopHifiPoll(); setTimeout(() => { if (hifi) startHifiPoll(); }, 500); } catch (_) {}
-        Api.playbackSeek(Math.round(t * 1000)).catch(() => {});
+        // 轮询不再停 500ms：保留轮询能立即看到 seek 后真实暂停/播放状态，用户暂停不会被盲区吞掉
+        enqueueCtrl(() => Api.playbackSeek(Math.round(t * 1000))).catch(() => {});
         hifiPos = t * 1000;
       }
       else audio.currentTime = t;
@@ -870,14 +1040,14 @@ const Player = (() => {
   // 错误巡检：页面不可见 / 已交给系统浮窗时不要继续每 2 秒打一次后端。
   // 固定高频 HTTP 会在后台周期性唤醒进程，是“隔几秒卡一下”的一个来源。
   setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden || hifi) return; // HiFi 活跃期已由 startHifiPoll 处理 errorSeq
     if (document.body && document.body.classList.contains('float-handoff')) return;
     try {
       const s = await Api.playbackState();
       if (!s || !s.ok || !s.error) return;
-      reportPlaybackError(s.error);
+      reportPlaybackError(s.error); // 只记日志，不碰 __ac2HifiBroken，绝不干扰播放状态
     } catch (_) {}
-  }, 10000);
+  }, 15000);
 
   return {open, toggle, pause, close, external, syncBar, paintRows, pct, seekRatio, onMeta, hydrateNative,
           samePath: (a, b) => pathKey(a) === pathKey(b), pathKey,
@@ -887,6 +1057,9 @@ const Player = (() => {
           queueList: () => remoteQueue.slice(), get remoteIndex() { return remoteIndex; },
           position: positionSec, duration: durationSec, isPlaying, getVolume, setVolume, seekSec, replay,
           hifiActive: () => hifi, hifiPlaying: () => hifiPlaying,
+          isUserPaused: () => userPaused,
+          intentSnapshot: () => ({userPaused, hifi, hifiPlaying, hifiWantPlay,
+            pauseHoldMs: Math.max(0, pauseHoldUntil - Date.now()), lastNativeIntentAtMs}),
           get current() { return cur; },
           get meta() { return curInfo ? Object.assign({}, curInfo) : null; },
           audio};

@@ -1,33 +1,55 @@
 # Audio-CPM 项目约定（本项目级）
 
-入口与结构（前后端已分离）：
+> 产品已经历 0.8.x 多轮快速堆叠并做过整体架构与体验治理。**不再适用**旧的「单文件都 <500 行」「任何需求只做局部最小补丁」约定——恰恰相反，遇到局部矛盾或两套并行逻辑时，要回到整体数据流与模块职责设计解决根因，禁止继续叠补丁。
 
-- `ac_web.py`：12 行启动入口，只 `from backend.cli import main`
-- `backend/`：`config` / `meta`（全 mutagen，无 ffprobe）/ `aiff`（纯 Python 转 WAV）/ `ffbin`（ffmpeg 定位）/ `ffmpeg` / `jobs_core` / `jobs` / `presets` / `waveform` / `simple`（Starlette 工具）/ `storage/`（本地+WebDAV）/ `app` / `cli` + `routers/`（browse、tags、tasks、media、fs、ui、storage）；框架是 **Starlette**（不是 FastAPI）；读标签/写标签都走 mutagen，AIFF 播放走纯 Python，FFmpeg 只用于转码/波形
-- `frontend/`：`index.html` + `css/`（6 个）+ `js/`（20 个），经典脚本按序加载、IIFE 命名空间、零构建；配置在 `uicfg.js`（`ac2_ui_config.json`），数据源在 `sources.js`（`ac2_storage.json`）
-- 交接与接口清单见 [packaging/docs/HANDOVER.md](packaging/docs/HANDOVER.md)
+## 1. 架构与目录现状
 
-改动定位：
+- `ac_web.py`：启动入口，只 `from backend.cli import main`。
+- `backend/`：Starlette 框架（不是 FastAPI）。
+  - `backend/routers/`：HTTP 路由层（`Route` + `request.json()`）。**同步 IO（httpx / subprocess / 大文件 / 重计算）必须 `run_in_threadpool` 或放后台线程**，严禁阻塞事件循环卡死整个服务。
+  - `backend/preference.py`：个人喜好模型、池、投票与选曲来源（`model_sources`）的核心状态机；`backend/routers/preference_api.py` 是薄 HTTP 映射层。
+  - `backend/jobs_core.py` / `jobs`：转码、重命名、元数据、封面批处理任务；`backend/storage/`：本地 + WebDAV 存储源；`backend/meta.py`：mutagen 标签读写（AIFF 走纯 Python）；`backend/ffmpeg.py` / `ffbin.py`：ffmpeg 封装与定位；`backend/native_bridge.py`：网页 ↔ 安卓原生桥接（含控制串行锁与状态单飞）。
+- `frontend/`：`index.html` + `css/`（11 个样式表）+ `js/`（45 个经典脚本），按序加载、IIFE 命名空间、无前端构建步骤。
+  - 模块注册与总入口在 `app.js`（`MODULE_REGISTRY` + `App.openModule` / `openModules`）；窗口布局与尺寸约束在 `winmgr.js`（`WinMgr.viewportBounds` 安全视口）；窄屏单主窗与底部场景坞在 `phonework.js`（`PhoneWork`）；场景配置在 `scene_store.js` / `defaults.js`。
+  - 个人喜好 UI 在 `preference.js` / `preference.css`；播放条与原生桥在 `player.js`；播放管理面板与 VFx 切换在 `playpanel.js`；VFx 控件面板在 `vfxpanel.js`；动效参数状态在 `coverfx.js`。
+- 安卓原生层：`packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/`（`PlaybackService.java`、`AudioCpmBridge.java`、`AaudioAudioSink.java`、`FloatingPlayService.java`）与 C++ `packaging/android/app/src/main/cpp/aaudio_sink.cpp`（AAudio 输出）。
 
-- 改接口 → `backend/routers/*`（Starlette `Route` + `request.json()`）；**同步 IO（httpx/subprocess/大文件）必须放 `run_in_threadpool`，否则会阻塞事件循环卡死整个服务**；改存储源 → `backend/storage/*`；改元数据 → `backend/meta.py`；改任务算法 → `backend/jobs_core.py`；改 ffmpeg 封装 → `backend/ffmpeg.py`；改配置/路径 → `backend/config.py`
-- 改界面 → 对应 `frontend/js/<module>.js` 与 `frontend/css/<section>.css`
-- 先 `grep -n` 锚点再按行窗口 `read`；单文件都 < 500 行，不要整目录批量读
-- 小步迭代：一次一个功能点，最小替换；本会话已读过的片段、已读的 HANDOVER 不重复读
+## 2. 产品与架构红线（违反视为返工）
 
-最小验证（改完必做）：
+1. **单一数据源与唯一渲染器**：同一份业务数据只能有一个权威来源；同一类 UI（如投票芯片、文件行徽标、模型卡）只允许一套渲染逻辑，禁止在多个模块复制后各自改文案/配色导致界面之间口径打架。修改前必须 `grep` 全前端找齐同一概念的所有展示点一起对齐。
+2. **主/子模型职责铁律（详见 `docs/UI-DESIGN.md` 第 10 节）**：
+   - 主模型全局唯一（第 1 位、「主模型 · 唯一」、不可删除、训练集固定全选打星曲目 + 共享差评），只主模型有权投 👎。
+   - 子模型是文件夹歌单/风格推荐器：训练可带共享差评做负样本，打分只投 👍 或弃权 `—`、绝不投 👎；训练完自动参与打分，界面提供「暂停打分 / 恢复打分」（不留强制「手动发布」门槛）。
+   - 子模型选曲走全屏选曲页（文件夹绑定全选 + 单首排除记忆 + 下次加曲自动同步追加），严禁小浮窗置顶盖住曲库、严禁把训练模块顶死或无法操作。
+3. **UI 真控件原则**：没有真实回调/真实后端语义的控件绝不渲染成开关（如「高级」分组只有下拉参数，头行只给折叠箭头）；按钮文案必须与点击后的真实行为一致，改完必须用真实点击验证后端状态确实改变。
+4. **播放可靠性铁律（详见 `docs/UI-DESIGN.md` 第 11 节）**：
+   - 用户「暂停」是最高优先级意图：任何慢回调、迟到网络响应、状态轮询快照、flush/写缓冲都不得撤销用户暂停或让原生播放器自行 `requestStart`。
+   - 通知栏按钮 PendingIntent 遵循 Media3 `ACTION_MEDIA_BUTTON` + `ACTION_DOWN` `KeyEvent` 协议；服务不被 `START_STICKY` 重投播放；`MediaMetadataRetriever` 不在主线程同步读文件；AAudio 写缓冲限时限量让出锁。
+5. **保留全部 11 个功能模块与「场景配置」**：窄屏用「同屏 1 个主工作窗 + 底部场景模块坞」整理信息密度，不删模块、不删场景配置能力。
 
-- `python3 -m py_compile ac_web.py backend/*.py backend/routers/*.py`
-- 重启：`kill "$(cat ac_web.pid)"; nohup python3 ac_web.py > ac_web.log 2>&1 & echo $! > ac_web.pid`
-- 冒烟：`curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/ http://127.0.0.1:8000/api/presets`
-- 前端回归：`cd "$TMPDIR/ac2js"` 下依次跑 `smoke2.mjs`、`organize2.mjs`、`playtest.mjs`、`unifytest.mjs`、`spectrumtest.mjs`、`marquee.mjs`、`delete_test.mjs`、`uicfg.mjs`、`tasks_ui_test.mjs`、`convert_ui_test.mjs`、`spectrummode_test.mjs`、`metaorder_test.mjs`、`sources_test.mjs`（需本地 wsgidav）
-- 改了静态资源要浏览器刷新；排查缓存可临时给 url 加 `?v=`
+## 3. 改动定位与编辑纪律
 
-交付格式：
+- 改接口 → 先看 `backend/routers/*` 再进对应领域模块（如 `backend/preference.py`）；改存储 → `backend/storage/*`；改元数据 → `backend/meta.py`；改 ffmpeg → `backend/ffmpeg.py`；改原生播放 → 同时核对 `PlaybackService.java` / `AudioCpmBridge.java` / `player.js` 的 `openSeq` / `resumeSeq` / `userIntentAtMs` 意图链。
+- 改界面 → 先查对应 `frontend/js/<module>.js` 与同概念其他渲染处（`grep -n` 找全），样式放对应 `frontend/css/*.css`，视觉变量与色板以 `docs/UI-DESIGN.md` 为准。
+- 先 `grep -n` 锚点再按行窗口 `Read`；文件较大时按函数/区间读取，避免无意义整文件重读。已验证无误的逻辑不要顺手推倒重写。
 
-- 改动说明：文件 + 函数/模块 + 原因（一句话）
-- 关键运行结果：py_compile / curl 状态码 / 冒烟测试汇总，便于人工核对
-- 不做无谓的全量复读与整文件回传
+## 4. 交付前强制验证（不点完不交付）
 
-安全边界：
+1. **静态检查全过**：
+   - `python3 -m py_compile ac_web.py backend/*.py backend/routers/*.py packaging/tests/cloud/*.py`
+   - `node --check frontend/js/<改过的每个 js>`
+   - 改了 Java：用 `javalang` 或 Gradle 编译检查 + 跨类方法签名/资源核对；改了 C++：用 NDK `AAudio.h` 做 `g++ -std=c++17 -fsyntax-only -Wall -Wextra` 语法与类型检查（最终以 CI 真 NDK 编译为准）。
+2. **官方云端全量回归全绿**（不能只做 curl 冒烟）：
+   - `python3 packaging/tests/cloud/run_cloud_suite.py --report /tmp/suite_report.json`
+   - 要求 `API` 与 `UI` 全 PASS、`page_errors == 0`、`console_errors` 无新增异常。新增/修改功能必须同步新增或更新官方断言（主不变量写进 `api_regression.py`，用户可见交互写进 `ui_regression.py`）。
+3. **亲手真点全功能巡检（禁止冒充点击）**：
+   - 用 Playwright `page.locator(...).click()` / `fill` / 键盘真实操作，**禁止 `force=True`、禁止在 `page.evaluate` 里直接 `.click()` 或调用内部业务函数冒充用户点击**。
+   - 至少在 `390×844`（手机竖屏，验证单主窗与场景坞）、`1280×900`（桌面多窗）、`844×390`（横屏多窗）三视口逐个点开**全部 11 个模块 + 场景配置**，执行核心交互。
+   - 每一步断言：工作窗/弹窗矩形在视口安全边界内、`document.elementFromPoint` 命中目标本身（不被浮层/置顶模块挡住）、操作后状态与数据真实改变、全程零 `pageerror`。
+   - **截图后用看图工具亲自查看**文字是否挤压/截断、徽标颜色区分度、按钮是否重叠、用户是否能一眼看懂当前哪个是主模型、当前播放状态是什么。
+4. **诚实标注验证层级**：云端 Linux VM 无 Android 模拟器/真机时，通知栏实体按键、AAudio 实机出声与功耗只能做到源码/协议/编译层验证 + Web 端桥接与状态逻辑验证，交付说明里必须明确列出「需用户在 Android 真机复核的项」，绝不声称已在 Android 真机点过。
 
-- 服务无鉴权：不要随手 `--host 0.0.0.0`；新增接口继续做路径/包名校验与 `/sdcard` 白名单
+## 5. 安全与提交边界
+
+- 服务默认无鉴权：不要随手 `--host 0.0.0.0`；新增接口继续做路径/包名校验与存储白名单校验。
+- 所有代码与文档在仓库内修改并随版本 commit；发版 tag `v*` 会触发 `.github/workflows/build-gradle.yml` 正式版签名构建。GitHub token 只从本机凭据读取使用，绝不回显、写进文件或提交到仓库。

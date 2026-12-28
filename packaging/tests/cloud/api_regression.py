@@ -1777,57 +1777,127 @@ class ApiRegression:
         self.check("auto training follows the same charging/SOC gate and yields to the queue", auto_train_follows_same_gate)
 
         def multi_model_lifecycle_and_vote():
-            lst0 = self.jget("/api/preference/models")
-            self.require(lst0.get("ok") is True and isinstance(lst0.get("pools"), dict),
-                         f"models list should expose pools: {lst0}")
-            liked = (lst0["pools"] or {}).get("liked") or []
-            disliked = (lst0["pools"] or {}).get("disliked") or []
-            self.require(len(liked) >= 2, f"liked pool should have >=2 tracks: {len(liked)}")
-            self.require(len(disliked) >= 1, f"disliked pool should be shared and non-empty: {len(disliked)}")
-            fps = [x["fingerprint"] for x in liked[:2]]
+            def names_of(m):
+                return sorted(os.path.basename((t.get("path") or "").replace("local:", "")) for t in (m.get("trainTracks") or []))
+
+            def ensure_main_ready():
+                lst = self.jget("/api/preference/models")
+                ms = lst.get("models") or []
+                mains = [m for m in ms if m.get("kind") != "sub"]
+                self.require(len(mains) == 1 and int(ms[0]["id"]) == int(mains[0]["id"]),
+                             f"exactly one main model and it must be first in list: {[(m['id'], m.get('kind')) for m in ms]}")
+                main = mains[0]
+                if not main.get("hasWeights") or main.get("status") != "published":
+                    tr = self.jpost("/api/preference/models/%d/train" % int(main["id"]), {})
+                    self.require(tr.get("ok") is True, f"main train start failed: {tr}")
+                    deadline = time.time() + 60
+                    while time.time() < deadline:
+                        t = self.jget("/api/preference/train/state").get("training") or {}
+                        if not t.get("running"):
+                            break
+                        time.sleep(0.2)
+                    self.require(t.get("phase") == "done", f"main train did not finish: {t}")
+                    main = [m for m in self.jget("/api/preference/models")["models"] if m.get("kind") != "sub"][0]
+                self.require(main.get("status") == "published" and main.get("hasWeights") is True,
+                             f"main model must auto-publish after training: {main.get('status')}, hasWeights={main.get('hasWeights')}")
+                return main, lst.get("pools") or {}
+
+            main0, pools = ensure_main_ready()
+            liked = pools.get("liked") or []
+            disliked = pools.get("disliked") or []
+            self.require(len(liked) >= 2 and len(disliked) >= 1,
+                         f"main pools should have liked & shared disliked: {len(liked)}/{len(disliked)}")
             lib1 = fx["ui_pref_one"]
             lib2 = fx["ui_pref_dir"] + "/Pref Two.flac"
-            # 子模型只能来自曲库已有歌曲：传路径，服务端算指纹并存条目
-            d = self.jpost("/api/preference/models", {"name": "测试子模型", "kind": "sub",
-                                                      "tracks": [{"path": lib1}, {"path": lib2}]})
-            self.require(d.get("ok") is True and d.get("model"), f"create sub model: {d}")
-            mid = int(d["model"]["id"])
-            self.require(d["model"]["status"] == "draft" and len(d["model"]["trainTracks"]) == 2 and
-                         all(t.get("fingerprint") and t.get("path") for t in d["model"]["trainTracks"]) and
-                         sorted(t["path"] for t in d["model"]["trainTracks"]) == sorted([lib1, lib2]),
-                         f"created model should be draft with library track entries: {d['model']}")
-            # 主模型只能来自打星曲目：一键全选、忽略传入
-            mm = self.jpost("/api/preference/models", {"name": "测试主模型", "kind": "main",
+
+            # 1) 主模型全局唯一：再发 kind='main' 的新建请求只指向既有主模型，绝不创建第二个
+            mm = self.jpost("/api/preference/models", {"name": "主模型", "kind": "main",
                                                        "tracks": [{"path": lib1}]})
-            self.require(mm.get("ok") is True and mm.get("model") and
-                         len(mm["model"]["trainTracks"]) == len(liked) and
-                         sorted(t.get("fingerprint") or "" for t in mm["model"]["trainTracks"]) ==
-                         sorted(x["fingerprint"] for x in liked),
-                         f"main model should auto-select all stars and ignore input: {mm.get('model')}")
-            mdr = self.client.delete("/api/preference/models/%d" % int(mm["model"]["id"]))
-            self.require(mdr.status_code == 200, f"delete main model: {mdr.status_code}")
+            self.require(mm.get("ok") is True and mm.get("alreadyExists") is True and
+                         int(mm["model"]["id"]) == int(main0["id"]) and mm["model"]["kind"] == "main",
+                         f"kind=main create must reuse unique main model: {mm.get('model')}")
+            self.require(len([m for m in mm["model"]["trainTracks"]]) == len(liked) and len(liked) > 0 and
+                         sorted(t.get("fingerprint") for t in mm["model"]["trainTracks"]) ==
+                         sorted(x.get("fingerprint") for x in liked),
+                         f"main model create/tracks must always auto-select all starred likes: tt={len(mm['model']['trainTracks'])} liked={len(liked)}")
+            # 主模型选曲更新也忽略手动列表，保持全选打星曲目
+            mt_main = self.jpost("/api/preference/models/%d/tracks" % int(main0["id"]), {"tracks": [{"path": lib2}]})
+            self.require(mt_main.get("ok") is True and len(mt_main["model"]["trainTracks"]) == len(liked),
+                         f"main tracks endpoint must keep auto-select all likes: {mt_main.get('total')}")
+
+            # 2) 子模型：绑定文件夹歌单 -> 排除记忆 -> 文件夹加曲追加
+            vbase = Path(self.local_path(fx["pref_dir"])).parent
+            sf_ref, sf_dir = _make_wav_folder(vbase, "Sub Style Folder", 3, 1.0)
+            f1, f2, f3 = ["Track 01.wav", "Track 02.wav", "Track 03.wav"]
+            # 从曲库/目录直接建子模型（手动 tracks 兼容）
+            d = self.jpost("/api/preference/models", {"name": "测试手动子模型", "kind": "sub",
+                                                      "tracks": [{"path": lib1}, {"path": lib2}]})
+            self.require(d.get("ok") is True and d["model"]["status"] == "draft" and
+                         len(d["model"]["trainTracks"]) == 2 and all(t.get("fingerprint") for t in d["model"]["trainTracks"]),
+                         f"manual sub model create failed: {d}")
+            self.client.delete("/api/preference/models/%d" % int(d["model"]["id"]))
+
+            d = self.jpost("/api/preference/models", {
+                "name": "测试歌单子模型", "kind": "sub", "tracks": [],
+                "folders": [{"path": sf_ref, "includeSubdirs": False}], "excludePaths": []})
+            self.require(d.get("ok") is True and d.get("model"), f"create folder-bound sub model: {d}")
+            m0 = d["model"]
+            mid = int(m0["id"])
+            self.require(m0["status"] == "draft" and sorted(names_of(m0)) == sorted([f1, f2, f3]) and
+                         len(m0.get("sourceFolders") or []) == 1,
+                         f"folder-bound sub model should auto-import folder songs: {names_of(m0)}, folders={m0.get('sourceFolders')}")
+
+            # 排除其中一首，排除记忆持久保存
+            excl_path = str(sf_dir / f2)
+            excl_uri = next((t["path"] for t in m0["trainTracks"] if (t["path"] or "").endswith(f2)), excl_path)
+            up_ex = self.jpost("/api/preference/models/%d/tracks" % mid, {
+                "tracks": [], "folders": [{"path": sf_ref, "includeSubdirs": False}], "excludePaths": [excl_uri]})
+            self.require(up_ex.get("ok") is True and names_of(up_ex["model"]) == [f1, f3] and
+                         any(str(x).endswith(f2) for x in (up_ex["model"].get("excludedPaths") or [])),
+                         f"excludePaths should remove track from selection: {names_of(up_ex['model'])}, excl={up_ex['model'].get('excludedPaths')}")
+
+            # 文件夹新增两首后同步：新增曲目追加进来，但已排除的 f2 绝不加回
+            for nm, hz in (("Track 04.wav", 520), ("Track 05.wav", 590)):
+                with wave.open(str(sf_dir / nm), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+                    w.writeframes(b"".join(struct.pack("<h", int(3000 * math.sin(2 * math.pi * hz * k / 8000))) for k in range(8000)))
+            sy1 = self.jpost("/api/preference/models/%d/sync" % mid, {})
+            self.require(sy1.get("ok") is True and sy1.get("added", 0) >= 2 and
+                         sorted(names_of(sy1["model"])) == sorted([f1, f3, "Track 04.wav", "Track 05.wav"]),
+                         f"sync must append new folder songs and keep excluded song out: added={sy1.get('added')} names={names_of(sy1['model'])}")
+            sy2 = self.jpost("/api/preference/models/%d/sync" % mid, {})
+            self.require(sy2.get("ok") is True and sy2.get("added", 0) == 0 and len(names_of(sy2["model"])) == 4,
+                         f"repeat sync must be idempotent (no duplicates): {sy2.get('added')}, {names_of(sy2['model'])}")
+
+            # 未训练前不能开启打分；重名保护与改名
             p0 = self.post("/api/preference/models/%d/publish" % mid, {"published": True})
             self.require(p0.status_code == 400, f"publish before training should be rejected: {p0.status_code}")
             rn = self.jpost("/api/preference/models/%d/rename" % mid, {"name": "重命名子模型"})
             self.require(rn.get("ok") is True and rn["model"]["name"] == "重命名子模型", f"rename: {rn}")
+            dup_c = self.post("/api/preference/models", {"name": "重命名子模型", "kind": "sub", "tracks": [{"path": lib1}]})
+            self.require(dup_c.status_code == 400 and "同名" in dup_c.text, f"duplicate name create must be 400: {dup_c.status_code}")
+            main_nm = main0.get("name") or "主模型"
+            dup_r = self.post("/api/preference/models/%d/rename" % mid, {"name": main_nm})
+            self.require(dup_r.status_code == 400 and "同名" in dup_r.text, f"duplicate name rename must be 400: {dup_r.status_code}")
+
+            # 训练完成后自动参与打分（status 直接为 published，无需手动发布）
             tr = self.jpost("/api/preference/models/%d/train" % mid, {})
-            self.require(tr.get("ok") is True and tr.get("started") is True, f"model train start: {tr}")
+            self.require(tr.get("ok") is True and (tr.get("started") or tr.get("alreadyRunning")), f"model train start: {tr}")
             deadline = time.time() + 60
             t = {}
             while time.time() < deadline:
                 t = self.jget("/api/preference/train/state").get("training") or {}
                 if not t.get("running"):
                     break
-                time.sleep(0.1)
+                time.sleep(0.15)
             self.require(t.get("phase") == "done" and int(t.get("modelId") or 0) == mid,
-                         f"model training should finish on the model: {t}")
-            pb = self.jpost("/api/preference/models/%d/publish" % mid, {"published": True})
-            self.require(pb.get("ok") is True and pb["model"]["status"] == "published", f"publish: {pb}")
-            lst1 = self.jget("/api/preference/models")
-            self.require(any(int(m["id"]) == mid and m["status"] == "published" for m in lst1["models"]),
-                         f"published model should appear in list: {lst1}")
-            # 用全新目录分析，避免历史缓存行（单模型旧结果）被续用
-            vbase = Path(self.local_path(fx["pref_dir"])).parent
+                         f"model training should finish on this model: {t}")
+            lst_auto = self.jget("/api/preference/models")
+            auto_m = next(m for m in lst_auto["models"] if int(m["id"]) == mid)
+            self.require(auto_m["status"] == "published" and auto_m.get("hasWeights") is True,
+                         f"trained sub model must automatically participate in voting: {auto_m['status']}, weights={auto_m.get('hasWeights')}")
+
+            # 用全新目录做多模型投票分析：验证投票不变量
             vref, _vw = _make_wav_folder(vbase, "Vote Folder", 4, 1.2)
             a = self.jpost("/api/preference/analyze", {"dir": vref, "includeSubdirs": False})
             self.require(a.get("ok") is True and a.get("job"), f"analyze with voting: {a}")
@@ -1840,54 +1910,81 @@ class ApiRegression:
                     break
                 time.sleep(0.2)
             self.require(st.get("status") == "done", f"voting analysis should finish: {st.get('error')}")
-            self.require(int(st.get("modelCount") or 0) >= 2, f"voting should use >=2 models: {st.get('modelCount')}")
-            rows = (st.get("liked") or []) + (st.get("disliked") or [])
-            self.require(rows, f"voting analysis should produce liked/disliked rows: {st.get('counts')}")
-            self.require(all(r.get("voteDetail") and len(r["voteDetail"]) == st.get("modelCount")
-                             for r in rows), f"every row should carry per-model vote detail: {rows[:2]}")
-            self.require(all(1 <= (r.get("likedVotes") or 0) + (r.get("dislikedVotes") or 0) <= st.get("modelCount")
-                             for r in rows), f"votes must be within model count: {rows[:2]}")
-            self.require(all((r.get("likedVotes") or 0) != (r.get("dislikedVotes") or 0) for r in rows),
-                         f"liked/disliked rows should never be tied: {rows[:2]}")
+            mcount = int(st.get("modelCount") or 0)
+            self.require(mcount >= 2, f"voting should use main + >=1 sub model: modelCount={mcount}")
+            rows = (st.get("liked") or []) + (st.get("disliked") or []) + (st.get("uncertain") or [])
+            self.require(len(rows) == 4, f"all 4 analyzed tracks should be in result buckets: {st.get('counts')}")
+            for r in rows:
+                vd = r.get("voteDetail") or []
+                self.require(len(vd) == mcount, f"voteDetail must cover every voting model: {len(vd)} != {mcount}")
+                lv = sum(1 for v in vd if v.get("vote") == "liked")
+                dv = sum(1 for v in vd if v.get("vote") == "disliked")
+                self.require(int(r.get("likedVotes") or 0) == lv and int(r.get("dislikedVotes") or 0) == dv,
+                             f"likedVotes/dislikedVotes must match voteDetail counts: {r.get('likedVotes')},{r.get('dislikedVotes')} vs {lv},{dv}")
+                subs = [v for v in vd if v.get("kind") == "sub"]
+                mains_v = [v for v in vd if v.get("kind") != "sub"]
+                self.require(len(mains_v) == 1 and len(subs) == mcount - 1,
+                             f"voteDetail must contain exactly one main model voter: {[(v.get('kind'), v.get('vote')) for v in vd]}")
+                self.require(all(v.get("vote") != "disliked" for v in subs),
+                             f"sub models must NEVER vote disliked (style recommenders only vote liked or abstain): {subs}")
+                # 👎 只由主模型决定；有 👎 则整体为 disliked（不被多个子模型 👍 推翻）
+                if mains_v[0].get("vote") == "disliked":
+                    self.require(r.get("dislikedVotes") >= 1 and r.get("bucket") == "disliked",
+                                 f"main dislike must put track in disliked bucket: bucket={r.get('bucket')} dv={r.get('dislikedVotes')}")
+                else:
+                    self.require(r.get("dislikedVotes") == 0 and r.get("bucket") != "disliked",
+                                 f"track without main dislike must NOT be in disliked bucket: bucket={r.get('bucket')} dv={r.get('dislikedVotes')}")
+                if r.get("dislikedVotes") == 0:
+                    expected_b = "liked" if r.get("likedVotes") >= 1 else "uncertain"
+                    self.require(r.get("bucket") == expected_b,
+                                 f"non-dislike bucket rule mismatch: expected {expected_b}, got {r.get('bucket')}")
+
+            # 暂停打分（published=False）无需重跑分析即从缓存 voteDetail 和 publishedModels 剔除
             unpub = self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
-            self.require(unpub.get("ok") is True and unpub["model"]["status"] == "draft", f"unpublish: {unpub}")
-            # 0.8.36：取消发布后无需重跑分析，缓存结果 voteDetail 与 publishedModels 立即剔除该模型
+            self.require(unpub.get("ok") is True and unpub["model"]["status"] == "draft" and unpub["model"].get("hasWeights") is True,
+                         f"pause voting should set status=draft while keeping weights: {unpub['model']['status']}, {unpub['model'].get('hasWeights')}")
             cc = self.jget("/api/preference/analysis_cache", params={"dir": vref, "includeSubdirs": "0"})
             cst = cc.get("state") or {}
+            crows = (cst.get("liked") or []) + (cst.get("disliked") or []) + (cst.get("uncertain") or [])
             self.require(cc.get("hit") is True and all(
                 int(v.get("id") or 0) != mid
-                for r in ((cst.get("liked") or []) + (cst.get("disliked") or []) + (cst.get("uncertain") or []))
-                for v in (r.get("voteDetail") or [])), f"unpublished model must vanish from cached voteDetail immediately: {cst.get('counts')}")
+                for r in crows for v in (r.get("voteDetail") or [])),
+                f"paused model must vanish from cached voteDetail immediately: {cst.get('counts')}")
             self.require(not any(int(m.get("id") or 0) == mid for m in (cst.get("publishedModels") or [])),
-                         f"publishedModels in cache payload should exclude unpublished model: {cst.get('publishedModels')}")
-            # 重名保护：同名创建与同名改名返回 400（避免投票浮窗分不清两个同名模型）
-            other_name = next((m.get("name") for m in lst1["models"] if int(m.get("id") or 0) != mid and (m.get("name") or "").strip()), "主模型")
-            dup_c = self.post("/api/preference/models", {"name": other_name, "kind": "sub", "tracks": [{"path": lib1}]})
-            self.require(dup_c.status_code == 400 and "同名" in dup_c.text, f"duplicate create should be 400: {dup_c.status_code} {dup_c.text[:120]}")
-            dup_r = self.post("/api/preference/models/%d/rename" % mid, {"name": other_name})
-            self.require(dup_r.status_code == 400 and "同名" in dup_r.text, f"duplicate rename should be 400: {dup_r.status_code} {dup_r.text[:120]}")
-            # 已发布模型改选曲/重训保持已发布；草稿仍是草稿
-            pub_again = self.jpost("/api/preference/models/%d/publish" % mid, {"published": True})
-            self.require(pub_again.get("ok") and pub_again["model"]["status"] == "published", f"re-publish: {pub_again}")
-            upd_keep = self.jpost("/api/preference/models/%d/tracks" % mid, {"tracks": [{"path": lib1}, {"path": lib2}]})
-            self.require(upd_keep.get("ok") is True and upd_keep["model"]["status"] == "published",
-                         f"published model updating tracks must stay published: {upd_keep.get('model', {}).get('status')}")
-            # 旧格式（打星池指纹字符串）仍兼容：解析为打星池条目；取消发布后改选曲仍为草稿
-            self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
-            upd = self.jpost("/api/preference/models/%d/tracks" % mid,
-                             {"tracks": [x["fingerprint"] for x in liked[:1]]})
-            self.require(upd.get("ok") is True and upd["model"]["status"] == "draft" and
-                         len(upd["model"]["trainTracks"]) == 1 and upd["model"]["trainTracks"][0].get("path"),
-                         f"legacy fingerprint update should resolve to pool entry: {upd}")
-            dr = self.client.delete("/api/preference/models/%d" % mid)
-            self.require(dr.status_code == 200, f"delete model: {dr.status_code} {dr.text[:160]}")
-            d2 = dr.json()
-            self.require(d2.get("ok") is True, f"delete model: {d2}")
-            lst2 = self.jget("/api/preference/models")
-            self.require(not any(int(m["id"]) == mid for m in lst2["models"]), "deleted model should be gone")
-            return f"sub model create/train/publish/vote({st.get('modelCount')} models)/unpublish/delete"
+                         f"publishedModels in cache payload should exclude paused model: {cst.get('publishedModels')}")
+            self.require(all(len(r.get("voteDetail") or []) < mcount for r in crows if crows),
+                         "cached voteDetail length should shrink after pausing a voter")
 
-        self.check("multi-model lifecycle + voting with per-model vote detail", multi_model_lifecycle_and_vote)
+            # 暂停态改选曲保持暂停（不会意外恢复投票）；恢复打分后再改选曲保持参与打分
+            upd_paused = self.jpost("/api/preference/models/%d/tracks" % mid, {"tracks": [x["fingerprint"] for x in liked[:1]], "folders": []})
+            self.require(upd_paused.get("ok") is True and upd_paused["model"]["status"] == "draft" and
+                         len(upd_paused["model"]["trainTracks"]) == 1,
+                         f"paused model updating tracks must stay paused and support legacy fingerprints: {upd_paused.get('model', {}).get('status')}")
+            pub_again = self.jpost("/api/preference/models/%d/publish" % mid, {"published": True})
+            self.require(pub_again.get("ok") and pub_again["model"]["status"] == "published", f"resume scoring: {pub_again}")
+            upd_keep = self.jpost("/api/preference/models/%d/tracks" % mid, {"tracks": [{"path": lib1}, {"path": lib2}], "folders": []})
+            self.require(upd_keep.get("ok") is True and upd_keep["model"]["status"] == "published",
+                         f"participating model updating tracks must stay published: {upd_keep.get('model', {}).get('status')}")
+
+            # 主模型删除不会删掉主模型位（收敛为唯一主模型保留）；子模型删除彻底移除
+            dm_main = self.client.delete("/api/preference/models/%d" % int(main0["id"]))
+            self.require(dm_main.status_code == 200 and dm_main.json().get("reset") is True,
+                         f"delete main should reset/keep unique main rather than remove main slot: {dm_main.status_code}")
+            ms_after_dm = self.jget("/api/preference/models")["models"]
+            self.require(len([m for m in ms_after_dm if m.get("kind") != "sub"]) == 1,
+                         "after delete-main request there must still be exactly one main model")
+
+            dr = self.client.delete("/api/preference/models/%d" % mid)
+            self.require(dr.status_code == 200 and dr.json().get("ok") is True, f"delete sub model: {dr.status_code}")
+            lst2 = self.jget("/api/preference/models")
+            self.require(not any(int(m["id"]) == mid for m in lst2["models"]), "deleted sub model should be gone")
+            self.require(len([m for m in lst2["models"] if m.get("kind") != "sub"]) == 1, "main model still unique at end")
+            shutil.rmtree(sf_dir, ignore_errors=True)
+            # 若主模型刚才被 reset 清掉权重，末尾重新把主模型练回可用状态，避免影响后续 API 用例
+            ensure_main_ready()
+            return f"unique main + folder bind/exclude/incremental sync + auto-publish + vote invariants({mcount} models) + pause/resume"
+
+        self.check("multi-model lifecycle: unique main, folder sync, vote invariants", multi_model_lifecycle_and_vote)
 
         def settings_and_errors():
             st = self.jpost("/api/preference/settings", {"auto_train": False, "auto_threshold": 6})

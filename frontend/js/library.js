@@ -989,7 +989,7 @@ function createLibraryPanel() {
         if (chk) chk.checked = on;
       });
     }
-    if (selToolsEl) selToolsEl.classList.toggle('hidden', !selMode || pickMode);
+    if (selToolsEl) selToolsEl.classList.toggle('hidden', !selMode);
     if (selInfoEl) selInfoEl.textContent = '已选 ' + sel.size + ' 首';
     updatePickBar();
     if (typeof MoveMgr !== 'undefined') { try { MoveMgr.update(); } catch (_) {} }

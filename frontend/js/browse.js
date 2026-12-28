@@ -109,8 +109,8 @@ function createBrowseView(cfg) {
           '<span class="icon dir-icon"><span class="ph">📁</span>' +
             (isDavPath(d.path) ? '' : '<img data-thumb="' + esc(Api.folderCoverUrl(d.path)) + '" alt="" onerror="ThumbMgr.onError(this)">') +
           '</span>' +
-          '<span class="name">' + esc(d.name) + '</span>' +
-          '<span class="mtime">' + Utils.fmtTime(d.mtime) + '</span>' +
+          (cols ? dirCellsHtml(cols, d) :
+            ('<span class="name">' + esc(d.name) + '</span><span class="mtime">' + Utils.fmtTime(d.mtime) + '</span>')) +
           '</div>';
         continue;
       }
@@ -119,9 +119,10 @@ function createBrowseView(cfg) {
       // WebDAV 音频不要为每一行自动拉封面：十几个文件会同时发起远端 Range 请求，
       // 目录一打开就把 WebDAV 连接和线程打满，表现为进目录就卡死。
       const thumb = f.type === 'image' ? Api.imageUrl(f.path) : (isDavPath(f.path) ? '' : Api.thumbUrl(f.path, 48));
+      const fb = f.type === 'image' ? '🖼' : '♪';
       const icon = thumb
-        ? '<img class="row-thumb" data-thumb="' + esc(thumb) + '" alt="" onerror="ThumbMgr.onError(this)">'
-        : (f.type === 'image' ? '🖼' : '♪');
+        ? '<span class="icon-fb">' + fb + '</span><img class="row-thumb" data-thumb="' + esc(thumb) + '" alt="" onerror="ThumbMgr.onError(this)">'
+        : '<span class="icon-fb">' + fb + '</span>';
       html += '<div class="item file' + (sel ? ' sel' : '') + '" data-path="' + esc(f.path) + '">' +
         '<input type="checkbox" class="chk file-chk" data-path="' + esc(f.path) + '"' +
         (sel ? ' checked' : '') + '>' +
@@ -134,6 +135,19 @@ function createBrowseView(cfg) {
         '</div>';
     }
     return html;
+  }
+
+  function dirCellsHtml(cols, d) {
+    if (!cols || typeof cols.active !== 'function') {
+      return '<span class="name">' + esc(d.name) + '</span><span class="mtime">' + Utils.fmtTime(d.mtime) + '</span>';
+    }
+    return cols.active().map(c => {
+      const st = (typeof cols.styleFor === 'function') ? cols.styleFor(c) : '';
+      if (c.id === 'name') return '<span class="name"' + st + '>' + esc(d.name) + '</span>';
+      if (c.id === 'mtime') return '<span class="mtime"' + st + '>' + Utils.fmtTime(d.mtime) + '</span>';
+      if (c.id === 'size') return '<span class="size"' + st + '></span>';
+      return '<span class="col"' + st + '></span>';
+    }).join('');
   }
 
   function renderGrid(files, dirs) {

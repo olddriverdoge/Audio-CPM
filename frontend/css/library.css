@@ -221,8 +221,8 @@
   padding:18px 12px; text-align:center; color:var(--muted); font-size:var(--fs-compact); line-height:1.6;
 }
 @media (max-width:560px){
-  .lib-win{left:8px !important; top:64px !important; width:calc(100vw - 16px) !important;
-    height:calc(100vh - 140px) !important;}
+  .lib-win{left:8px; top:64px; width:calc(100vw - 16px);
+    height:calc(100vh - 140px) ;}
   .lib-card{padding:10px}
   .lib-row{padding:8px 6px}
 }

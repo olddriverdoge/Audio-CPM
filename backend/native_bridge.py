@@ -8,9 +8,16 @@ Java: com.github.olddriverdoge.audiocpm.AudioCpmBridge
 import json
 import logging
 import os
+import threading
 import time
 
 logger = logging.getLogger('ac2.native')
+
+# 控制指令串行锁：Starlette run_in_threadpool 会把 pause/resume/open/seek 并发分发到不同工作线程，
+# 加锁后保证按请求到达顺序进入 Java 桥（与 Java intentEpoch 双重保险）。
+# 只锁写指令，不锁 state/spectrum 轮询——否则一次慢 state 查询会挡住用户点暂停！
+_ctrl_lock = threading.RLock()
+_state_lock = threading.Lock()
 
 _open_external = None
 _has_all = None
@@ -152,7 +159,8 @@ def playback_open(path, start_ms=0, sample_rate=0, bit_depth=0, channels=0):
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        return _playback['play'](path, start_ms, sample_rate, bit_depth, channels)
+        with _ctrl_lock:
+            return _playback['play'](path, start_ms, sample_rate, bit_depth, channels)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
@@ -161,7 +169,8 @@ def playback_queue(paths, index=0, start_ms=0):
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        return _playback['queue'](paths, index, start_ms)
+        with _ctrl_lock:
+            return _playback['queue'](paths, index, start_ms)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
@@ -170,15 +179,16 @@ def playback_control(action, value=None):
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        if action == 'seek':
-            return _playback['seek'](value or 0)
-        if action == 'volume':
-            return _playback['volume'](value or 0)
-        if action == 'skip':
-            return _playback['skip'](value or 1)
-        if action == 'mode':
-            return _playback['mode'](int((value or {}).get('repeat', 0)), bool((value or {}).get('shuffle', False)))
-        return _playback[action]()
+        with _ctrl_lock:
+            if action == 'seek':
+                return _playback['seek'](value or 0)
+            if action == 'volume':
+                return _playback['volume'](value or 0)
+            if action == 'skip':
+                return _playback['skip'](value or 1)
+            if action == 'mode':
+                return _playback['mode'](int((value or {}).get('repeat', 0)), bool((value or {}).get('shuffle', False)))
+            return _playback[action]()
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
@@ -275,10 +285,15 @@ def audio_info():
 def playback_state():
     if not _playback:
         return {'ok': False, 'error': 'not_supported'}
+    if not _state_lock.acquire(blocking=False):
+        # 上一次轮询还没回来：直接跳过本次，避免 250ms 轮询在主线程繁忙时越积越多。
+        return {'ok': False, 'error': 'state_busy'}
     try:
         return _playback['state']()
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
+    finally:
+        _state_lock.release()
 
 
 # 原生 FFT 是进程级开关：主页面切后台会 setEnabled(False)，会把浮窗里的声谱
@@ -301,7 +316,8 @@ def playback_queue_play(index):
     if not _playback or 'queue_play' not in _playback:
         return {'ok': False, 'error': 'not_supported'}
     try:
-        return _playback['queue_play'](index)
+        with _ctrl_lock:
+            return _playback['queue_play'](index)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 

@@ -35,9 +35,15 @@ const WinMgr = (() => {
   }
   function totalScale(win) { return uiScale() * winScale(win); }
 
-  /* 大画布逻辑边界；视口只用于初始落位，不再限制模块坐标。 */
+  /* 浮窗可活动边界（画布坐标系）：严格落在工作台安全视口内，彻底杜绝模块被拖到屏幕外/被底栏盖住。
+     屏幕坐标 = 画布坐标 + canvasPan（transform-origin 为 top left，scale 只缩放宽高不移动左上角）。 */
   function bounds() {
-    return CANVAS;
+    try {
+      if (window.__AC2_FLOAT_MODE || document.body.classList.contains('float-mode')) return CANVAS;
+    } catch (_) {}
+    const vp = viewportBounds();
+    const p = canvasPan();
+    return {left: vp.left - p.x, top: vp.top - p.y, right: vp.right - p.x, bottom: vp.bottom - p.y};
   }
 
   /* 首次打开模块时的可视落位参考（之后位置由大画布坐标记忆） */
@@ -52,6 +58,11 @@ const WinMgr = (() => {
     if (pb && !pb.classList.contains('hidden')) {
       const t = Math.round(pb.getBoundingClientRect().top);
       if (t > top + 40) bottom = Math.min(bottom, t - GAP);
+    }
+    const dock = document.getElementById('phone-module-dock');
+    if (dock && document.body.classList.contains('phone-single')) {
+      const dt = Math.round(dock.getBoundingClientRect().top);
+      if (dt > top + 40) bottom = Math.min(bottom, dt - GAP);
     }
     return {left: GAP, top, right: vw - GAP, bottom};
   }
@@ -169,7 +180,8 @@ const WinMgr = (() => {
     function place(r, loose) {
       if (!r) return;
       const base = {x: r.x, y: r.y, w: Math.max(40, r.w), h: Math.max(40, r.h)};
-      rect = loose ? base : clampRect(base, minW, minH);
+      // loose 只放宽最小尺寸限制（横屏高度有限时仍需要），绝不跳过视口边界夹取
+      rect = clampRect(base, loose ? 40 : minW, loose ? 40 : minH);
       setRect(win, rect);
       persist();
     }
@@ -337,8 +349,8 @@ const WinMgr = (() => {
       resize.addEventListener('pointermove', e => {
         if (!rz0) return;
         const b0 = bounds();
-        rect.w = Math.max(minW, Math.min(rz0.rw + (e.clientX - rz0.x), b0.right - b0.left));
-        rect.h = Math.max(minH, Math.min(rz0.rh + (e.clientY - rz0.y), b0.bottom - b0.top));
+        rect.w = Math.max(Math.min(minW, b0.right - rect.x), Math.min(rz0.rw + (e.clientX - rz0.x), b0.right - rect.x));
+        rect.h = Math.max(Math.min(minH, b0.bottom - rect.y), Math.min(rz0.rh + (e.clientY - rz0.y), b0.bottom - rect.y));
         setRect(win, rect);
         if (opts.onRectChange) { try { opts.onRectChange(rect); } catch (_) {} }
         if (e.cancelable) e.preventDefault();
@@ -480,5 +492,5 @@ const WinMgr = (() => {
     const c = find(win);
     if (c) c.zoomAt(base, factor, sx, sy, baseScale);
   }
-  return {register, raise, reclampAll, reapplyAll, persistAll, syncRects, cancelGestures, bounds, find, place, zoomWindow};
+  return {register, raise, reclampAll, reapplyAll, persistAll, syncRects, cancelGestures, bounds, viewportBounds, find, place, zoomWindow};
 })();

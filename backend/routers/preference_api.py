@@ -83,6 +83,7 @@ async def pref_model_create(request: Request):
         tracks = data.get("trackFingerprints") or []
     out = await run_in_threadpool(
         preference.create_model, data.get("name") or "", data.get("kind") or "sub", tracks,
+        data.get("folders"), data.get("excludePaths") or [],
     )
     if not out.get("ok"):
         return _json(out, 400)
@@ -99,10 +100,49 @@ async def pref_model_rename(request: Request):
 
 async def pref_model_tracks(request: Request):
     data = await body(request)
-    tracks = data.get("tracks")
-    if tracks is None:
-        tracks = data.get("trackFingerprints") or []
-    out = await run_in_threadpool(preference.update_model_tracks, _mid(request), tracks)
+    tracks = None
+    if "tracks" in data or "trackFingerprints" in data:
+        tracks = data.get("tracks")
+        if tracks is None:
+            tracks = data.get("trackFingerprints") or []
+    folders = data.get("folders") if "folders" in data else None
+    exclude = None
+    if "excludePaths" in data:
+        exclude = data.get("excludePaths") or []
+    elif "exclude_paths" in data:
+        exclude = data.get("exclude_paths") or []
+    # 没有任何来源字段时保持旧行为：空列表
+    if tracks is None and folders is None and exclude is None:
+        tracks = []
+    out = await run_in_threadpool(
+        preference.update_model_selection, _mid(request), tracks, folders, exclude)
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_sync(request: Request):
+    out = await run_in_threadpool(preference.sync_model_sources, _mid(request))
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_pick_folders(request: Request):
+    inc = qs(request, "includeSubdirs", "0") in ("1", "true", "True")
+    out = await run_in_threadpool(preference.browse_pick_folders, qs(request, "path", "") or "", inc)
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_pick_preview(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(
+        preference.preview_selection,
+        data.get("folders") or [], data.get("tracks") or [],
+        data.get("excludePaths") or [], data.get("prevPaths"),
+    )
     if not out.get("ok"):
         return _json(out, 400)
     return _json(out)
@@ -285,6 +325,9 @@ routes = [
     Route('/api/preference/models/{model_id}/rename', pref_model_rename, methods=['POST']),
     Route('/api/preference/models/{model_id}/tracks', pref_model_tracks, methods=['POST']),
     Route('/api/preference/models/{model_id}/train', pref_model_train, methods=['POST']),
+    Route('/api/preference/models/{model_id}/sync', pref_model_sync, methods=['POST']),
+    Route('/api/preference/pick_folders', pref_pick_folders, methods=['GET']),
+    Route('/api/preference/pick_preview', pref_pick_preview, methods=['POST']),
     Route('/api/preference/models/{model_id}/publish', pref_model_publish, methods=['POST']),
     Route('/api/preference/models/{model_id}', pref_model_delete, methods=['DELETE']),
     Route('/api/preference/train', pref_train, methods=['POST']),

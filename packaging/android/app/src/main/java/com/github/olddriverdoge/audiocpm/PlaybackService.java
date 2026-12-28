@@ -50,6 +50,21 @@ public class PlaybackService extends MediaSessionService {
     private static volatile int audioSessionId = 0;
     private static volatile int preferredDeviceId = 0;
     private static volatile boolean audioFocusEnabled = false;
+    private static volatile long userIntentAtMs = 0L;
+    private static volatile long userPauseSeq = 0L;
+    private static volatile long userPlaySeq = 0L;
+    static volatile boolean pendingFgsStart = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService metaExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "acpm-meta");
+                t.setDaemon(true);
+                return t;
+            });
+    private volatile String loadingMetaPath = "";
+    private final Runnable refreshNotifRunnable = new Runnable() {
+        @Override public void run() { doRefreshNotification(); }
+    };
     private PowerManager.WakeLock wakeLock;
     private volatile String metaPath = "";
     private volatile String[] metaCache = null;
@@ -141,6 +156,10 @@ public class PlaybackService extends MediaSessionService {
         return false;
     }
     public static String getLastError() { return lastError; }
+    public static void clearError() { lastError = ""; }
+    public static long getUserIntentAtMs() { return userIntentAtMs; }
+    public static long getUserPauseSeq() { return userPauseSeq; }
+    public static long getUserPlaySeq() { return userPlaySeq; }
     public static long getErrorSeq() { return errorSeq; }
     public static int getAudioSessionId() { return audioSessionId; }
 
@@ -225,6 +244,17 @@ public class PlaybackService extends MediaSessionService {
                 // 缓冲期 isPlaying()=false 但 playWhenReady=true：继续持有 CPU 锁，
                 // 避免后台/解锁瞬间 Doze 限频断流造成「一卡一卡」；暂停立即释放。
                 setCpuAwake(playWhenReady);
+                // 统一记录用户级播放/暂停意图：无论来自 App 内、系统浮窗、通知栏、锁屏还是蓝牙耳机，
+                // 前端各 WebView 都能凭 userIntentAtMs 单调递增同步 userPaused，杜绝跨页面状态不一致。
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+                        || reason == Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE
+                        || (!playWhenReady && (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+                            || reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY))) {
+                    long now = System.currentTimeMillis();
+                    if (now > userIntentAtMs) userIntentAtMs = now;
+                    else userIntentAtMs = userIntentAtMs + 1;
+                    if (playWhenReady) userPlaySeq++; else userPauseSeq++;
+                }
                 // 通知栏按钮/图标跟着播放意图走，缓冲中不会误显示成播放按钮
                 refreshNotification();
             }
@@ -316,6 +346,13 @@ public class PlaybackService extends MediaSessionService {
     }
 
     private void refreshNotification() {
+        // 合并高频回调（onPlaybackStateChanged / onIsPlayingChanged / onPlayWhenReadyChanged
+        // 一次操作连发 3~4 次）：主线程只排一个 60ms 防抖任务，避免重复 buildNotification 塞满主线程。
+        mainHandler.removeCallbacks(refreshNotifRunnable);
+        mainHandler.postDelayed(refreshNotifRunnable, 60L);
+    }
+
+    private void doRefreshNotification() {
         MediaSession s = session;
         if (s == null || player == null) return;
         try {
@@ -331,23 +368,49 @@ public class PlaybackService extends MediaSessionService {
         if (path != null && path.equals(hintPath)) {
             return new String[]{hintTitle, hintArtist, hintComposer, hintAlbum};
         }
-        if (path != null && path.equals(metaPath) && metaCache != null) return metaCache;
-        String[] tags = new String[4];
-        MediaMetadataRetriever r = null;
+        String mp = metaPath;
+        String[] mc = metaCache;
+        if (path != null && path.equals(mp) && mc != null) return mc;
+        // 绝不在主线程调 MediaMetadataRetriever.setDataSource（大 FLAC/APE 可能阻塞数百毫秒
+        // 甚至数秒，直接把主线程 Handler 上的 bridge 调用全部拖超时）。先用文件名立即出通知，
+        // 后台线程读标签完成后再补刷通知。
+        scheduleMetaExtract(path);
+        return new String[]{"", "", "", ""};
+    }
+
+    private void scheduleMetaExtract(String path) {
+        if (path == null || path.isEmpty()) return;
+        if (path.equals(loadingMetaPath) || path.equals(hintPath)) return;
+        loadingMetaPath = path;
+        final String target = path;
         try {
-            r = new MediaMetadataRetriever();
-            r.setDataSource(path);
-            tags[0] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE));
-            tags[1] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
-            tags[2] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER));
-            tags[3] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
-        } catch (Throwable ignored) {
-        } finally {
-            if (r != null) { try { r.release(); } catch (Throwable ignored) {} }
+            metaExecutor.execute(() -> {
+                String[] tags = new String[4];
+                MediaMetadataRetriever r = null;
+                try {
+                    r = new MediaMetadataRetriever();
+                    r.setDataSource(target);
+                    tags[0] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE));
+                    tags[1] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
+                    tags[2] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COMPOSER));
+                    tags[3] = trimTag(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
+                } catch (Throwable ignored) {
+                } finally {
+                    if (r != null) { try { r.release(); } catch (Throwable ignored) {} }
+                }
+                if (target.equals(hintPath)) {
+                    // 前端 probe 元数据已经先到且更完整，不覆盖缓存旧路径
+                    if (target.equals(loadingMetaPath)) loadingMetaPath = "";
+                    return;
+                }
+                metaCache = tags;
+                metaPath = target;
+                if (target.equals(loadingMetaPath)) loadingMetaPath = "";
+                refreshNotification();
+            });
+        } catch (Throwable t) {
+            if (target.equals(loadingMetaPath)) loadingMetaPath = "";
         }
-        metaPath = path == null ? "" : path;
-        metaCache = tags;
-        return tags;
     }
 
     private static String trimTag(String value) { return value == null ? "" : value.trim(); }
@@ -386,10 +449,10 @@ public class PlaybackService extends MediaSessionService {
         PendingIntent content = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent toggle = playing
-                ? serviceAction("AUDIO_CPM_PAUSE", 11)
-                : serviceAction("AUDIO_CPM_PLAY", 15);
-        PendingIntent prev = serviceAction("AUDIO_CPM_PREV", 12);
-        PendingIntent next = serviceAction("AUDIO_CPM_NEXT", 13);
+                ? mediaButtonAction(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE)
+                : mediaButtonAction(android.view.KeyEvent.KEYCODE_MEDIA_PLAY);
+        PendingIntent prev = mediaButtonAction(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS);
+        PendingIntent next = mediaButtonAction(android.view.KeyEvent.KEYCODE_MEDIA_NEXT);
         PendingIntent floatPi = PendingIntent.getActivity(this, 14,
                 new Intent(this, MainActivity.class)
                         .setAction(MainActivity.ACTION_SHOW_FLOAT)
@@ -414,17 +477,49 @@ public class PlaybackService extends MediaSessionService {
         return b.build();
     }
 
-    private PendingIntent serviceAction(String action, int code) {
-        Intent i = new Intent(this, PlaybackService.class).setAction(action);
-        return PendingIntent.getService(this, code, i,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    /**
+     * 与 Media3 DefaultActionFactory 完全同构的通知按钮 PendingIntent：
+     * 发 ACTION_MEDIA_BUTTON 指向本 PlaybackService（MediaSessionService 原生识别并交给
+     * MediaSessionImpl 以通知栏控制器身份分发），从暂停恢复播放时用 getForegroundService，
+     * 避免 Android 8+/国产 ROM 后台 startService 限制导致点「播放」无响应。
+     */
+    // 与 Media3 DefaultActionFactory.createMediaActionPendingIntent 保持一致：
+    // ACTION_MEDIA_BUTTON + ACTION_DOWN 显式 keycode（play/pause 分开避免双击延迟）+ 官方 flags 与 requestCode=keyCode。
+    private PendingIntent mediaButtonAction(int keyCode) {
+        Intent i = new Intent(Intent.ACTION_MEDIA_BUTTON);
+        i.setComponent(new android.content.ComponentName(this, PlaybackService.class));
+        i.putExtra(Intent.EXTRA_KEY_EVENT, new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, keyCode));
+        int flags = (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+        if (Build.VERSION.SDK_INT >= 26 && keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY) {
+            return PendingIntent.getForegroundService(this, keyCode, i, flags);
+        }
+        return PendingIntent.getService(this, keyCode, i, flags);
+    }
+
+    private void ensureForegroundNow() {
+        try {
+            MediaSession s = session;
+            if (s != null) startForeground(NOTIF_ID, buildNotification(s));
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureForeground failed", t);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        // 通过 getForegroundService / startForegroundService 拉起时必须 5 秒内进入前台。
+        if (pendingFgsStart || Intent.ACTION_MEDIA_BUTTON.equals(action) || action == null) {
+            pendingFgsStart = false;
+            ensureForegroundNow();
+        }
+        if (intent != null && Intent.ACTION_MEDIA_BUTTON.equals(action)) {
+            // 交给 MediaSessionService / MediaSessionImpl 官方分发（通知栏专属控制器）。
+            super.onStartCommand(intent, flags, startId);
+            return START_NOT_STICKY;
+        }
         if (action != null && player != null) {
-            // 幂等 PAUSE / PLAY：服务重启或系统重投 intent 也绝不会把已暂停的播放拉起来。
+            // 兼容旧版已缓存的自定义 action：同样幂等、绝不在后台自启。
             if ("AUDIO_CPM_PAUSE".equals(action)) {
                 player.pause();
                 setCpuAwake(false);
@@ -432,8 +527,7 @@ public class PlaybackService extends MediaSessionService {
                 return START_NOT_STICKY;
             }
             if ("AUDIO_CPM_PLAY".equals(action)) {
-                player.play();
-                setCpuAwake(true);
+                if (!player.getPlayWhenReady()) player.play();
                 refreshNotification();
                 return START_NOT_STICKY;
             }
@@ -511,6 +605,8 @@ public class PlaybackService extends MediaSessionService {
     public void onDestroy() {
         Log.i(TAG, "PlaybackService.onDestroy");
         setCpuAwake(false);
+        mainHandler.removeCallbacks(refreshNotifRunnable);
+        try { metaExecutor.shutdownNow(); } catch (Throwable ignored) {}
         if (session != null) session.release();
         if (player != null) player.release();
         session = null;

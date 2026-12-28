@@ -145,16 +145,21 @@
     txt.className = 'vfx-row-txt';
     txt.innerHTML = '<b>' + opt.label + '</b>' + (opt.desc ? '<span>' + opt.desc + '</span>' : '');
     if (opt.desc) d.title = opt.desc;
-    var ctl = document.createElement('label');
-    ctl.className = 'vfx-switch';
-    var cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = opt.on !== false;
-    cb.dataset.fx = opt.kind || '';
-    cb.onchange = function () { opt.change && opt.change(cb.checked); };
-    var knob = document.createElement('i');
-    ctl.appendChild(cb); ctl.appendChild(knob);
-    d.appendChild(th); d.appendChild(txt); d.appendChild(ctl);
+    var ctl = null;
+    var cb = null;
+    if (typeof opt.change === 'function') {
+      ctl = document.createElement('label');
+      ctl.className = 'vfx-switch';
+      cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = opt.on !== false;
+      cb.dataset.fx = opt.kind || '';
+      cb.onchange = function () { opt.change(cb.checked); };
+      var knob = document.createElement('i');
+      ctl.appendChild(cb); ctl.appendChild(knob);
+    }
+    d.appendChild(th); d.appendChild(txt);
+    if (ctl) d.appendChild(ctl);
     if (opt.params && opt.params.length) {
       var ps = document.createElement('div');
       ps.className = 'vfx-params';
@@ -239,6 +244,7 @@
     txt.className = 'vfx-row-txt';
     txt.innerHTML = '<b>' + label + '</b>' + (hintTxt ? '<span>' + hintTxt + '</span>' : '');
     var sel = document.createElement('select');
+    sel.className = 'vfx-select';
     options.forEach(function (o) {
       var op = document.createElement('option');
       op.value = o[0]; op.textContent = o[1];
@@ -456,6 +462,7 @@
       var inp = document.createElement('input');
       inp.type = 'range';
       var rng = FxLib.OVER_KEYS[k];
+      if (!rng || !rng.length) return;
       inp.min = rng[0]; inp.max = rng[1];
       inp.step = (k === 'count') ? 1 : (k === 'size' ? 0.002 : 0.02);
       inp.dataset.key = k; inp.dataset.id = id;
@@ -477,8 +484,11 @@
       why.textContent = '自定义元素：适用场景 ' + (obj ? (obj.scenes || []).join('/') : '—') + '；当前' +
         (hit ? '正在画 ' + hit + ' 层' : '没被抽到（可在元素页把其他元素关掉，让兜底补进来）');
     } else {
-      why.textContent = '适用场景：' + info.tags.join('/') + '；色温 ' + info.tone + ' · 能量 ' + info.energy.toFixed(2) +
-        '；当前场景排名 #' + info.rank + '/' + info.of + (info.inScene ? '（匹配）' : '（非本场景，需兜底或手动启用才会出现）') +
+      var si = info || {};
+      why.textContent = '适用场景：' + ((si.tags && si.tags.length) ? si.tags.join('/') : '全部场景') +
+        '；色温 ' + (si.tone || '通用') + ' · 能量 ' + Number(si.energy || 0).toFixed(2) +
+        '；当前场景排名 #' + (si.rank || '-') + '/' + (si.of || '-') +
+        (si.inScene ? '（匹配）' : '（非本场景或未指定场景，需兜底或手动启用才会出现）') +
         '；' + (hit ? '正在画 ' + hit + ' 层' : '这一帧没有');
     }
     d.appendChild(why);
@@ -583,6 +593,36 @@
     if (changed) { var sc = $('pf-vfx-body'); if (sc) sc.scrollTop = 0; }
   }
 
+  /* 外部参数变化（封面切换、音频驱动、其它入口改开关）只原地同步 checkbox 状态，
+     绝不整表重建 DOM：否则拖动滑杆或点击开关后节点被销毁，手感断、拖拽中断、焦点丢失。 */
+  function syncFxControls() {
+    var host = $('vfx-tab-fx');
+    if (!host) return;
+    var o = (root.CoverFx && CoverFx.options()) || {};
+    var F = o.fx || {};
+    var map = {
+      master: o.on !== false,
+      shim: o.shimmer !== false,
+      shimAuto: F.shimAuto !== false,
+      light: F.light !== false,
+      relight: F.relight !== false,
+      bands: F.bands !== false,
+      gust: F.gust !== false,
+      contrast: F.contrast !== false,
+      elements: F.elements !== false
+    };
+    var nodes = host.querySelectorAll('input[data-fx]');
+    for (var i = 0; i < nodes.length; i++) {
+      var cb = nodes[i];
+      var k = cb.dataset.fx;
+      if (Object.prototype.hasOwnProperty.call(map, k) && cb.checked !== map[k]) cb.checked = map[k];
+    }
+    // 「调参」页未激活时不要重建 VfxTune，拖动其中的滑杆同理不被打断
+    if (curTab === 'tune' && root.VfxTune && VfxTune.sync) {
+      try { VfxTune.sync(); } catch (_) {}
+    }
+  }
+
   function syncAll() {
     var meta = $('pf-vfx-meta');
     var c = (root.CoverFx && CoverFx.composition) ? CoverFx.composition() : null;
@@ -590,7 +630,7 @@
       meta.textContent = (root.CoverFx && !fxOn()) ? '已关闭'
         : (c && c.tag ? (String(c.tag).split('/')[0] + ' · ' + (c.layers || []).length + ' 层') : '未播放');
     }
-    if (curTab === 'fx') paintFx();
+    if (curTab === 'fx') syncFxControls();
   }
 
   function open(on) {

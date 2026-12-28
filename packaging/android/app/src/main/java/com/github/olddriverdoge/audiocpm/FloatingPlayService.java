@@ -230,7 +230,8 @@ public class FloatingPlayService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        return START_STICKY;
+        // 悬浮窗由用户主动拉起、用户主动关闭；绝不用 START_STICKY 在系统回收后凭空复活悬浮窗。
+        return START_NOT_STICKY;
     }
 
     @Override

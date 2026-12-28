@@ -97,9 +97,21 @@ const Api = (() => {
     prefTrain: force => jpost('/api/preference/train', {force: force !== false, source: 'manual'}),
     prefTrainState: () => jfetch('/api/preference/train/state'),
     prefModels: () => jfetch('/api/preference/models'),
-    prefModelCreate: (name, kind, tracks) => jpost('/api/preference/models', {name, kind, tracks: tracks || []}),
+    prefModelCreate: (name, kind, tracks, folders, excludePaths) => jpost('/api/preference/models', {name, kind, tracks: tracks || [], folders: folders || [], excludePaths: excludePaths || []}),
     prefModelRename: (id, name) => jpost('/api/preference/models/' + enc(id) + '/rename', {name}),
-    prefModelTracks: (id, tracks) => jpost('/api/preference/models/' + enc(id) + '/tracks', {tracks: tracks || []}),
+    prefModelTracks: (id, tracks, folders, excludePaths) => {
+      const body = {};
+      if (tracks != null) body.tracks = tracks;
+      if (folders != null) body.folders = folders;
+      if (excludePaths != null) body.excludePaths = excludePaths;
+      return jpost('/api/preference/models/' + enc(id) + '/tracks', body);
+    },
+    prefModelSync: id => jpost('/api/preference/models/' + enc(id) + '/sync', {}),
+    prefPickFolders: (path, includeSubdirs) => jfetch('/api/preference/pick_folders?path=' + enc(path || '') + '&includeSubdirs=' + (includeSubdirs ? '1' : '0')),
+    prefPickPreview: (folders, tracks, excludePaths, prevPaths) => jpost('/api/preference/pick_preview', {
+      folders: folders || [], tracks: tracks || [], excludePaths: excludePaths || [],
+      prevPaths: prevPaths == null ? null : prevPaths
+    }),
     prefModelTrain: id => jpost('/api/preference/models/' + enc(id) + '/train', {}),
     prefModelPublish: (id, published) => jpost('/api/preference/models/' + enc(id) + '/publish', {published: !!published}),
     prefModelDelete: id => jfetch('/api/preference/models/' + enc(id), {method: 'DELETE'}),

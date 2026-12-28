@@ -557,19 +557,32 @@ body.float-mode #pf-resize{display:block}
 .vfx-table .vfx-hit { text-align: center; color: var(--ok-text); }
 
 /* 播放管理里的 VFX 面板（0.7.8） */
-.pf-vfx-sec { flex: 1 1 auto; min-height: 0; margin-top: 4px; display: flex; flex-direction: column; overflow: hidden; }
+.pf-vfx-sec { flex: 1 1 auto; min-height: 140px; margin-top: 4px; display: flex; flex-direction: column; overflow: hidden; }
+.pf-vfx-sec.hidden { display: none !important; }
 .pf-vfx-sec .pf-sf-head { flex: 0 0 auto; min-width: 0; }
 .pf-vfx-sec .pf-sf-toggle { min-width: 0; flex: 1 1 auto; overflow: hidden; }
 .pf-vfx-sec .pf-sf-toggle span:first-child { white-space: nowrap; }
 .pf-vfx-sec .pf-sf-toggle .pf-sf-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
 .pf-sf-head { flex-wrap: nowrap; }
 .pf-sf-toggle > span:first-child { white-space: nowrap; }
-.pf-vfx-sec .vfx-row { padding: 5px 4px; flex-wrap: nowrap; }
+.pf-vfx-sec .pf-sf-head { flex-wrap: wrap; row-gap: 4px; }
+.pf-vfx-sec .vfx-row { padding: 7px 6px; flex-wrap: wrap; row-gap: 6px; min-width: 0; }
 .pf-vfx-sec .vt-meters { grid-template-columns: 1fr; gap: 4px; }
 .pf-vfx-sec .vt-bar > span { flex: 0 0 auto; white-space: nowrap; font-size: 11px; }
-.pf-vfx-sec .vfx-row-txt { min-width: 0; }
-.pf-vfx-sec .vfx-row-txt span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
-.pf-vfx-sec .vfx-row .vfx-params, .pf-vfx-sec .vfx-row .vfx-subparams { flex-wrap: wrap; }
+.pf-vfx-sec .vfx-row-txt { min-width: 0; flex: 1 1 140px; }
+.pf-vfx-sec .vfx-row-txt span { white-space: normal; overflow: visible; text-overflow: clip; display: block; line-height: 1.4; }
+.pf-vfx-sec .vfx-row .vfx-params, .pf-vfx-sec .vfx-row .vfx-subparams {
+  flex: 1 1 100%; width: 100%; display: grid; grid-template-columns: 1fr; gap: 6px; padding: 2px 0 4px 42px;
+}
+.pf-vfx-sec .vfx-param { min-width: 0; gap: 8px; }
+.pf-vfx-sec .vfx-param > span { flex: 0 0 38px; }
+.pf-vfx-sec .vfx-param input[type=range] { flex: 1 1 auto; min-width: 40px; }
+.pf-vfx-sec .vfx-param em { flex: 0 0 38px; }
+.pf-vfx-sec .vfx-select { flex: 1 1 130px; min-width: 0; max-width: 100%; }
+.pf-vfx-sec .vfx-group-head { align-items: flex-start; gap: 4px; }
+.pf-vfx-sec .vfx-group-head .vfx-row { flex: 1 1 auto; min-width: 0; border-bottom: none; }
+.pf-vfx-sec .vfx-caret { margin-top: 12px; width: 26px; height: 26px; line-height: 24px; }
+.pf-vfx-sec .vfx-elcard .vfx-param { grid-column: 1 / -1; }
 .pf-vfx-sec .vfx-body { display: block; flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; padding-bottom: 32px; }
 /* 展开 VFx 选项面板时自动给足主体高度（不顶上方顶栏；用户手动改过内联高度时仍尊重内联） */
 .play-float.pf-vfx-open { height: min(560px, calc(100vh - 170px)); }
@@ -764,3 +777,62 @@ body.play-view-bar-wave #player-bar #pb-toggle svg{width:16px;height:16px}
   background:var(--queued-16);border-radius:7px;padding:6px 8px}
 .batch-confirm-actions{display:flex;justify-content:flex-end;gap:10px;padding-top:2px}
 .batch-confirm-actions button{min-width:88px;min-height:34px;padding:4px 12px}
+
+
+/* ================= 0.9.0 手机单主窗 · 场景模块栏 · 分组模块坞 ================= */
+.phone-dock{display:none}
+body.phone-single #phone-module-dock{display:flex;flex-direction:column;position:fixed;left:0;right:0;
+  z-index:2147482900;background:#0d1420;border-top:1px solid var(--border,#263248);
+  box-shadow:0 -6px 22px rgba(0,0,0,.42);padding-bottom:env(safe-area-inset-bottom,0px)}
+#scene-home.phone-covered{visibility:hidden;pointer-events:none}
+body.phone-single #module-fab{display:none !important}
+
+.pd-mini{display:flex;align-items:center;gap:6px;padding:5px 10px;border-bottom:1px solid rgba(38,50,72,.75);min-height:44px}
+.pd-mini-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;background:none;border:none;color:#e5edf8;
+  font-family:inherit;font-size:14px;font-weight:600;text-align:left;padding:6px 4px;cursor:pointer}
+.pd-mini-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pd-dot{width:8px;height:8px;border-radius:50%;background:#94a3b8;flex:0 0 auto}
+.pd-dot.playing{background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.65)}
+.pd-btn{flex:0 0 auto;width:40px;height:36px;border-radius:8px;border:1px solid var(--border,#263248);
+  background:#182234;color:#e5edf8;font-size:15px;font-family:inherit;cursor:pointer}
+.pd-btn:active{background:#22324b}
+.pd-play-btn{background:#1d4ed8;border-color:#3b82f6;color:#fff;font-weight:700}
+
+.pd-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;min-height:50px}
+.pd-chips{display:flex;align-items:center;gap:6px;overflow-x:auto;flex:1 1 auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.pd-chips::-webkit-scrollbar{display:none}
+.pd-chip{flex:0 0 auto;height:36px;padding:0 14px;border-radius:999px;border:1px solid #2b3a55;
+  background:#162031;color:#cbd5e1;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;white-space:nowrap}
+.pd-chip.on{background:#0ea5e9;color:#06131f;border-color:#38bdf8;box-shadow:0 2px 10px rgba(14,165,233,.28)}
+.pd-all-btn{flex:0 0 auto;height:36px;padding:0 12px;border-radius:9px;border:1px solid #3b82f6;background:#152640;
+  color:#7dd3fc;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap}
+
+/* 分组模块坞：手机为底部上拉面板，宽屏为右下分组浮层 */
+.module-menu{padding:10px;gap:8px;border-radius:14px;border:1px solid #2b3a55;background:#0f1726;
+  box-shadow:0 12px 36px rgba(0,0,0,.6);max-height:64vh;overflow-y:auto}
+.module-menu.hidden{display:none}
+.module-group{display:flex;flex-direction:column;gap:6px}
+.module-group-title{font-size:12px;color:#7dd3fc;font-weight:700;letter-spacing:.5px;padding:2px 2px 0}
+.module-group-items{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.module-item{min-width:0;width:100%;text-align:left;padding:10px 12px;border-radius:9px;border:1px solid #2a3750;
+  background:#182336;color:#e5edf8;font-size:14px;font-weight:500;font-family:inherit;cursor:pointer;
+  box-shadow:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.module-item.on{color:#38bdf8;border-color:#0ea5e9;background:#0c2d48}
+.module-jump-item{border-style:dashed;color:#a5f3fc}
+body.phone-single #module-menu{left:8px;right:8px;width:auto;max-width:none;padding:12px;z-index:2147482950}
+body.phone-single .module-item{padding:11px 10px;font-size:14px}
+
+.favbar{display:flex;flex-direction:row;align-items:center;gap:6px;padding:2px 10px;min-height:0}
+.favbar .fav-add{flex:0 0 auto;height:26px;padding:0 10px;font-size:12px;line-height:24px}
+.favbar .fav-scroll{display:flex;flex-direction:row;align-items:center;overflow-x:auto;gap:4px;min-width:0;flex:1 1 auto}
+body.phone-single #fav-bar{display:flex;flex-direction:row;align-items:center;gap:6px;padding:2px 10px;min-height:0}
+body.phone-single #fav-bar .fav-add{flex:0 0 auto;width:28px;height:26px;padding:0;line-height:24px;font-size:16px}
+body.phone-single #fav-bar .fav-scroll{display:flex;flex-direction:row;overflow-x:auto;gap:4px;min-width:0;flex:1 1 auto}
+body.phone-single #fav-bar .fav-chip{flex:0 0 auto;padding:2px 8px;font-size:12px}
+
+/* 模块坞入口收进顶部场景栏行内：彻底避免右下悬浮 ＋ 压住窗口按钮/滑杆 */
+.scene-bar #module-fab{position:static !important;left:auto !important;right:auto !important;top:auto !important;bottom:auto !important;
+  flex:0 0 auto;width:32px;height:30px;border-radius:8px;padding:0;font-size:18px;line-height:28px;display:inline-flex;
+  align-items:center;justify-content:center;transform:none !important;box-shadow:none}
+body.phone-single .scene-bar #module-fab{display:none !important}
+body:not(.phone-single) #module-menu{top:74px;right:10px;bottom:auto;max-height:calc(100vh - 88px)}

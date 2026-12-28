@@ -54,6 +54,7 @@ public final class AaudioAudioSink implements AudioSink {
     private PlaybackParameters playbackParameters = PlaybackParameters.DEFAULT;
     private boolean skipSilence;
     private AudioAttributes audioAttributes;
+    private boolean positionAdvancingSent;
 
     // 给「音频输出」面板读的只读状态
     private static volatile boolean sActive;
@@ -319,16 +320,26 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized void play() {
         if (nativeActive) {
             nativeStart(nativeHandle);
-            AudioSink.Listener l = listener;
-            if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
+            // Media3 语义：仅在“上次暂停或 flush 之后首次推进播放”时回调一次，
+            // 每次重复 play() 都回调会让时钟层反复重置起播锚点。
+            if (!positionAdvancingSent) {
+                positionAdvancingSent = true;
+                AudioSink.Listener l = listener;
+                if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
+            }
         } else {
             fallback.play();
         }
     }
 
     @Override
-    public void handleDiscontinuity() {
-        if (!nativeActive) fallback.handleDiscontinuity();
+    public synchronized void handleDiscontinuity() {
+        if (nativeActive) {
+            // 不 flush 硬件流，但媒体时间基准要跟着下一个 buffer 的 presentationTimeUs 重新锚定。
+            startMediaTimeUs = C.TIME_UNSET;
+        } else {
+            fallback.handleDiscontinuity();
+        }
     }
 
     @Override
@@ -340,14 +351,18 @@ public final class AaudioAudioSink implements AudioSink {
         }
         try {
             int guard = 0;
-            while (buffer.hasRemaining() && guard++ < 16) {
-                int before = buffer.position();
-                pipeline.queueInput(buffer);
-                drainPipeline(buffer, presentationTimeUs);
-                if (buffer.position() == before) {
-                    ByteBuffer out = pipeline.getOutput();
-                    if (!out.hasRemaining()) break;
+            while (guard++ < 4) {
+                if (buffer.hasRemaining()) pipeline.queueInput(buffer);
+                boolean fullyDrained = drainPipeline();
+                ByteBuffer out = pipeline.getOutput();
+                boolean outLeft = (out != null && out.hasRemaining());
+                if (outLeft) {
+                    // 硬件缓冲已满（nativeWrite 部分写/超时）：立刻让出渲染线程与对象锁，
+                    // 未写完的数据留在 pipeline 输出缓冲里，下一拍 ExoPlayer 再来推进。
+                    break;
                 }
+                if (!buffer.hasRemaining()) break;
+                if (!fullyDrained) break;
             }
             return !buffer.hasRemaining();
         } catch (WriteException e) {
@@ -357,11 +372,12 @@ public final class AaudioAudioSink implements AudioSink {
         }
     }
 
-    private void drainPipeline(ByteBuffer input, long presentationTimeUs) throws WriteException {
+    /** @return true 表示本轮把 pipeline 可取输出写尽；false 表示硬件缓冲满、还有剩余。 */
+    private boolean drainPipeline() throws WriteException {
         int guard = 0;
-        while (guard++ < 64) {
+        while (guard++ < 8) {
             ByteBuffer out = pipeline.getOutput();
-            if (out == null || !out.hasRemaining()) return;
+            if (out == null || !out.hasRemaining()) return true;
             int start = out.position();
             int remaining = out.remaining();
             int written;
@@ -380,24 +396,30 @@ public final class AaudioAudioSink implements AudioSink {
                 throw new WriteException(written, null, true);
             }
             if (written == 0) {
-                // 阻塞写不应返回 0；避免死循环，交给上层重试。
-                return;
+                // 硬件队列满：返回 false 让上层立即返回，禁止原地空转。
+                return false;
             }
             out.position(start + written);
+            if (written < remaining) return false; // 部分写 = 队列接近满
         }
+        ByteBuffer out = pipeline.getOutput();
+        return out == null || !out.hasRemaining();
     }
 
     @Override
-    public void playToEndOfStream() throws WriteException {
+    public synchronized void playToEndOfStream() throws WriteException {
         if (!nativeActive) { fallback.playToEndOfStream(); return; }
         pipeline.queueEndOfStream();
-        drainPipeline(null, 0);
+        drainPipeline();
         ended = true;
     }
 
     @Override
-    public boolean isEnded() {
+    public synchronized boolean isEnded() {
         if (!nativeActive) return fallback.isEnded();
+        if (ended) {
+            try { drainPipeline(); } catch (Throwable ignored) {}
+        }
         return ended && !pipeline.getOutput().hasRemaining();
     }
 
@@ -519,12 +541,14 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void pause() {
+        positionAdvancingSent = false;
         if (nativeActive) nativePause(nativeHandle);
         else fallback.pause();
     }
 
     @Override
     public synchronized void flush() {
+        positionAdvancingSent = false;
         if (nativeActive) {
             nativeFlush(nativeHandle);
             try { pipeline.flush(); } catch (Throwable ignored) {}
@@ -538,6 +562,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void reset() {
+        positionAdvancingSent = false;
         if (nativeActive && nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;

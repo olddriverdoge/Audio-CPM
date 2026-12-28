@@ -51,6 +51,7 @@
   <!-- 顶部只放场景（模块选择在右下角的模块坞） -->
   <div class="modbar scene-bar" id="scene-bar">
     <div class="scene-tabs" id="scene-tabs"></div>
+    <button type="button" class="module-fab" id="module-fab" title="展开全部功能模块">＋</button>
     <button type="button" class="scene-add" id="scene-add" title="保存当前布局到已有场景或新建场景">保存场景</button>
   </div>
 
@@ -125,15 +126,15 @@
         <div class="bpv-tags" id="browse-pref-tags"></div>
         <div class="pref-analysis-sections bpv-sections">
           <details class="pref-result-sec" id="bpv-sec-liked" open>
-            <summary class="pref-result-head"><b>可能喜欢</b><span id="bpv-liked-count">0 首</span></summary>
+            <summary class="pref-result-head"><b class="vote-sec-ico vote-sec-like">👍</b><span id="bpv-liked-count">0 首</span></summary>
             <div class="pref-result-list" id="bpv-liked-list"><div class="pref-result-empty">暂无分析结果</div></div>
           </details>
           <details class="pref-result-sec" id="bpv-sec-disliked" open>
-            <summary class="pref-result-head"><b>可能不喜欢</b><span id="bpv-disliked-count">0 首</span></summary>
+            <summary class="pref-result-head"><b class="vote-sec-ico vote-sec-dislike">👎</b><span id="bpv-disliked-count">0 首</span></summary>
             <div class="pref-result-list" id="bpv-disliked-list"><div class="pref-result-empty">暂无分析结果</div></div>
           </details>
           <details class="pref-uncertain" id="bpv-sec-uncertain" open>
-            <summary class="pref-result-head"><b>不确定</b><span id="bpv-uncertain-count">0 首</span></summary>
+            <summary class="pref-result-head"><b class="vote-sec-ico vote-sec-none">—</b><span id="bpv-uncertain-count">0 首</span></summary>
             <div class="pref-result-list" id="bpv-uncertain-list"><div class="pref-result-empty">暂无分析结果</div></div>
           </details>
         </div>
@@ -388,7 +389,6 @@
 
 
 <!-- 右下角模块坞：＋ 展开纵向模块按钮，10 秒不操作自动收回 -->
-<button type="button" class="module-fab" id="module-fab" title="展开模块">＋</button>
 <div class="module-menu hidden" id="module-menu"></div>
 
 <audio id="audio-el" preload="metadata"></audio>
@@ -709,7 +709,7 @@
     </div>
     <div class="pref-card">
       <div class="pref-section-title">我的模型
-        <button type="button" class="small primary" id="pref-model-add-btn">新建模型</button>
+        <button type="button" class="small primary" id="pref-model-add-btn">新建子模型</button>
       </div>
       <div class="pref-models-filter" id="pref-models-filter">
         <span class="seg" id="pref-models-kind-filter">
@@ -720,7 +720,7 @@
         <input type="text" id="pref-models-search" maxlength="24" placeholder="按命名筛选，便于重复训练">
       </div>
       <div class="pref-models-list" id="pref-models-list"></div>
-      <div class="pref-models-hint">只有「已发布」的模型参与打分投票（上方「参与打分」名单 = 下面带「已发布」徽标的模型）。主模型 / 子模型只区分训练曲目来源：主模型一键全选打星曲目，子模型在曲库手选；「不喜欢」曲目所有模型共享。已发布模型重训后仍为已发布，草稿训练完需点「发布」上场。</div>
+      <div class="pref-models-hint"><b>主模型（全局唯一）</b>：自动全选你的全部打星曲目 + 共享差评，决定整体喜欢/不喜欢。<br><b>子模型</b>：只学你指定的文件夹歌单风格，只投 👍 风格推荐或弃权、绝不投 👎（👎 只由主模型/你的差评决定）；训练时同样导入共享差评作负样本，重新训练自动带上歌单新增歌曲。所有模型<b>训练完自动参与打分</b>，也可「暂停打分」。</div>
     </div>
     <div class="pref-card">
       <div class="pref-section-title">AI 对我的理解 <span class="pref-report-from" id="pref-report-from"></span></div>
@@ -973,39 +973,43 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
   </div>
 </div>
 
-<!-- 多模型：新建 / 编辑训练曲目 -->
+<!-- 多模型：口味模型选曲设置 / 主模型曲目查看（全屏选曲页由 JS 动态挂载到 body） -->
 <div class="pref-overlay hidden" id="pref-model-overlay" role="dialog" aria-modal="true" aria-label="模型设置">
   <div class="pref-sheet pref-model-sheet">
     <div class="pref-sheet-head">
-      <b id="pref-model-title">新建模型</b>
-      <button type="button" class="small" id="pref-model-close">✕</button>
+      <b id="pref-model-title">新建子模型</b>
+      <button type="button" class="small" id="pref-model-close" title="关闭">✕</button>
     </div>
-    <div class="pref-model-name-row">
-      <input type="text" id="pref-model-name" maxlength="24" placeholder="模型名称，例如：夜晚安静的歌">
-    </div>
-    <div class="pref-model-kind" id="pref-model-kind">
-      <label class="pref-model-kind-opt on"><input type="radio" name="pref-model-kind" value="main" checked>
-        <span><b>主模型</b><i>曲库来源：一键全选所有打星曲目（不喜欢共享）</i></span></label>
-      <label class="pref-model-kind-opt"><input type="radio" name="pref-model-kind" value="sub">
-        <span><b>子模型</b><i>曲库来源：手动去曲库挑选已有歌曲（不喜欢共享）</i></span></label>
-    </div>
-    <div class="pref-model-kind-tip">提示：主/子只区分训练曲目怎么选；是否参与打分由模型卡上的「发布」按钮决定，新模型训练后默认是草稿，点「发布」才上场。</div>
-    <div class="pref-model-pool-head">
-      <span id="pref-model-pool-title">喜欢曲目（打星曲目）</span>
-      <span class="pref-model-pool-count" id="pref-model-pool-count">已选 0</span>
-    </div>
-    <div class="pref-model-pool" id="pref-model-pool"></div>
-    <div class="pref-model-libflow hidden" id="pref-model-libflow">
-      <div class="pref-model-libflow-actions">
-        <button type="button" class="small primary" id="pref-model-gopick">去曲库勾选</button>
-        <button type="button" class="small" id="pref-model-import">一键导入曲库已选歌曲</button>
+    <div class="pref-model-body">
+      <div class="pref-model-name-row">
+        <input type="text" id="pref-model-name" maxlength="24" placeholder="口味名称，例如：摇滚 / 夜晚安静（留空取首个歌单文件夹名）">
       </div>
-      <div class="pref-model-picked-head">已同步到该模型的曲目（点 ✕ 移除）</div>
-      <div class="pref-model-picked" id="pref-model-picked"></div>
-      <div class="pref-model-libflow-tip">勾选曲目跨文件夹累计；再次打开编辑器会自动回显，方便重复训练。</div>
+      <div id="pref-model-sub-edit">
+        <div class="pref-f-head">
+          <b>文件夹歌单（勾选文件夹即全选并绑定，下次加曲自动同步）</b>
+          <span class="pref-f-count" id="pref-model-folder-count">0 个</span>
+        </div>
+        <div class="pref-model-folders" id="pref-model-folders"></div>
+        <div class="pref-model-pick-actions">
+          <button type="button" class="small primary" id="pref-model-browse-pick">浏览文件夹歌单选曲</button>
+          <button type="button" class="small" id="pref-model-sync-now" title="把已绑定文件夹里的新增歌曲追加进当前选曲">同步文件夹新曲</button>
+        </div>
+        <div class="pref-f-head">
+          <b>单独勾选的曲目（补充单首，不随文件夹解绑丢失）</b>
+          <span class="pref-f-count" id="pref-model-picked-count">0 首</span>
+        </div>
+        <div class="pref-model-picked" id="pref-model-picked"></div>
+        <div class="pref-model-merge-sum" id="pref-model-merge-sum">当前合计 0 首曲目</div>
+      </div>
+      <div id="pref-model-main-view" class="hidden">
+        <div class="pref-main-auto-tip" id="pref-model-main-tip"></div>
+        <div class="pref-model-picked pref-model-liked-list" id="pref-model-main-liked"></div>
+      </div>
+      <div class="pref-model-dislike-note" id="pref-model-dislike-note"></div>
+      <div class="pref-model-status" id="pref-model-status"></div>
     </div>
-    <div class="pref-model-dislike-note" id="pref-model-dislike-note"></div>
     <div class="pref-sheet-actions">
+      <button type="button" class="small" id="pref-model-cancel">取消</button>
       <button type="button" class="small primary" id="pref-model-confirm">保存并训练</button>
     </div>
   </div>
@@ -1082,6 +1086,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/update.js"></script>
 <script src="/js/background.js"></script>
 <script src="/js/floatmode.js"></script>
+<script src="/js/phonework.js"></script>
 <script src="/js/app.js"></script>
 
 </body>

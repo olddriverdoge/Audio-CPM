@@ -7,7 +7,8 @@
 const Adaptive = (() => {
   const GAP = 6;
   const WIN = {
-    browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', play: 'play-float',
+    browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', library: 'fw-library', pref: 'fw-pref',
+    space: 'fw-space', analysis: 'pref-analysis', play: 'play-float',
     audio: 'audio-float', meta: 'meta-float', spectrum: 'spectrum-float', log: 'log-float'
   };
 
@@ -29,6 +30,11 @@ const Adaptive = (() => {
     if (pb && !pb.classList.contains('hidden')) {
       const t = Math.round(pb.getBoundingClientRect().top);
       if (t > top + 40) bottom = Math.min(bottom, t - GAP);
+    }
+    const dock = document.getElementById('phone-module-dock');
+    if (dock && document.body.classList.contains('phone-single')) {
+      const dt = Math.round(dock.getBoundingClientRect().top);
+      if (dt > top + 40) bottom = Math.min(bottom, dt - GAP);
     }
     return {
       left: GAP, top, right: vw - GAP, bottom,

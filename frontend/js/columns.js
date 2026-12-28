@@ -24,6 +24,7 @@ const Columns = (() => {
 
   function createColumns(storeKey) {
     let cfg = load(storeKey);
+    let runtimeIds = null;   // 会话级列序覆盖（手机列表精简列），不写 localStorage
 
     function load(storeKey) {
       const v = Store.get(storeKey, null);
@@ -47,7 +48,8 @@ const Columns = (() => {
 
     function active() {
       const out = [];
-      for (const id of cfg.ids) {
+      const list = runtimeIds || cfg.ids;
+      for (const id of list) {
         if (id.indexOf('c:') === 0) {
           const key = id.slice(2);
           const c = cfg.custom.find(x => x.key === key);
@@ -66,6 +68,7 @@ const Columns = (() => {
       save();
     }
     function move(fromId, toId) {
+      runtimeIds = null;
       if (!fromId || !toId || fromId === toId) return;
       const order = cfg.ids.slice();
       const i = order.indexOf(fromId), j = order.indexOf(toId);
@@ -79,7 +82,11 @@ const Columns = (() => {
       if (String(id).indexOf('c:') === 0) return cfg.custom.some(c => 'c:' + c.key === id);
       return PRESETS.some(p => p.id === id);
     }
+    function setRuntimeIds(ids) {
+      runtimeIds = (Array.isArray(ids) && ids.length) ? ids.slice() : null;
+    }
     function toggle(id, on) {
+      runtimeIds = null;
       if (!validId(id)) return;
       cfg.ids = cfg.ids.filter(x => x !== id);
       if (on) cfg.ids.push(id);
@@ -193,7 +200,7 @@ const Columns = (() => {
 
     const inst = {
       active, colById, headerHtml, cellsHtml, hydrate, refresh, open,
-      toggle, move, setWidth, width, tagValue, save,
+      toggle, move, setWidth, setRuntimeIds, styleFor, width, tagValue, save,
       renderSheet,
       get cfg() { return cfg; },
       get: () => ({ ids: cfg.ids.slice(), custom: cfg.custom.map(c => ({ key: c.key, label: c.label })),

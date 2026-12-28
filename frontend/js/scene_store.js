@@ -4,9 +4,11 @@ const SceneStore = (() => {
   const HIDDEN = 'ac3_scenes_hidden';
   const OVERRIDES = 'ac3_scene_overrides';   // 内置场景的用户覆盖，独立保存，升级不回写
   const LABEL = {
-    browse: '文件浏览', task: '批处理', tree: '目标目录',
+    browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', pref: '个人喜好模型',
+    space: '空间管理', analysis: '分析任务',
     meta: '元数据', spectrum: '频谱声谱', log: '日志', play: '播放管理', audio: '音频输出'
   };
+  const VALID_MODS = ['browse', 'task', 'tree', 'library', 'pref', 'space', 'analysis', 'play', 'audio', 'meta', 'log'];
   const DEFAULTS = [
     {id: 'builtin-convert', name: '文件转码', desc: '文件选择 · 批处理 · 日志', modules: ['browse', 'task', 'log']},
     {id: 'builtin-organize', name: '文件整理', desc: '文件选择 · 目标路径（移动/复制）', modules: ['browse', 'tree']},
@@ -17,6 +19,13 @@ const SceneStore = (() => {
     if (!s) return [];
     if (Array.isArray(s.modules)) return s.modules;
     return Array.isArray(s.mods) ? s.mods : [];
+  }
+  function isChineseUi() {
+    try { return !I18n || !I18n.locale || String(I18n.locale()).toLowerCase().indexOf('zh') === 0; } catch (_) { return true; }
+  }
+  function validModules(s) {
+    // spectrum 是内嵌在播放管理面板里的频谱，不是独立工作台模块；场景落模块时只取有效模块键
+    return modulesOf(s).filter(m => VALID_MODS.indexOf(m) >= 0);
   }
   function obj(key) {
     const v = Store.get(key, {});
@@ -37,7 +46,7 @@ const SceneStore = (() => {
   function sceneName(s) { return isBuiltin(s) ? tr(s.name) : String(s.name || ''); }
   function sceneDesc(s) {
     if (isBuiltin(s) && !s.custom) return tr(s.desc);
-    return modulesOf(s).map(modLabel).join(' · ');
+    return validModules(s).map(modLabel).join(' · ');
   }
 
   function all() {
@@ -74,13 +83,14 @@ const SceneStore = (() => {
   }
 
   const WIN = {
-    browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', play: 'play-float',
+    browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', library: 'fw-library', pref: 'fw-pref',
+    space: 'fw-space', analysis: 'pref-analysis', play: 'play-float',
     audio: 'audio-float', meta: 'meta-float', spectrum: 'spectrum-float', log: 'log-float'
   };
 
   function esc(s) { return Utils.escapeHtml(String(s == null ? '' : s)); }
   function tr(s) { return (typeof I18n !== 'undefined') ? I18n.t(s) : s; }
-  function modLabel(m) { return tr(LABEL[m] || m); }
+  function modLabel(m) { const nm = (typeof PhoneWork !== 'undefined' && PhoneWork.LABELS[m]) ? PhoneWork.LABELS[m] : (LABEL[m] || m); return isChineseUi() ? nm : tr(nm); }
   function isBuiltin(s) { return !!(s && String(s.id || '').indexOf('builtin-') === 0); }
 
   /* 窗口几何是 WinMgr 持久化的逻辑尺寸；scale 是该窗口自己的缩放。 */
@@ -165,12 +175,20 @@ const SceneStore = (() => {
     };
   }
 
+  function isActiveScene(s, open) {
+    const vm = validModules(s);
+    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
+      return !!(App.currentSceneId && s.id === App.currentSceneId && open.length > 0);
+    }
+    return vm.length === open.length && vm.every(m => open.indexOf(m) >= 0);
+  }
+
   function renderTabs() {
     const tabs = document.getElementById('scene-tabs');
     if (!tabs) return;
     const open = (App.openModules ? App.openModules() : []);
     tabs.innerHTML = all().map(s => {
-      const active = modulesOf(s).length === open.length && modulesOf(s).every(m => open.indexOf(m) >= 0);
+      const active = isActiveScene(s, open);
       return '<button type="button" class="scene-chip' + (active ? ' on' : '') + '" data-scene-id="' +
         esc(s.id) + '" title="' + esc(modulesOf(s).map(modLabel).join(' · ')) + '">' +
         '<span class="scene-name">' + esc(sceneName(s)) + '</span>' +
@@ -186,8 +204,8 @@ const SceneStore = (() => {
     if (!grid) return;
     const open = (App.openModules ? App.openModules() : []);
     grid.innerHTML = all().map(s => {
-      const active = modulesOf(s).length === open.length && modulesOf(s).every(m => open.indexOf(m) >= 0);
-      const desc = modulesOf(s).map(modLabel).join(' · ');
+      const active = isActiveScene(s, open);
+      const desc = validModules(s).map(modLabel).join(' · ');
       return '<div class="sh-card' + (active ? ' on' : '') + '" data-id="' + esc(s.id) + '">' +
         '<span class="sh-name">' + esc(sceneName(s)) + '</span>' +
         '<span class="sh-desc">' + esc(sceneDesc(s)) + '</span>' +
@@ -198,7 +216,17 @@ const SceneStore = (() => {
 
   function apply(s) {
     if (!s) return;
+    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
+      const mods = validModules(s);
+      if (!mods.length) return;
+      try { if (App.setCanvasPan) App.setCanvasPan(0, 0, false); } catch (_) {}
+      if (typeof PhoneWork !== 'undefined' && PhoneWork.openScene) PhoneWork.openScene(mods, s.id);
+      else if (App.openModule) App.openModule(mods[0]);
+      setTimeout(render, 80);
+      return;
+    }
     if (App.closeAllModules) App.closeAllModules();
+    try { if (App.applyCanvasPan) App.applyCanvasPan(0, 0, false); } catch (_) {}
     // 内置场景只有在用户覆盖过（custom=true）时才恢复几何；默认定义永远不能
     // 覆盖用户历史保存的窗口位置/大小/scale。
     const fitted = (typeof Adaptive !== 'undefined' && s.viewport)
@@ -214,7 +242,7 @@ const SceneStore = (() => {
         Store.set('ac3_geo_' + id, fitted.geo[id]);
       });
     }
-    modulesOf(s).forEach(m => setTimeout(() => App.openModule(m), 0));
+    validModules(s).forEach(m => setTimeout(() => App.openModule(m), 0));
     setTimeout(render, 80);
     // 只有用户自己的场景（或已覆盖过的内置场景）才落它保存的几何。
     // 内置场景的默认定义永远不能覆盖用户历史尺寸，也不再调用 fitCurrent
@@ -335,6 +363,10 @@ const SceneStore = (() => {
      视口变化只允许把跑出屏幕的窗口收回、或真正转屏时重排，
      绝不把用户调过的尺寸/位置覆盖成场景默认值。 */
   function fitCurrent(opts) {
+    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
+      if (App.placePhoneMain) App.placePhoneMain();
+      return true;
+    }
     const force = !!(opts && opts.force);
     if (typeof Adaptive === 'undefined' || typeof WinMgr === 'undefined') return false;
     const mods = (App.openModules ? App.openModules() : []);
@@ -344,12 +376,21 @@ const SceneStore = (() => {
     /* 真正转屏且横屏时才按左右分列重排；其余情况只把跑出可视区的窗口
        收回来，绝不因为窗口之间正常重叠/顺序而重排成默认尺寸。 */
     if (force && Adaptive.isLandscape(vp)) {
-      const live = snapshotGeo(mods);
+      const live = {};
+      mods.forEach(m => {
+        const id = WIN[m];
+        const el = id && document.getElementById(id);
+        const ctl = el && WinMgr.find(el);
+        if (ctl && ctl.rect) {
+          try { el.style.setProperty('--win-scale', '1'); } catch (_) {}
+          live[id] = {x: ctl.rect.x, y: ctl.rect.y, w: ctl.rect.w, h: ctl.rect.h, scale: 1};
+        }
+      });
       if (!Object.keys(live).length) return false;
-      const fitted = Adaptive.fitScene({modules: mods, geo: live,
-        uiScale: (App.currentUiScale ? App.currentUiScale() : 1)}, vp, {force: true});
-      const z = Number(fitted.uiScale) || 1;
-      if (App.commitUiScale) { try { App.commitUiScale(z); } catch (_) {} }
+      if (App.setUiScale) { try { App.setUiScale(1, false); } catch (_) {} }
+      if (App.applyCanvasPan) { try { App.applyCanvasPan(0, 0, false); } catch (_) {} }
+      const fitted = Adaptive.fitScene({modules: mods, geo: live, uiScale: 1}, vp, {force: true});
+      const z = 1;
       Object.keys(fitted.geo || {}).forEach(id => {
         const g = fitted.geo[id];
         const el = document.getElementById(id);

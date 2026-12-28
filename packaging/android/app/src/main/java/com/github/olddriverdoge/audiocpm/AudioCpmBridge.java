@@ -332,11 +332,20 @@ public class AudioCpmBridge {
 
     @SuppressWarnings("unchecked")
     private static <T> T onMain(Fn<T> fn, T fallback) {
+        // 读快照默认 1.5s 超时：主线程短暂繁忙时快速失败，绝不让轮询任务堆积；
+        // 超时后任务在 runnable 里被 cancelled 拦截，不会迟到执行造成意外自播。
+        return onMain(fn, fallback, 1500L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T onMain(Fn<T> fn, T fallback, long timeoutMs) {
         final Object[] out = new Object[1];
         final CountDownLatch latch = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
-                out[0] = fn.run();
+                if (!cancelled.get()) out[0] = fn.run();
             } catch (Throwable t) {
                 out[0] = t;
             } finally {
@@ -344,13 +353,24 @@ public class AudioCpmBridge {
             }
         });
         try {
-            latch.await(3, TimeUnit.SECONDS);
+            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) cancelled.set(true);
         } catch (InterruptedException ignored) {
+            cancelled.set(true);
+            Thread.currentThread().interrupt();
         }
         Object v = out[0];
-        if (v == null || v instanceof Throwable) return fallback;
+        if (v == null || v instanceof Throwable) {
+            if (v instanceof Throwable) Log.w(TAG, "onMain exec error", (Throwable) v);
+            return fallback;
+        }
         return (T) v;
     }
+
+    // 用户意图代次与原生侧暂停意图：所有播放/暂停/恢复/停止指令都在发起时递增 epoch，
+    // 主线程真正执行前校验 epoch —— 后发出的用户意图永远压过先发出但还没执行的指令。
+    private static final java.util.concurrent.atomic.AtomicLong intentEpoch =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static volatile boolean userPausedNative = false;
 
     private static ExoPlayer waitPlayer() {
         for (int i = 0; i < 60; i++) {
@@ -362,11 +382,21 @@ public class AudioCpmBridge {
     }
 
     private static boolean ensureService(Context ctx) {
+        ExoPlayer existing = PlaybackService.getPlayer();
+        if (existing != null) return true;
         try {
             ctx.startService(new Intent(ctx, PlaybackService.class));
             return waitPlayer() != null;
         } catch (Throwable t) {
-            return false;
+            try {
+                PlaybackService.pendingFgsStart = true;
+                androidx.core.content.ContextCompat.startForegroundService(
+                        ctx, new Intent(ctx, PlaybackService.class));
+                return waitPlayer() != null;
+            } catch (Throwable t2) {
+                Log.w(TAG, "ensureService failed", t2);
+                return false;
+            }
         }
     }
 
@@ -407,6 +437,8 @@ public class AudioCpmBridge {
         try {
             Context ctx = AudioCpmApp.get();
             if (ctx == null) { Log.w(TAG, "play: no context"); return "{\"ok\":false,\"error\":\"no context\"}"; }
+            final long ep = intentEpoch.incrementAndGet();
+            userPausedNative = false;
             if (!ensureService(ctx)) {
                 Log.w(TAG, "play: service unavailable");
                 return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
@@ -417,15 +449,19 @@ public class AudioCpmBridge {
             sBitDepth = bitDepth;
             sChannels = channels;
             Boolean ok = onMain(() -> {
+                if (ep != intentEpoch.get() || userPausedNative) return false;
                 ExoPlayer p = PlaybackService.getPlayer();
+                if (p == null) return false;
+                PlaybackService.clearError();
                 p.setMediaItem(MediaItem.fromUri(Uri.fromFile(f)));
                 // 先 seek 再 prepare：对已有 Sink 直接 seek 会触发 flush，
                 // 部分 AAudio 设备会阻塞；新起播场景在 prepare 前设置起点最稳。
                 if (startMs > 0) p.seekTo(startMs);
                 p.prepare();
+                if (ep != intentEpoch.get() || userPausedNative) { p.pause(); return false; }
                 p.play();
                 return true;
-            }, false);
+            }, false, 15000L);
             Log.i(TAG, "play " + path + " startMs=" + startMs + " -> " + ok);
             return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"play failed\"}";
         } catch (Throwable t) {
@@ -444,9 +480,30 @@ public class AudioCpmBridge {
         }
     }
 
-    public static String pause() { return simpleVoid(() -> { ExoPlayer p = PlaybackService.getPlayer(); if (p != null) p.pause(); }); }
-    public static String resume() { return simpleVoid(() -> { ExoPlayer p = PlaybackService.getPlayer(); if (p != null) p.play(); }); }
-    public static String stop() { return simpleVoid(() -> { ExoPlayer p = PlaybackService.getPlayer(); if (p != null) { p.stop(); p.clearMediaItems(); } }); }
+    public static String pause() {
+        final long ep = intentEpoch.incrementAndGet();
+        userPausedNative = true;
+        return simpleVoid(() -> {
+            if (ep != intentEpoch.get()) return; // 后面已有更新的播放指令，过期 pause 不执行
+            ExoPlayer p = PlaybackService.getPlayer();
+            if (p != null) p.pause();
+        });
+    }
+    public static String resume() {
+        final long ep = intentEpoch.incrementAndGet();
+        userPausedNative = false;
+        PlaybackService.clearError();
+        return simpleVoid(() -> {
+            if (ep != intentEpoch.get() || userPausedNative) return;
+            ExoPlayer p = PlaybackService.getPlayer();
+            if (p != null) p.play();
+        });
+    }
+    public static String stop() {
+        intentEpoch.incrementAndGet();
+        userPausedNative = true;
+        return simpleVoid(() -> { ExoPlayer p = PlaybackService.getPlayer(); if (p != null) { p.stop(); p.clearMediaItems(); } });
+    }
     public static String seek(int ms) {
         // 清零放到主线程外（纯赋值），主线程 runnable 只留 seekTo，尽量缩短 UI 线程占用
         try { SpectrumProcessor.clear(); } catch (Throwable ignored) {}
@@ -488,7 +545,7 @@ public class AudioCpmBridge {
 
     private interface VoidFn { void run() throws Exception; }
     private static String simpleVoid(VoidFn fn) {
-        Boolean ok = onMain(() -> { fn.run(); return true; }, false);
+        Boolean ok = onMain(() -> { fn.run(); return true; }, false, 15000L);
         return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"playback unavailable\"}";
     }
 
@@ -526,7 +583,10 @@ public class AudioCpmBridge {
     }
 
     public static String queuePlay(int index) {
+        final long ep = intentEpoch.incrementAndGet();
+        userPausedNative = false;
         return simpleVoid(() -> {
+            if (ep != intentEpoch.get() || userPausedNative) return;
             ExoPlayer p = PlaybackService.getPlayer();
             if (p == null) throw new IllegalStateException("not playing");
             p.seekTo(Math.max(0, index), 0L);
@@ -588,6 +648,10 @@ public class AudioCpmBridge {
                     : sBitDepth;
             return "{\"ok\":true,\"positionMs\":" + pos + ",\"durationMs\":" + dur
                     + ",\"playing\":" + playing + ",\"playWhenReady\":" + wantPlay + ",\"index\":" + idx
+                    + ",\"userIntentAtMs\":" + PlaybackService.getUserIntentAtMs()
+                    + ",\"userPauseSeq\":" + PlaybackService.getUserPauseSeq()
+                    + ",\"userPlaySeq\":" + PlaybackService.getUserPlaySeq()
+                    + ",\"bridgeUserPaused\":" + userPausedNative
                     + ",\"path\":\"" + esc(cur) + "\""
                     + ",\"playbackState\":" + pbState + ",\"volume\":" + vol
                     + ",\"error\":\"" + esc(PlaybackService.getLastError()) + "\""
@@ -608,6 +672,8 @@ public class AudioCpmBridge {
         try {
             Context ctx = AudioCpmApp.get();
             if (ctx == null) return "{\"ok\":false,\"error\":\"no context\"}";
+            final long ep = intentEpoch.incrementAndGet();
+            userPausedNative = false;
             if (!ensureService(ctx)) return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
             final List<MediaItem> items = new ArrayList<>();
             for (String path : paths) {
@@ -618,12 +684,16 @@ public class AudioCpmBridge {
             if (items.isEmpty()) return "{\"ok\":false,\"error\":\"queue empty\"}";
             final int idx = Math.max(0, Math.min(items.size() - 1, startIndex));
             Boolean ok = onMain(() -> {
+                if (ep != intentEpoch.get() || userPausedNative) return false;
                 ExoPlayer p = PlaybackService.getPlayer();
+                if (p == null) return false;
+                PlaybackService.clearError();
                 p.setMediaItems(items, idx, Math.max(0, startMs));
                 p.prepare();
+                if (ep != intentEpoch.get() || userPausedNative) { p.pause(); return false; }
                 p.play();
                 return true;
-            }, false);
+            }, false, 15000L);
             Log.i(TAG, "queue size=" + items.size() + " index=" + idx + " -> " + ok);
             return ok ? "{\"ok\":true,\"size\":" + items.size() + ",\"index\":" + idx + "}"
                     : "{\"ok\":false,\"error\":\"queue failed\"}";

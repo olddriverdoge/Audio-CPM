@@ -47,7 +47,7 @@
 .space-notes b{color:var(--glass-75); font-weight:500}
 .space-empty{padding:12px 8px; color:var(--muted); font-size:var(--fs-compact); text-align:center}
 @media (max-width:560px){
-  .space-win{left:8px !important; top:64px !important; width:calc(100vw - 16px) !important; height:calc(100vh - 140px) !important}
+  .space-win{left:8px; top:64px; width:calc(100vw - 16px); height:calc(100vh - 140px)}
   .space-row{flex-wrap:wrap}
   .space-row-side{width:100%; justify-content:flex-end}
 }
