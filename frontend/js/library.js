@@ -82,7 +82,7 @@ function createLibraryPanel() {
   let browseRoots = [];
   /* 曲库多选：与文件管理长期共用的 MoveMgr 联动，选中项为曲目路径 local:/... */
   let selMode = false;
-  const sel = new Set();
+  let sel = new Set();
   let libPress = null;
   let libSuppressClickUntil = 0;
   let fields = Store.get('ac3_library_fields', DEFAULT_FIELDS);
@@ -955,6 +955,29 @@ function createLibraryPanel() {
 
   function closePicker() { if (pickerEl) pickerEl.classList.add('hidden'); }
 
+  /* ---- 模型选曲勾选态：跨视图/文件夹累计勾选，回到训练面板一键导入 ---- */
+  let pickMode = false;
+  let pickTitle = '';
+  function updatePickBar() {
+    const bar = document.getElementById('lib-pick-bar');
+    const info = document.getElementById('lib-pick-info');
+    if (bar) bar.classList.toggle('hidden', !pickMode);
+    if (info) info.textContent = '正在为「' + pickTitle + '」选曲 · 已勾选 ' + sel.size + ' 首';
+  }
+  function enterPick(paths, title) {
+    pickMode = true;
+    pickTitle = title || '模型';
+    sel = new Set((paths || []).filter(Boolean));
+    selMode = true; // 进入待勾选状态：行内显示勾选框
+    syncSelectionUI();
+  }
+  function exitPick() {
+    pickMode = false;
+    pickTitle = '';
+    clearSel();
+  }
+  function pickActive() { return pickMode; }
+
   /* ---- 曲库多选：长按进入；选中变化同步给 MoveMgr；0 选中自动退出多选 ---- */
   function syncSelectionUI() {
     if (listEl) {
@@ -966,13 +989,14 @@ function createLibraryPanel() {
         if (chk) chk.checked = on;
       });
     }
-    if (selToolsEl) selToolsEl.classList.toggle('hidden', !selMode);
+    if (selToolsEl) selToolsEl.classList.toggle('hidden', !selMode || pickMode);
     if (selInfoEl) selInfoEl.textContent = '已选 ' + sel.size + ' 首';
+    updatePickBar();
     if (typeof MoveMgr !== 'undefined') { try { MoveMgr.update(); } catch (_) {} }
   }
   function clearSel() {
     sel.clear();
-    selMode = false;
+    selMode = !!pickMode; // 模型选曲态下保持待勾选状态
     syncSelectionUI();
   }
   function toggleSel(path) {
@@ -1108,19 +1132,19 @@ function createLibraryPanel() {
       if (Date.now() < libSuppressClickUntil) { e.preventDefault(); e.stopPropagation(); return; }
       const folderRow = e.target.closest('.lib-folder-row[data-dir-path]');
       if (folderRow) {
-        if (selMode) return; // 多选态不进入/返回目录，避免隐藏的选中项被误操作
+        if (selMode && !pickMode) return; // 多选态不进入/返回目录，避免隐藏的选中项被误操作；模型选曲态允许跨目录
         goFolder(folderRow.dataset.dirPath || '');
         return;
       }
       const grp = e.target.closest('.lib-group-row');
       if (grp && grp.dataset.groupKey !== undefined) {
-        if (selMode) return;
+        if (selMode && !pickMode) return;
         goGroup(grp.dataset.groupKey, grp.dataset.groupLabel || grp.dataset.groupKey);
         return;
       }
       const row = e.target.closest('.lib-row[data-path]');
       if (!row || !row.dataset.path) {
-        if (selMode) clearSel();
+        if (selMode && !pickMode) clearSel();
         return;
       }
       const path = row.dataset.path;
@@ -1158,6 +1182,12 @@ function createLibraryPanel() {
   if (selClearBtn) selClearBtn.addEventListener('click', e => {
     e.preventDefault(); e.stopPropagation();
     clearSel();
+  });
+  const pickDoneBtn = document.getElementById('lib-pick-done');
+  if (pickDoneBtn) pickDoneBtn.addEventListener('click', e => {
+    e.preventDefault(); e.stopPropagation();
+    // 回到模型训练面板：编辑器里的「一键导入曲库已选歌曲」负责导入
+    if (typeof App !== 'undefined') { try { App.openModule('pref'); } catch (_) {} }
   });
 
   if (scanBtn) scanBtn.addEventListener('click', () => startScan(false));
@@ -1334,5 +1364,6 @@ function createLibraryPanel() {
 
   return Object.assign(fw, {back, canBack, backLabel, go, goFolder, selected,
     currentDir: () => browseDir,
-    clearSelection: clearSel, refreshAfterMove});
+    clearSelection: clearSel, refreshAfterMove,
+    enterPick, exitPick, pickActive});
 }

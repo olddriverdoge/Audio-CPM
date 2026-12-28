@@ -476,7 +476,7 @@ const PrefUI = (() => {
   /* ---------- 多模型管理（主模型 / 子模型、发布、追加重训） ---------- */
   let modelsData = null;
   let modelPollTimer = 0;
-  const modelEdit = {mode: 'create', id: 0, kind: 'main', fps: new Set()};
+  const modelEdit = {mode: 'create', id: 0, kind: 'main', fps: new Set(), tracks: new Map()};
 
   function modelDisplayName(m) {
     return (m && m.name) ? m.name : ((m && m.kind === 'sub') ? '子模型' : '主模型');
@@ -498,6 +498,9 @@ const PrefUI = (() => {
     renderModels();
   }
 
+  let modelKindFilter = 'all';
+  let modelSearch = '';
+
   function renderModels() {
     const el = document.getElementById('pref-models-list');
     if (!el) return;
@@ -507,10 +510,15 @@ const PrefUI = (() => {
     const dislikedTotal = (d.pools && d.pools.disliked) ? d.pools.disliked.length : 0;
     const busy = !!tr.running;
     const trainMid = busy ? Number(tr.modelId || 0) : 0;
-    const models = d.models || [];
+    const kw = modelSearch.trim().toLowerCase();
+    let models = (d.models || []).filter(m =>
+      (modelKindFilter === 'all' || (m.kind || 'main') === modelKindFilter) &&
+      (!kw || ((m.name || '') + ' ' + (modelDisplayName(m) || '')).toLowerCase().indexOf(kw) >= 0));
     if (!models.length) {
-      el.innerHTML = '<div class="pref-models-empty">还没有命名模型。点「新建模型」，按不同喜欢类别分别训练；打星曲目 ' +
-        likedTotal + ' 首，不喜欢曲目 ' + dislikedTotal + ' 首（所有模型共享）。</div>';
+      el.innerHTML = '<div class="pref-models-empty">' + ((d.models || []).length
+        ? '没有匹配当前筛选的模型。'
+        : '还没有命名模型。点「新建模型」，按不同喜欢类别分别训练；打星曲目 ' + likedTotal +
+          ' 首，不喜欢曲目 ' + dislikedTotal + ' 首（所有模型共享）。') + '</div>';
       return;
     }
     el.innerHTML = models.map(m => {
@@ -544,33 +552,95 @@ const PrefUI = (() => {
 
   function renderModelPool() {
     const box = document.getElementById('pref-model-pool');
+    const poolHead = box ? box.closest('.pref-model-sheet').querySelector('.pref-model-pool-head') : null;
+    const libflow = document.getElementById('pref-model-libflow');
+    const poolTitle = document.getElementById('pref-model-pool-title');
     const note = document.getElementById('pref-model-dislike-note');
     const liked = (modelsData && modelsData.pools && modelsData.pools.liked) || [];
     const disliked = (modelsData && modelsData.pools && modelsData.pools.disliked) || [];
     if (note) note.textContent = '不喜欢曲目所有模型共享：' + disliked.length + ' 首，训练时自动带上';
+    const main = modelEdit.kind === 'main';
+    if (poolHead) poolHead.classList.toggle('hidden', !main);
+    if (box) box.classList.toggle('hidden', !main);
+    if (libflow) libflow.classList.toggle('hidden', main);
+    if (poolTitle) poolTitle.textContent = '喜欢曲目（打星曲目，主模型一键全选）';
+    if (main) {
+      const ov = document.getElementById('pref-model-overlay');
+      if (ov) ov.classList.remove('picking');
+    }
+    if (!main) { renderPicked(); updatePoolCount(); return; }
     if (!box) return;
     if (!liked.length) {
-      box.innerHTML = '<div class="pref-models-empty">还没有打星的曲目。先到播放页或曲库给喜欢的歌打星，再来建模型。</div>';
+      box.innerHTML = '<div class="pref-models-empty">还没有打星的曲目。先到播放页或曲库给喜欢的歌打星，再来建主模型。</div>';
+      modelEdit.fps = new Set();
       updatePoolCount();
       return;
     }
-    const main = modelEdit.kind === 'main';
     box.innerHTML = liked.map(l => {
       const chk = main || modelEdit.fps.has(l.fingerprint);
       const sub = [l.artist, l.album].filter(Boolean).join(' · ');
       return '<label class="pref-model-track' + (chk ? ' on' : '') + '">' +
-        '<input type="checkbox" data-fp="' + esc(l.fingerprint) + '"' + (chk ? ' checked' : '') + (main ? ' disabled' : '') + '>' +
+        '<input type="checkbox" data-fp="' + esc(l.fingerprint) + '"' + (chk ? ' checked' : '') + ' disabled>' +
         '<span class="pref-model-track-main"><b>' + esc(l.title || '未命名曲目') + '</b>' +
         (sub ? '<i>' + esc(sub) + '</i>' : '') + '</span>' +
         '<span class="pref-model-track-star">★' + Number(l.rating || 0) + '</span></label>';
     }).join('');
-    if (main) modelEdit.fps = new Set(liked.map(l => l.fingerprint));
+    modelEdit.fps = new Set(liked.map(l => l.fingerprint));
+    updatePoolCount();
+  }
+
+  function renderPicked() {
+    const box = document.getElementById('pref-model-picked');
+    if (!box) return;
+    const arr = Array.from(modelEdit.tracks.values());
+    if (!arr.length) {
+      box.innerHTML = '<div class="pref-models-empty">还没有同步曲目：点「去曲库勾选」，在曲库任意视图/文件夹勾选歌曲，再回来点「一键导入曲库已选歌曲」。</div>';
+      updatePoolCount();
+      return;
+    }
+    box.innerHTML = arr.map(t => {
+      return '<div class="pref-model-picked-item" data-pick-path="' + esc(t.path) + '">' +
+        '<span class="pref-model-picked-title">' + esc(t.title || Utils.basename(t.path)) + '</span>' +
+        '<button type="button" class="small pref-model-picked-del" data-pick-path="' + esc(t.path) + '" title="移除">✕</button></div>';
+    }).join('');
     updatePoolCount();
   }
 
   function updatePoolCount() {
     const n = document.getElementById('pref-model-pool-count');
-    if (n) n.textContent = '已选 ' + modelEdit.fps.size;
+    if (n) n.textContent = modelEdit.kind === 'main' ? '已选 ' + modelEdit.fps.size : '已同步 ' + modelEdit.tracks.size;
+  }
+
+  function libPanel() {
+    try { return (typeof App !== 'undefined' && App.libraryPanel) ? App.libraryPanel() : null; } catch (_) { return null; }
+  }
+
+  function startLibPick() {
+    // 选中子模型训练/选曲：自动拉起曲库并进入待勾选状态（跨文件夹累计）
+    const lp = libPanel();
+    if (!lp || typeof lp.enterPick !== 'function') { Utils.toast('曲库未初始化', 'warn'); return; }
+    const ov = document.getElementById('pref-model-overlay');
+    if (ov) ov.classList.add('picking');
+    const name = (document.getElementById('pref-model-name') || {}).value || modelEdit.title || '子模型';
+    const paths = Array.from(modelEdit.tracks.keys());
+    try { App.openModule('library'); } catch (_) {}
+    lp.enterPick(paths, name.trim() || '子模型');
+  }
+
+  function importLibPick() {
+    const lp = libPanel();
+    if (!lp || typeof lp.selected !== 'function') { Utils.toast('曲库未初始化', 'warn'); return; }
+    const paths = lp.selected() || [];
+    if (!paths.length) { Utils.toast('曲库里还没有勾选歌曲，先点「去曲库勾选」', 'warn'); return; }
+    let added = 0;
+    paths.forEach(p => {
+      if (!modelEdit.tracks.has(p)) {
+        modelEdit.tracks.set(p, {path: p, title: ''});
+        added++;
+      }
+    });
+    renderPicked();
+    Utils.toast('已导入曲库勾选的 ' + paths.length + ' 首（新增 ' + added + ' 首），点击「保存并训练」生效');
   }
 
   async function openModelEditor(mode, model) {
@@ -579,7 +649,14 @@ const PrefUI = (() => {
     modelEdit.mode = mode || 'create';
     modelEdit.id = model ? Number(model.id) : 0;
     modelEdit.kind = model ? (model.kind || 'sub') : 'main';
-    modelEdit.fps = new Set(model && model.trainTracks ? model.trainTracks : []);
+    modelEdit.title = model ? (model.name || '') : '';
+    modelEdit.fps = new Set();
+    modelEdit.tracks = new Map();
+    if (model && model.trainTracks) {
+      model.trainTracks.forEach(t => {
+        if (t && t.path) modelEdit.tracks.set(t.path, {path: t.path, title: t.title || ''});
+      });
+    }
     const ov = document.getElementById('pref-model-overlay');
     const title = document.getElementById('pref-model-title');
     const nameBox = document.getElementById('pref-model-name');
@@ -595,30 +672,39 @@ const PrefUI = (() => {
         r.checked = (r.value === modelEdit.kind);
         r.disabled = edit;
       });
+      kindEl.querySelectorAll('.pref-model-kind-opt').forEach(l => {
+        l.classList.toggle('on', l.querySelector('input').value === modelEdit.kind);
+      });
     }
     renderModelPool();
     if (ov) ov.classList.remove('hidden');
+    if (modelEdit.kind === 'sub') startLibPick();
   }
 
   function closeModelEditor() {
     const ov = document.getElementById('pref-model-overlay');
-    if (ov) ov.classList.add('hidden');
+    if (ov) { ov.classList.add('hidden'); ov.classList.remove('picking'); }
+    const lp = libPanel();
+    if (lp && typeof lp.exitPick === 'function' && lp.pickActive()) lp.exitPick();
   }
 
   async function saveModelEditor() {
     const nameBox = document.getElementById('pref-model-name');
-    const fps = Array.from(modelEdit.fps);
+    const payload = modelEdit.kind === 'main'
+      ? []   // 主模型：后端一键全选全部打星曲目
+      : Array.from(modelEdit.tracks.values()).map(t => ({path: t.path, title: t.title || ''}));
     let id = modelEdit.id;
     try {
       if (modelEdit.mode === 'create') {
         const name = ((nameBox && nameBox.value) || '').trim();
         if (!name) { Utils.toast('请先给模型起个名字', 'warn'); return; }
-        if (!fps.length && modelEdit.kind !== 'main') { Utils.toast('请至少勾选一首喜欢的曲目', 'warn'); return; }
-        const r = await Api.prefModelCreate(name, modelEdit.kind, fps);
+        if (modelEdit.kind !== 'main' && !payload.length) { Utils.toast('请先到曲库勾选歌曲并「一键导入」', 'warn'); return; }
+        const r = await Api.prefModelCreate(name, modelEdit.kind, payload);
         if (!r || !r.ok || !r.model) throw new Error((r && r.error) || '创建失败');
         id = Number(r.model.id);
       } else {
-        const r = await Api.prefModelTracks(id, fps);
+        if (modelEdit.kind !== 'main' && !payload.length) { Utils.toast('请先到曲库勾选歌曲并「一键导入」', 'warn'); return; }
+        const r = await Api.prefModelTracks(id, payload);
         if (!r || !r.ok) throw new Error((r && r.error) || '保存失败');
       }
       closeModelEditor();
@@ -708,6 +794,16 @@ const PrefUI = (() => {
   function bindModels() {
     const add = document.getElementById('pref-model-add-btn');
     if (add) add.addEventListener('click', () => openModelEditor('create'));
+    const kf = document.getElementById('pref-models-kind-filter');
+    if (kf) kf.addEventListener('click', e => {
+      const b = e.target.closest ? e.target.closest('[data-mf-kind]') : null;
+      if (!b) return;
+      modelKindFilter = b.dataset.mfKind || 'all';
+      kf.querySelectorAll('[data-mf-kind]').forEach(x => x.classList.toggle('active', x === b));
+      renderModels();
+    });
+    const se = document.getElementById('pref-models-search');
+    if (se) se.addEventListener('input', () => { modelSearch = se.value || ''; renderModels(); });
     const list = document.getElementById('pref-models-list');
     if (list) list.addEventListener('click', e => {
       const b = e.target.closest ? e.target.closest('[data-model-act]') : null;
@@ -734,7 +830,12 @@ const PrefUI = (() => {
       const kindEl = document.getElementById('pref-model-kind');
       if (kindEl) kindEl.addEventListener('change', e => {
         modelEdit.kind = e.target.value === 'sub' ? 'sub' : 'main';
+        kindEl.querySelectorAll('.pref-model-kind-opt').forEach(l => {
+          l.classList.toggle('on', l.querySelector('input').value === modelEdit.kind);
+        });
         renderModelPool();
+        // 选中子模型训练：自动拉起曲库进入待勾选状态
+        if (modelEdit.kind === 'sub') startLibPick();
       });
       const pool = document.getElementById('pref-model-pool');
       if (pool) pool.addEventListener('change', e => {
@@ -743,6 +844,17 @@ const PrefUI = (() => {
         if (e.target.checked) modelEdit.fps.add(fp);
         else modelEdit.fps.delete(fp);
         updatePoolCount();
+      });
+      const gopick = document.getElementById('pref-model-gopick');
+      if (gopick) gopick.addEventListener('click', startLibPick);
+      const imp = document.getElementById('pref-model-import');
+      if (imp) imp.addEventListener('click', importLibPick);
+      const picked = document.getElementById('pref-model-picked');
+      if (picked) picked.addEventListener('click', e => {
+        const del = e.target.closest('[data-pick-path]');
+        if (!del) return;
+        modelEdit.tracks.delete(del.dataset.pickPath);
+        renderPicked();
       });
     }
   }
@@ -789,6 +901,12 @@ const PrefUI = (() => {
     const tagsHtml = tags.length
       ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
       : '';
+    // 快捷评价：打星（喜欢）走星级浮窗，不喜欢一键标记
+    const rateHtml = isPending ? '' :
+      '<span class="pref-row-rate">' +
+      '<button type="button" class="small pref-row-like" data-rate-path="' + esc(p) + '" title="给这首歌打星（喜欢）">★</button>' +
+      '<button type="button" class="small pref-row-dislike" data-rate-path="' + esc(p) + '" title="标记不喜欢">×</button>' +
+      '</span>';
     // 多模型投票：喜欢/不喜欢标签后带票数，点击可看逐模型明细
     let voteHtml = '';
     if (bucket === 'liked' || bucket === 'disliked') {
@@ -808,7 +926,7 @@ const PrefUI = (() => {
       icon +
       '<span class="lib-row-main"><span class="lib-row-title">' + esc(title) + '</span>' +
       (metaParts.length ? '<span class="lib-row-meta">' + metaParts.join('') + '</span>' : '') +
-      tagsHtml +
+      tagsHtml + rateHtml +
       '</span>' +
       voteHtml +
       '<span class="lib-row-side"><b>' + esc(side[0]) + '</b>' +
@@ -915,6 +1033,21 @@ const PrefUI = (() => {
       const t = e.target;
       const chip = t && t.closest ? t.closest('.pref-vote-chip') : null;
       if (chip) { openVotePop(chip, e); return; }
+      const rate = t && t.closest ? t.closest('.pref-row-rate button') : null;
+      if (rate) {
+        const p = rate.getAttribute('data-rate-path') || '';
+        if (!p) return;
+        if (rate.classList.contains('pref-row-like')) {
+          openRateSheet(p); // 打星喜欢：走既有星级浮窗
+        } else {
+          applySingle(p, 'dislike', 0, '已标记不喜欢', true).then(ok => {
+            if (!ok) return;
+            try { bprefLoad(); } catch (_) {}
+            refreshModels().catch(() => {});
+          });
+        }
+        return;
+      }
       const pop = document.getElementById('pref-vote-pop');
       if (pop && !pop.classList.contains('hidden')) {
         if (t && t.closest && !t.closest('#pref-vote-pop')) closeVotePop();

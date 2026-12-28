@@ -77,9 +77,12 @@ async def pref_models(request: Request):
 
 async def pref_model_create(request: Request):
     data = await body(request)
+    # tracks：曲库路径/条目列表；trackFingerprints：旧格式打星池指纹，向后兼容
+    tracks = data.get("tracks")
+    if tracks is None:
+        tracks = data.get("trackFingerprints") or []
     out = await run_in_threadpool(
-        preference.create_model, data.get("name") or "", data.get("kind") or "sub",
-        data.get("trackFingerprints") or [],
+        preference.create_model, data.get("name") or "", data.get("kind") or "sub", tracks,
     )
     if not out.get("ok"):
         return _json(out, 400)
@@ -96,8 +99,10 @@ async def pref_model_rename(request: Request):
 
 async def pref_model_tracks(request: Request):
     data = await body(request)
-    out = await run_in_threadpool(preference.update_model_tracks, _mid(request),
-                                  data.get("trackFingerprints") or [])
+    tracks = data.get("tracks")
+    if tracks is None:
+        tracks = data.get("trackFingerprints") or []
+    out = await run_in_threadpool(preference.update_model_tracks, _mid(request), tracks)
     if not out.get("ok"):
         return _json(out, 400)
     return _json(out)

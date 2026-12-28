@@ -450,6 +450,10 @@
       <button type="button" class="small" id="lib-sel-clear">清空</button>
       <button type="button" class="small" id="lib-sel-pref">评价</button>
     </div>
+    <div class="lib-pickbar hidden" id="lib-pick-bar">
+      <span id="lib-pick-info">正在为模型选曲 · 已勾选 0 首</span>
+      <button type="button" class="small" id="lib-pick-done">完成选曲</button>
+    </div>
     <div class="lib-progress hidden" id="lib-progress">
       <span id="lib-progress-text">准备扫描…</span>
       <button type="button" class="small" id="lib-cancel">取消</button>
@@ -710,8 +714,16 @@
       <div class="pref-section-title">我的模型
         <button type="button" class="small primary" id="pref-model-add-btn">新建模型</button>
       </div>
+      <div class="pref-models-filter" id="pref-models-filter">
+        <span class="seg" id="pref-models-kind-filter">
+          <button type="button" data-mf-kind="all" class="active">全部</button>
+          <button type="button" data-mf-kind="main">主模型</button>
+          <button type="button" data-mf-kind="sub">子模型</button>
+        </span>
+        <input type="text" id="pref-models-search" maxlength="24" placeholder="按命名筛选，便于重复训练">
+      </div>
       <div class="pref-models-list" id="pref-models-list"></div>
-      <div class="pref-models-hint">打分时，「开始训练」的主模型与所有已发布模型同时投票，喜欢/不喜欢标签会显示票数；点结果行的票数可看每个模型投了什么。</div>
+      <div class="pref-models-hint">打分时，「开始训练」的主模型与所有已发布模型同时投票，喜欢/不喜欢标签会显示票数；点结果行的票数可看每个模型投了什么。主/子模型按命名区分，可用上面的筛选定位要重复训练的模型。</div>
     </div>
     <div class="pref-card">
       <div class="pref-section-title">AI 对我的理解</div>
@@ -976,15 +988,24 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
     </div>
     <div class="pref-model-kind" id="pref-model-kind">
       <label class="pref-model-kind-opt on"><input type="radio" name="pref-model-kind" value="main" checked>
-        <span><b>主模型</b><i>一键全选所有喜欢的曲目（含全部不喜欢，自动带上）</i></span></label>
+        <span><b>主模型</b><i>一键全选所有打星曲目（不喜欢曲目自动带上）</i></span></label>
       <label class="pref-model-kind-opt"><input type="radio" name="pref-model-kind" value="sub">
-        <span><b>子模型</b><i>手动挑选部分喜欢的曲目（不喜欢曲目所有模型共享）</i></span></label>
+        <span><b>子模型</b><i>去曲库勾选已有歌曲（不喜欢曲目所有模型共享）</i></span></label>
     </div>
     <div class="pref-model-pool-head">
-      <span>喜欢曲目（打星曲目）</span>
+      <span id="pref-model-pool-title">喜欢曲目（打星曲目）</span>
       <span class="pref-model-pool-count" id="pref-model-pool-count">已选 0</span>
     </div>
     <div class="pref-model-pool" id="pref-model-pool"></div>
+    <div class="pref-model-libflow hidden" id="pref-model-libflow">
+      <div class="pref-model-libflow-actions">
+        <button type="button" class="small primary" id="pref-model-gopick">去曲库勾选</button>
+        <button type="button" class="small" id="pref-model-import">一键导入曲库已选歌曲</button>
+      </div>
+      <div class="pref-model-picked-head">已同步到该模型的曲目（点 ✕ 移除）</div>
+      <div class="pref-model-picked" id="pref-model-picked"></div>
+      <div class="pref-model-libflow-tip">勾选曲目跨文件夹累计；再次打开编辑器会自动回显，方便重复训练。</div>
+    </div>
     <div class="pref-model-dislike-note" id="pref-model-dislike-note"></div>
     <div class="pref-sheet-actions">
       <button type="button" class="small primary" id="pref-model-confirm">保存并训练</button>

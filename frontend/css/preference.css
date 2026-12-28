@@ -543,3 +543,32 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .pref-model-track-main i{color:var(--muted); font-size:var(--fs-tiny); font-style:normal; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .pref-model-track-star{flex:0 0 auto; color:var(--state-queued); font-size:var(--fs-caption)}
 .pref-model-dislike-note{color:var(--muted); font-size:var(--fs-caption); margin-top:8px; line-height:1.5}
+
+/* ---- 多模型：子模型曲库勾选流 ---- */
+.pref-overlay.picking{pointer-events:none; background:transparent; justify-content:flex-end; align-items:flex-start;}
+.pref-overlay.picking .pref-sheet{pointer-events:auto; width:min(92vw,400px); margin:12px; box-shadow:0 14px 40px var(--scrim-55);}
+.pref-model-libflow{display:flex; flex-direction:column; gap:8px;}
+.pref-model-libflow-actions{display:flex; gap:8px; flex-wrap:wrap;}
+.pref-model-picked-head{color:var(--muted); font-size:var(--fs-tiny); margin-top:2px;}
+.pref-model-picked{max-height:150px; overflow:auto; display:flex; flex-direction:column; gap:6px;}
+.pref-model-picked-item{display:flex; align-items:center; gap:6px; padding:6px 8px;
+  background:var(--scrim-10); border:1px solid var(--glass-8); border-radius:7px;}
+.pref-model-picked-title{flex:1 1 auto; min-width:0; font-size:var(--fs-detail); color:var(--text);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+.pref-model-picked-del{flex:0 0 auto; min-width:28px; padding:2px 6px;}
+.pref-model-libflow-tip{color:var(--muted); font-size:var(--fs-tiny); line-height:1.5;}
+.pref-model-pool.hidden, .pref-model-pool-head.hidden, .pref-model-libflow.hidden{display:none}
+
+/* ---- 多模型：列表筛选（主/子 + 命名搜索） ---- */
+.pref-models-filter{display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:2px 0 8px;}
+.pref-models-filter .seg{display:inline-flex; border:1px solid var(--glass-10); border-radius:7px; overflow:hidden;}
+.pref-models-filter .seg button{border:none; border-radius:0; background:transparent; color:var(--muted);
+  padding:3px 10px; font-size:var(--fs-tiny);}
+.pref-models-filter .seg button.active{background:var(--accent-14, var(--run-14)); color:var(--accent-text);}
+.pref-models-filter input{flex:1 1 110px; min-width:0;}
+
+/* ---- 分析结果行：快速评喜欢/不喜欢 ---- */
+.pref-row-rate{display:inline-flex; gap:4px; align-items:center; margin-left:6px;}
+.pref-row-rate button{min-width:30px; padding:2px 7px; font-size:var(--fs-tiny);}
+.pref-row-rate button.on-like{color:var(--state-queued); border-color:var(--state-queued);}
+.pref-row-rate button.on-disc{color:var(--state-failed, var(--danger)); border-color:var(--state-failed, var(--danger));}

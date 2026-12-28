@@ -148,6 +148,16 @@
 .lib-seltools > span{flex:1 1 auto; min-width:0; color:var(--accent-text); font-size:var(--fs-compact); white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis}
 .lib-seltools button{min-width:44px}
+/* 模型选曲勾选条：与多选工具条同族，强调色提示 */
+.lib-pickbar{
+  display:flex; align-items:center; gap:10px; flex:0 0 auto; min-width:0;
+  border:1px solid var(--accent-24, var(--run-20)); background:var(--accent-08, var(--run-08));
+  border-radius:7px; padding:5px 8px;
+}
+.lib-pickbar.hidden{display:none}
+.lib-pickbar > span{flex:1 1 auto; min-width:0; color:var(--accent-text); font-size:var(--fs-compact); white-space:nowrap;
+  overflow:hidden; text-overflow:ellipsis}
+.lib-pickbar button{min-width:72px}
 /* 曲库正在播放行：与文件管理一致的波形垫底 + 已播放段高亮 */
 .lib-row.playing{position:relative; overflow:hidden}
 .lib-row.playing>.row-wave{position:absolute; inset:0; width:100%; overflow:hidden; pointer-events:none; z-index:0}

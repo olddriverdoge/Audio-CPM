@@ -1448,6 +1448,7 @@ const App = (() => {
     swipeTarget: swipeTrackTarget, swipePlay,
     freezeForFloat, thawAfterFloat, get floatHandoff() { return floatHandoff; },
     playPanel: () => playPanel,
+    libraryPanel: () => fwLibrary,
     openModule, openModules, closeAllModules, openMod: openModule, openMeta,
     openCoverEditor: path => { if (typeof TaskRunner !== 'undefined') TaskRunner.openCoverEditor(path); },
     setUiScale, previewUiScale, commitUiScale, currentUiScale, setCanvasPan, applyCanvasPan, canvasPan, addTargetCurrent, addFavCurrent, addFavorite,

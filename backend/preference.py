@@ -1574,11 +1574,27 @@ class PreferenceStore:
                 c.close()
 
     # ---------- models ----------
-    def _model_dict(self, row) -> Dict[str, Any]:
+    def _model_dict(self, row, liked_by_fp: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
         try:
             tracks = json.loads(row["train_tracks"] or "[]")
         except Exception:
             tracks = []
+        if not isinstance(tracks, list):
+            tracks = []
+        # 旧库字符串指纹 → 条目对象（打星池提供路径/标题），新格式条目原样透传
+        pool = liked_by_fp if liked_by_fp is not None else {x["fingerprint"]: x for x in self._liked_pool()}
+        norm: List[Dict[str, Any]] = []
+        for t in tracks:
+            if isinstance(t, dict):
+                norm.append(t)
+                continue
+            fp = str(t)
+            src = pool.get(fp)
+            if not src:
+                continue
+            norm.append({"path": src["path"], "fingerprint": fp,
+                         "title": src["title"] or "", "artist": src["artist"] or "",
+                         "album": src["album"] or ""})
         try:
             weights = json.loads(row["weights"] or "{}")
         except Exception:
@@ -1587,7 +1603,7 @@ class PreferenceStore:
             "id": row["id"], "version": row["version"], "encoder": row["encoder"],
             "name": row["name"] or "", "kind": row["kind"] or "main",
             "status": row["status"] or "published",
-            "trainTracks": tracks if isinstance(tracks, list) else [],
+            "trainTracks": norm,
             "hasWeights": bool(weights),
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"] or row["created_at"],
@@ -1600,7 +1616,8 @@ class PreferenceStore:
                 rows = c.execute(
                     "SELECT * FROM models WHERE encoder=? ORDER BY id DESC", (MODEL_VERSION,)
                 ).fetchall()
-                models = [self._model_dict(r) for r in rows if (r["name"] or "").strip()]
+                liked_by_fp = {x["fingerprint"]: x for x in self._liked_pool()}
+                models = [self._model_dict(r, liked_by_fp) for r in rows if (r["name"] or "").strip()]
             active = self.active_model()
             liked = self._liked_pool()
             with _conn() as c:
@@ -1642,6 +1659,71 @@ class PreferenceStore:
             "album": r["album"] or "", "event_id": r["id"],
         } for r in rows if r["action"] == "like"]
 
+    def _track_entry_from_path(self, path_uri: Any) -> Optional[Dict[str, Any]]:
+        """把任意本地曲库路径解析成训练曲目条目 {path, fingerprint, title, artist, album}。"""
+        p = _norm_local_file(path_uri)
+        if not p or not os.path.isfile(p):
+            return None
+        try:
+            fp = stable_fingerprint(p)
+        except Exception:
+            fp = ""
+        if not fp:
+            return None
+        title = os.path.basename(p)
+        artist, album = "", ""
+        try:
+            from .meta import probe_file_detail
+            d = probe_file_detail(p)
+            tg = d.get("tags") or {}
+            title = str(tg.get("title") or "") or title
+            artist = str(tg.get("artist") or "") or artist
+            album = str(tg.get("album") or "") or album
+        except Exception:
+            pass
+        return {"path": local_uri(p), "fingerprint": fp, "title": title,
+                "artist": artist, "album": album}
+
+    def _normalize_track_entries(self, raw: Any) -> List[Dict[str, Any]]:
+        """训练曲目归一：接受 旧格式（打星池指纹字符串）或 新格式（曲库路径/条目对象），
+        输出统一条目列表（按指纹去重）。"""
+        liked_by_fp = {x["fingerprint"]: x for x in self._liked_pool()}
+        out: List[Dict[str, Any]] = []
+        seen: set = set()
+        for it in (raw or []):
+            entry: Optional[Dict[str, Any]] = None
+            if isinstance(it, dict):
+                uri = str(it.get("path") or "")
+                if uri:
+                    entry = self._track_entry_from_path(uri)
+                else:
+                    fp = str(it.get("fingerprint") or "")
+                    src = liked_by_fp.get(fp)
+                    if src:
+                        entry = {"path": src["path"], "fingerprint": fp,
+                                 "title": src["title"], "artist": src["artist"],
+                                 "album": src["album"]}
+            else:
+                fp = str(it)
+                src = liked_by_fp.get(fp)
+                if src:
+                    entry = {"path": src["path"], "fingerprint": fp,
+                             "title": src["title"], "artist": src["artist"],
+                             "album": src["album"]}
+            if not entry or not entry.get("fingerprint"):
+                continue
+            if entry["fingerprint"] in seen:
+                continue
+            seen.add(entry["fingerprint"])
+            out.append(entry)
+        return out
+
+    def _liked_entries(self) -> List[Dict[str, Any]]:
+        """主模型一键全选：全部打星曲目转条目。"""
+        return [{"path": x["path"], "fingerprint": x["fingerprint"],
+                 "title": x["title"], "artist": x["artist"], "album": x["album"]}
+                for x in self._liked_pool() if x.get("fingerprint")]
+
     def create_model(self, name: Any, kind: Any, track_fps: Any) -> Dict[str, Any]:
         nm = str(name or "").strip()
         if not nm:
@@ -1649,13 +1731,16 @@ class PreferenceStore:
         kd = str(kind or "sub").strip()
         if kd not in ("main", "sub"):
             return {"ok": False, "error": "模型类型只能是主模型或子模型"}
-        liked = {x["fingerprint"]: x for x in self._liked_pool()}
-        fps = [str(f) for f in (track_fps or []) if str(f) in liked]
         if kd == "main":
-            # 主模型一键全选：全部喜欢曲目
-            fps = list(liked.keys())
-        if not fps:
-            return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
+            # 主模型一键全选：只能来自打星（喜欢）曲目
+            entries = self._liked_entries()
+            if not entries:
+                return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
+        else:
+            # 子模型：只能来自曲库已有歌曲（路径或条目，服务端算指纹）
+            entries = self._normalize_track_entries(track_fps)
+            if not entries:
+                return {"ok": False, "error": "请先在曲库勾选至少一首已有的歌曲"}
         now = time.time()
         try:
             with _conn() as c:
@@ -1663,7 +1748,7 @@ class PreferenceStore:
                     "INSERT INTO models(version,encoder,weights,meta,summary_text,name,kind,"
                     "status,train_tracks,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     ("", MODEL_VERSION, "{}", "{}", "", nm, kd, "draft",
-                     json.dumps(fps, ensure_ascii=False), now, now),
+                     json.dumps(entries, ensure_ascii=False), now, now),
                 )
                 mid = int(cur.lastrowid)
         except Exception as e:
@@ -1688,20 +1773,23 @@ class PreferenceStore:
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
     def update_model_tracks(self, mid: Any, track_fps: Any) -> Dict[str, Any]:
-        liked = {x["fingerprint"] for x in self._liked_pool()}
-        fps = [str(f) for f in (track_fps or []) if str(f) in liked]
         model = self._get_model_by_id(int(mid))
         if not model:
             return {"ok": False, "error": "模型不存在"}
         if model.get("kind") == "main":
-            fps = list(liked.keys())
-        if not fps:
-            return {"ok": False, "error": "请至少选择一首喜欢的曲目"}
+            # 主模型只能来自打星曲目：忽略传入，一键全选
+            entries = self._liked_entries()
+            if not entries:
+                return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
+        else:
+            entries = self._normalize_track_entries(track_fps)
+            if not entries:
+                return {"ok": False, "error": "请先在曲库勾选至少一首已有的歌曲"}
         with _conn() as c:
             # 改选曲后回到草稿态：需要重新训练并再次发布才会参与投票
             c.execute(
                 "UPDATE models SET train_tracks=?, status='draft', updated_at=? WHERE id=?",
-                (json.dumps(fps, ensure_ascii=False), time.time(), int(mid)))
+                (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
     def publish_model(self, mid: Any, published: Any) -> Dict[str, Any]:
@@ -1973,8 +2061,14 @@ class PreferenceStore:
             model = self._get_model_by_id(mid)
             if not model:
                 raise RuntimeError("模型不存在")
-            liked_fps = {str(f) for f in (model.get("trainTracks") or [])}
-            liked = [x for x in self._liked_pool() if x["fingerprint"] in liked_fps]
+            # 训练曲目归一：兼容旧库字符串指纹（打星池）与新格式曲库条目
+            entries = self._normalize_track_entries(model.get("trainTracks") or [])
+            liked = [{
+                "fingerprint": e["fingerprint"], "kind": "like", "rating": 4,
+                "path": e.get("path") or "", "title": e.get("title") or "",
+                "artist": e.get("artist") or "", "album": e.get("album") or "",
+                "event_id": 0,
+            } for e in entries]
             with _conn() as c:
                 rows = self._latest_labels(c)
             disliked = [{

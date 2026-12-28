@@ -86,6 +86,10 @@ class UiRegression:
         self.page.set_default_timeout(9000)
         self.page.on("console", self._on_console)
         self.page.on("pageerror", self._on_pageerror)
+        try:
+            self.page.on("response", self._on_response)
+        except Exception:
+            pass
         self.page.goto(self.base + "/?defaults=0", wait_until="load", timeout=20000)
         self.page.evaluate("localStorage.clear()")
         self.page.reload(wait_until="load", timeout=20000)
@@ -102,7 +106,20 @@ class UiRegression:
             # a 404 from /api/thumb; a missing favicon is equally harmless.
             if "favicon" in text.lower() or "404 (Not Found)" in text:
                 return
+            try:
+                loc = msg.location
+                if loc and loc.get("url"):
+                    text = text + " @ " + str(loc["url"])
+            except Exception:
+                pass
             self.console_errors.append(text)
+
+    def _on_response(self, resp):
+        try:
+            if resp.status == 500:
+                self.console_errors.append("HTTP 500: " + (resp.url or "") + " " + (resp.text() or "")[:200])
+        except Exception:
+            pass
 
     def _on_pageerror(self, err):
         self.page_errors.append(str(err))
@@ -2486,23 +2503,66 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             }""")
             self.require(main_sel["n"] >= 2 and main_sel["checked"] == main_sel["n"] and main_sel["disabled"] == main_sel["n"],
                          f"main model should auto-select all liked tracks: {main_sel}")
-            # 子模型：可手动取消勾选（先全部取消，再勾两首）
+            # 子模型：只能来自曲库已有歌曲——选中即自动拉起曲库进入待勾选状态
             page.evaluate("() => { const r = document.querySelector('#pref-model-kind input[value=sub]'); if (r) r.click(); }")
-            page.wait_for_function("() => document.querySelectorAll('#pref-model-pool input:not([disabled])').length >= 2", timeout=6000)
+            page.wait_for_function("() => !document.getElementById('pref-model-libflow').classList.contains('hidden')", timeout=4000)
+            page.wait_for_function("() => !document.getElementById('fw-library').classList.contains('hidden')", timeout=8000)
+            page.wait_for_function("() => !document.getElementById('lib-pick-bar').classList.contains('hidden')", timeout=4000)
+            # 曲库当前视图没有曲目行时先进入第一个文件夹（勾选态允许跨目录导航）
+            page.wait_for_function("""() => {
+              if (document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2) return true;
+              const f = document.querySelector('#lib-list .lib-folder-row[data-dir-path]');
+              if (f && !window.__pickNav) { window.__pickNav = true; f.click(); }
+              return false;
+            }""", timeout=10000)
+            page.wait_for_function("() => document.querySelectorAll('#lib-list .lib-row[data-path]').length >= 2", timeout=8000)
             page.evaluate("""() => {
-              const cs = [...document.querySelectorAll('#pref-model-pool input[type=checkbox]')];
-              cs.forEach(c => { if (c.checked) c.click(); });
-              cs[0].click(); cs[1].click();
+              const rows = document.querySelectorAll('#lib-list .lib-row[data-path]');
+              rows[0].querySelector('.lib-row-title').click();
+              rows[1].querySelector('.lib-row-title').click();
             }""")
-            page.wait_for_function("() => (document.getElementById('pref-model-pool-count').textContent || '').indexOf('已选 2') >= 0", timeout=6000)
+            page.wait_for_function("() => (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 2') >= 0", timeout=4000)
+            # 跨文件夹累计：进入一个文件夹再勾一首，确认选择不丢
+            page.evaluate("""() => {
+              const f = document.querySelector('#lib-list .lib-folder-row[data-dir-path]');
+              if (f && !window.__pickNav2) { window.__pickNav2 = true; f.click(); }
+            }""")
+            page.wait_for_function("""() => {
+              const rows = document.querySelectorAll('#lib-list .lib-row[data-path]');
+              return rows.length >= 1 && (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 2') >= 0;
+            }""", timeout=8000)
+            page.evaluate("""() => {
+              const rows = [...document.querySelectorAll('#lib-list .lib-row[data-path]')];
+              const target = rows.find(r => !r.classList.contains('sel')) || rows[0];
+              target.querySelector('.lib-row-title').click();
+            }""")
+            page.wait_for_function("() => (document.getElementById('lib-pick-info').textContent || '').indexOf('已勾选 3') >= 0", timeout=4000)
+            # 回训练面板：一键导入曲库已选歌曲，并记住同步曲目
+            page.evaluate("() => document.getElementById('pref-model-import').click()")
+            page.wait_for_function("() => document.querySelectorAll('#pref-model-picked .pref-model-picked-item').length === 3", timeout=4000)
+            page.wait_for_function("() => (document.getElementById('pref-model-pool-count').textContent || '').indexOf('已同步 3') >= 0", timeout=4000)
             page.fill("#pref-model-name", "UI 测试模型")
-            page.click("#pref-model-confirm")
+            page.evaluate("() => document.getElementById('pref-model-confirm').click()")
             page.wait_for_function("() => document.getElementById('pref-model-overlay').classList.contains('hidden')", timeout=4000)
             # 训练完成后列表出现该模型（草稿）
             page.wait_for_function("""() => {
               const t = document.getElementById('pref-models-list').textContent || '';
               return t.indexOf('UI 测试模型') >= 0;
             }""", timeout=4000)
+            # 主/子按命名区分并可筛选：先看模型卡片的类型徽标，再用筛选定位
+            page.evaluate("App.openModule('pref')")
+            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
+            page.wait_for_function("""() => {
+              const row = [...document.querySelectorAll('#pref-models-list .pref-model-item')]
+                .find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0);
+              return row ? (row.textContent || '').indexOf('子模型') >= 0 : false;
+            }""", timeout=6000)
+            page.evaluate("() => document.querySelector('#pref-models-kind-filter [data-mf-kind=\"sub\"]').click()")
+            page.wait_for_function("() => document.querySelectorAll('#pref-models-list .pref-model-item').length >= 1 && [...document.querySelectorAll('#pref-models-list .pref-model-item')].every(r => (r.textContent || '').indexOf('子模型') >= 0)", timeout=4000)
+            page.fill("#pref-models-search", "UI 测试模型")
+            page.wait_for_function("() => document.querySelectorAll('#pref-models-list .pref-model-item').length === 1 && (document.getElementById('pref-models-list').textContent || '').indexOf('UI 测试模型') >= 0", timeout=4000)
+            page.evaluate("() => document.querySelector('#pref-models-kind-filter [data-mf-kind=\"all\"]').click()")
+            page.fill("#pref-models-search", "")
             # 等待模型训练结束（后端训练状态），再发布
             deadline = time.time() + 60
             while time.time() < deadline:
@@ -2581,6 +2641,14 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                          f"vote popup should list per-model votes: {pop}")
             page.keyboard.press("Escape")
             page.wait_for_function("() => document.getElementById('pref-vote-pop').classList.contains('hidden')", timeout=3000)
+            # 分析行可直接评喜欢/不喜欢：打星走既有星级浮窗（ESC 关闭），不喜欢为快捷按钮
+            self.require(page.locator(".pref-result-row .pref-row-rate .pref-row-like").count() >= 1 and
+                         page.locator(".pref-result-row .pref-row-rate .pref-row-dislike").count() >= 1,
+                         "analysis rows should offer like/dislike quick actions")
+            page.click(".pref-result-row .pref-row-rate .pref-row-like")
+            page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=3000)
             # 返回普通文件浏览，避免影响后续用例
             page.click("#browse-seg-files")
             page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)

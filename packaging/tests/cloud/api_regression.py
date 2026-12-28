@@ -1781,11 +1781,27 @@ class ApiRegression:
             self.require(len(liked) >= 2, f"liked pool should have >=2 tracks: {len(liked)}")
             self.require(len(disliked) >= 1, f"disliked pool should be shared and non-empty: {len(disliked)}")
             fps = [x["fingerprint"] for x in liked[:2]]
-            d = self.jpost("/api/preference/models", {"name": "测试子模型", "kind": "sub", "trackFingerprints": fps})
+            lib1 = fx["ui_pref_one"]
+            lib2 = fx["ui_pref_dir"] + "/Pref Two.flac"
+            # 子模型只能来自曲库已有歌曲：传路径，服务端算指纹并存条目
+            d = self.jpost("/api/preference/models", {"name": "测试子模型", "kind": "sub",
+                                                      "tracks": [{"path": lib1}, {"path": lib2}]})
             self.require(d.get("ok") is True and d.get("model"), f"create sub model: {d}")
             mid = int(d["model"]["id"])
-            self.require(d["model"]["status"] == "draft" and sorted(d["model"]["trainTracks"]) == sorted(fps),
-                         f"created model should be draft with selected tracks: {d['model']}")
+            self.require(d["model"]["status"] == "draft" and len(d["model"]["trainTracks"]) == 2 and
+                         all(t.get("fingerprint") and t.get("path") for t in d["model"]["trainTracks"]) and
+                         sorted(t["path"] for t in d["model"]["trainTracks"]) == sorted([lib1, lib2]),
+                         f"created model should be draft with library track entries: {d['model']}")
+            # 主模型只能来自打星曲目：一键全选、忽略传入
+            mm = self.jpost("/api/preference/models", {"name": "测试主模型", "kind": "main",
+                                                       "tracks": [{"path": lib1}]})
+            self.require(mm.get("ok") is True and mm.get("model") and
+                         len(mm["model"]["trainTracks"]) == len(liked) and
+                         sorted(t.get("fingerprint") or "" for t in mm["model"]["trainTracks"]) ==
+                         sorted(x["fingerprint"] for x in liked),
+                         f"main model should auto-select all stars and ignore input: {mm.get('model')}")
+            mdr = self.client.delete("/api/preference/models/%d" % int(mm["model"]["id"]))
+            self.require(mdr.status_code == 200, f"delete main model: {mdr.status_code}")
             p0 = self.post("/api/preference/models/%d/publish" % mid, {"published": True})
             self.require(p0.status_code == 400, f"publish before training should be rejected: {p0.status_code}")
             rn = self.jpost("/api/preference/models/%d/rename" % mid, {"name": "重命名子模型"})
@@ -1831,10 +1847,12 @@ class ApiRegression:
                          f"liked/disliked rows should never be tied: {rows[:2]}")
             unpub = self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
             self.require(unpub.get("ok") is True and unpub["model"]["status"] == "draft", f"unpublish: {unpub}")
+            # 旧格式（打星池指纹字符串）仍兼容：解析为打星池条目
             upd = self.jpost("/api/preference/models/%d/tracks" % mid,
-                             {"trackFingerprints": [x["fingerprint"] for x in liked[:1]]})
+                             {"tracks": [x["fingerprint"] for x in liked[:1]]})
             self.require(upd.get("ok") is True and upd["model"]["status"] == "draft" and
-                         len(upd["model"]["trainTracks"]) == 1, f"track update should reset to draft: {upd}")
+                         len(upd["model"]["trainTracks"]) == 1 and upd["model"]["trainTracks"][0].get("path"),
+                         f"legacy fingerprint update should resolve to pool entry: {upd}")
             dr = self.client.delete("/api/preference/models/%d" % mid)
             self.require(dr.status_code == 200, f"delete model: {dr.status_code} {dr.text[:160]}")
             d2 = dr.json()
