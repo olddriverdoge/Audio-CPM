@@ -217,12 +217,15 @@ public class PlaybackService extends MediaSessionService {
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 Log.i(TAG, "isPlaying -> " + isPlaying);
-                // 长后台/锁屏期间 CPU 会被 Doze 深度限频，AAudio 独占缓冲又小，
-                // 解锁唤醒瞬间会 underrun 造成一卡一卡。播放期间持 PARTIAL_WAKE_LOCK，
-                // 让解码线程保持可调度；暂停即释放。
-                setCpuAwake(isPlaying);
-                // 通知栏按钮/图标必须跟着实际播放状态走；只依赖 MediaSession
-                // 的默认刷新在部分 ROM 上会滞后甚至不刷新。
+                refreshNotification();
+            }
+
+            @Override
+            public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                // 缓冲期 isPlaying()=false 但 playWhenReady=true：继续持有 CPU 锁，
+                // 避免后台/解锁瞬间 Doze 限频断流造成「一卡一卡」；暂停立即释放。
+                setCpuAwake(playWhenReady);
+                // 通知栏按钮/图标跟着播放意图走，缓冲中不会误显示成播放按钮
                 refreshNotification();
             }
 
@@ -376,11 +379,15 @@ public class PlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
         }
-        boolean playing = p.isPlaying();
+        // 用 playWhenReady 表示播放意图：缓冲期按钮仍显示「暂停」，点了只执行 pause，
+        // 不再用 toggle（旧 toggle 在缓冲时 isPlaying()=false 会把「暂停」执行成 play()）。
+        boolean playing = p.getPlayWhenReady();
         Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent toggle = serviceAction("AUDIO_CPM_TOGGLE", 11);
+        PendingIntent toggle = playing
+                ? serviceAction("AUDIO_CPM_PAUSE", 11)
+                : serviceAction("AUDIO_CPM_PLAY", 15);
         PendingIntent prev = serviceAction("AUDIO_CPM_PREV", 12);
         PendingIntent next = serviceAction("AUDIO_CPM_NEXT", 13);
         PendingIntent floatPi = PendingIntent.getActivity(this, 14,
@@ -417,21 +424,35 @@ public class PlaybackService extends MediaSessionService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (action != null && player != null) {
+            // 幂等 PAUSE / PLAY：服务重启或系统重投 intent 也绝不会把已暂停的播放拉起来。
+            if ("AUDIO_CPM_PAUSE".equals(action)) {
+                player.pause();
+                setCpuAwake(false);
+                refreshNotification();
+                return START_NOT_STICKY;
+            }
+            if ("AUDIO_CPM_PLAY".equals(action)) {
+                player.play();
+                setCpuAwake(true);
+                refreshNotification();
+                return START_NOT_STICKY;
+            }
             if ("AUDIO_CPM_TOGGLE".equals(action)) {
-                if (player.isPlaying()) player.pause(); else player.play();
-                return START_STICKY;
+                if (player.getPlayWhenReady()) player.pause(); else player.play();
+                return START_NOT_STICKY;
             }
             if ("AUDIO_CPM_NEXT".equals(action)) {
                 if (player.hasNextMediaItem()) player.seekToNextMediaItem();
-                return START_STICKY;
+                return START_NOT_STICKY;
             }
             if ("AUDIO_CPM_PREV".equals(action)) {
                 if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem();
                 else player.seekTo(0);
-                return START_STICKY;
+                return START_NOT_STICKY;
             }
         }
-        return super.onStartCommand(intent, flags, startId);
+        // 媒体播放不跟随 START_STICKY 盲目重启：服务被回收后绝不在后台无提示自启播放
+        return START_NOT_STICKY;
     }
 
     /** 把异常链压成一行，diag 里直接能看到根因类型。 */

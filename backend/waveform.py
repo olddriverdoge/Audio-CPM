@@ -238,7 +238,7 @@ def compute_wave_peaks(path: str, buckets: int = 160) -> list:
         _wave_mem[key] = peaks
     try:
         os.makedirs(WAVE_CACHE_DIR, exist_ok=True)
-        tmp = cache + '.tmp'
+        tmp = f"{cache}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(peaks, f)
         os.replace(tmp, cache)

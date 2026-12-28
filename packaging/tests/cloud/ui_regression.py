@@ -2468,23 +2468,55 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             self.require("喜欢" in counts and "不喜欢" in counts and "封存记录" in counts, f"counts missing: {counts}")
             report = page.inner_text("#pref-report")
             self.require("我目前对你的理解" in report, f"summary not shown before train: {report[:80]}")
-            page.click("#pref-train-btn")
-            page.wait_for_function("""() => {
-              const s = document.getElementById('pref-train-status').textContent || '';
-              return s.indexOf('训练完成') >= 0;
-            }""", timeout=30000)
+            # 顶部旧「当前模型 + 独立开始训练/回滚」双轨入口已拆除，统一在「我的模型」里管理
+            self.require(page.locator("#pref-train-btn").count() == 0 and page.locator("#pref-rollback-btn").count() == 0,
+                         "legacy top-level train/rollback buttons must be removed")
+            r_train = page.evaluate("() => fetch('/api/preference/train', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'}).then(r => r.json())")
+            self.require(r_train.get("ok") is not False, f"start default main training failed: {r_train}")
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                running = page.evaluate(
+                    "() => fetch('/api/preference/train/state').then(r => r.json()).then(j => !!(j.training || {}).running)")
+                if not running:
+                    break
+                time.sleep(0.4)
+            self.require(not running, "default main model training should finish within 45s")
+            # 若默认主模型尚未发布则发布它，确保后续分析有已发布模型参与投票
+            pub_state = page.evaluate("""async () => {
+              const r = await fetch('/api/preference/models').then(r => r.json());
+              const ms = r.models || [];
+              if (!ms.some(m => m.status === 'published')) {
+                const target = ms.find(m => m.kind === 'main' && m.trained !== false) || ms[0];
+                if (target) {
+                  await fetch('/api/preference/models/' + encodeURIComponent(target.id) + '/publish', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({publish: true})
+                  }).then(r => r.json());
+                }
+              }
+              if (typeof bprefLoad === 'function') bprefLoad();
+              const after = await fetch('/api/preference/models').then(r => r.json());
+              return after.publishedModels || [];
+            }""")
+            self.require(len(pub_state) >= 1, f"at least one published model after train: {pub_state}")
+            page.evaluate("App.openModule('pref')")
+            page.wait_for_timeout(600)
+            panel_txt = page.inner_text("#fw-pref")
+            voters_txt = page.inner_text("#pref-voters")
+            self.require("pref-" not in panel_txt and "当前模型" not in panel_txt,
+                         f"internal model id or stale '当前模型' leaked: {panel_txt[:160]}")
+            self.require(any(m.get("name") and m["name"] in voters_txt for m in pub_state),
+                         f"top voters line should list published model names: {voters_txt}")
             report = page.inner_text("#pref-report")
             self.require("我目前对你的理解" in report and "喜欢" in report, f"summary missing after train: {report[:100]}")
             for bad in ("AUC", "损失值", "准确率"):
                 self.require(bad not in report, f"technical metric leaked: {bad}")
-            self.require(page.locator("#pref-rollback-btn").is_visible(), "rollback should appear after second model")
             page.wait_for_function("""() => {
               const t = document.getElementById('pref-semantic-debug').textContent || '';
               return t.indexOf('语义缓存') >= 0 && t.indexOf('音乐概念') >= 0;
             }""", timeout=8000)
             dbg = page.evaluate("() => document.getElementById('pref-semantic-debug').textContent || ''")
             self.require("语义缓存" in dbg and "音乐概念" in dbg, f"semantic debug text missing: {dbg[:120]}")
-            return "module counts + manual train + plain-language report + semantic debug"
+            return "unified pool/voters header + named main train + published voters + plain report"
 
         self.check("preference: standalone training module", training_module)
 
@@ -2627,18 +2659,31 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
               const c = document.querySelector('.pref-result-row .pref-vote-chip');
               return c ? {text: c.textContent, cls: c.className} : null;
             }""")
-            self.require(chip and (('喜欢' in chip["text"]) or ('不喜欢' in chip["text"])) and ('票' in chip["text"]),
-                         f"vote chip with count missing: {chip}")
+            self.require(chip and ('👍' in chip["text"] or '👎' in chip["text"]) and
+                         ('喜欢' not in chip["text"] and '不喜欢' not in chip["text"] and '票' not in chip["text"]),
+                         f"vote chip should be thumb icon + number only (no Chinese text): {chip}")
+            # 劫持 PlayMgr.play 计数：点击投票芯片与 ★× 快捷评价按钮绝不能触发歌曲播放
+            page.evaluate("""() => {
+              window.__votePlayCalls = 0;
+              if (typeof PlayMgr !== 'undefined' && PlayMgr.play && !PlayMgr.__voteGuard) {
+                const orig = PlayMgr.play;
+                PlayMgr.play = function () { window.__votePlayCalls++; return orig.apply(PlayMgr, arguments); };
+                PlayMgr.__voteGuard = true;
+              }
+            }""")
             page.click(".pref-result-row .pref-vote-chip")
             page.wait_for_function("() => { const p = document.getElementById('pref-vote-pop'); return !!p && !p.classList.contains('hidden'); }", timeout=4000)
-            pop = page.evaluate("""() => {
+            pop = page.evaluate("""async () => {
               const p = document.getElementById('pref-vote-pop');
-              return {title: p.querySelector('.pref-vote-pop-title').textContent || '',
-                      names: p.querySelectorAll('.pref-vote-model').length,
-                      text: p.textContent || ''};
+              const ms = await fetch('/api/preference/models').then(r => r.json());
+              return {names: [...p.querySelectorAll('.pref-vote-model b')].map(b => (b.textContent || '').trim()),
+                      total: p.querySelectorAll('.pref-vote-model').length,
+                      text: p.textContent || '',
+                      pubNames: (ms.publishedModels || []).map(m => m.name).sort(),
+                      listedNames: [...p.querySelectorAll('.pref-vote-model b')].map(b => (b.textContent || '').trim()).sort()};
             }""")
-            self.require(pop["names"] >= 2 and ('喜欢' in pop["text"] or '不喜欢' in pop["text"]),
-                         f"vote popup should list per-model votes: {pop}")
+            self.require(len(pop["pubNames"]) >= 2 and pop["total"] >= 2 and pop["listedNames"] == pop["pubNames"] and '👍' in pop["text"],
+                         f"vote popup should list exactly the published models under thumb sections: {pop}")
             page.keyboard.press("Escape")
             page.wait_for_function("() => document.getElementById('pref-vote-pop').classList.contains('hidden')", timeout=3000)
             # 分析行可直接评喜欢/不喜欢：打星走既有星级浮窗（ESC 关闭），不喜欢为快捷按钮
@@ -2649,6 +2694,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
             page.keyboard.press("Escape")
             page.wait_for_function("() => document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=3000)
+            self.require(page.evaluate("() => window.__votePlayCalls || 0") == 0,
+                         "clicking vote chip or star action must not start playback")
             # 返回普通文件浏览，避免影响后续用例
             page.click("#browse-seg-files")
             page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
@@ -2676,6 +2723,84 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             return "model create/publish list + vote chip popup with per-model votes"
 
         self.check("preference: multi-model manager + vote popup", multi_model_manager_and_vote_pop)
+
+        def playback_pause_and_vfx_ui():
+            # 1) VFx 面板选项展示：可见、可点、与频谱/声谱互斥高亮、无 JS 异常
+            before_errs = len(self.page_errors)
+            page.evaluate("App.openModule('play')")
+            page.wait_for_function("() => { const w = document.getElementById('fw-play') || document.querySelector('.play-float'); return !!w && !w.classList.contains('hidden'); }", timeout=6000)
+            page.locator("#pf-vfx-btn").click(timeout=5000)
+            page.wait_for_timeout(400)
+            vfx = page.evaluate("""() => {
+              const sec = document.getElementById('pf-vfx-sec');
+              const r = sec.getBoundingClientRect();
+              const sw = [...sec.querySelectorAll('.vfx-switch')].filter(x => {
+                const b = x.getBoundingClientRect();
+                return b.width > 0 && b.height > 0 && b.top >= 0 && b.bottom <= window.innerHeight && b.bottom <= r.bottom + 1;
+              });
+              return {open: !sec.classList.contains('hidden'), h: r.height, visSwitches: sw.length,
+                      activeSf: [...document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]')].filter(x => x.classList.contains('active')).length,
+                      vfxActive: document.getElementById('pf-vfx-btn').classList.contains('active')};
+            }""")
+            self.require(vfx["open"] and vfx["h"] >= 180 and vfx["visSwitches"] >= 3 and vfx["activeSf"] == 0 and vfx["vfxActive"],
+                         f"VFx panel options must be visible and mutually exclusive with spectrum tabs: {vfx}")
+            # 切换内部 tab 与开关点击
+            page.locator('[data-vfx-tab="elems"]').click()
+            page.wait_for_timeout(200)
+            self.require(page.evaluate("() => !document.getElementById('vfx-tab-elems').classList.contains('hidden')"), "VFx elems tab not shown")
+            page.locator('[data-vfx-tab="fx"]').click()
+            page.wait_for_timeout(200)
+            # 收起 VFx 后恢复互斥状态
+            page.locator("#pf-vfx-btn").click(timeout=5000)
+            page.wait_for_timeout(300)
+            self.require(page.evaluate("() => document.getElementById('pf-vfx-sec').classList.contains('hidden') && !document.getElementById('pf-vfx-btn').classList.contains('active')"),
+                         "closing VFx panel should clear VFx button active state")
+            self.require(len(self.page_errors) == before_errs, f"VFx interaction raised page errors: {self.page_errors[before_errs:]}")
+
+            # 2) 暂停语义（隔离 mock，finally 恢复原 Api，零副作用）：
+            #    a) 暂停后 seekRatio 拖动进度条不自动起播/续播；
+            #    b) HiFi open 在途期间点暂停，迟到的起播响应绝不能把歌放出来
+            res = page.evaluate("""async () => {
+              const origPause = Api.playbackPause, origResume = Api.playbackResume;
+              const origSeek = Api.playbackSeek, origQueue = Api.playbackQueue, origOpen = Api.playbackOpen;
+              const origRoot = Sources.currentRoot;
+              let seekPlayCalls = 0, resumeCalls = 0;
+              const pauseCalls = [];
+              const origAudioPlay = Player.audio.play;
+              Player.audio.play = () => { seekPlayCalls++; return Promise.resolve(); };
+              Api.playbackPause = () => { pauseCalls.push('pause'); return Promise.resolve({ok:true}); };
+              Api.playbackResume = () => { resumeCalls++; return Promise.resolve({ok:true}); };
+              Api.playbackSeek = () => Promise.resolve({ok:true});
+              try {
+                Player.pause();
+                Player.seekRatio(0.5);
+                Player.audio.play = origAudioPlay;  // 先还原，只保留计数后的状态
+                const seekCheck = {seekPlayCalls, resumeCalls};
+                // b) 模拟 HiFi 起播接口慢响应（250ms）：起播发出 60ms 后用户点暂停
+                Api.playbackQueue = () => new Promise(r => setTimeout(() => r({ok:true}), 250));
+                Api.playbackOpen = () => new Promise(r => setTimeout(() => r({ok:true}), 250));
+                Sources.currentRoot = () => ({caps: ['hifi_play']});
+                const before = pauseCalls.length;
+                const p = Player.open(Player.current || '/tmp/uitest_inflight.flac', 0);
+                setTimeout(() => Player.pause(), 60);
+                await p;
+                await new Promise(r => setTimeout(r, 450));
+                return {seekCheck, cancelPauses: pauseCalls.length - before,
+                        resumeAfterOpen: resumeCalls, isPlaying: Player.isPlaying()};
+              } finally {
+                Api.playbackPause = origPause; Api.playbackResume = origResume;
+                Api.playbackSeek = origSeek; Api.playbackQueue = origQueue; Api.playbackOpen = origOpen;
+                Sources.currentRoot = origRoot;
+                Player.audio.play = origAudioPlay;
+                try { Player.pause(); } catch (_) {}
+              }
+            }""")
+            self.require(res["seekCheck"]["seekPlayCalls"] == 0 and res["seekCheck"]["resumeCalls"] == 0 and
+                         res["cancelPauses"] >= 1 and res["resumeAfterOpen"] == 0 and not res["isPlaying"],
+                         f"pause intent must win over seekRatio and in-flight open callbacks: {res}")
+            return "VFx panel visible/tabs + seek keeps pause + in-flight open cancel"
+
+        self.check("playback: pause intent & VFx panel layout", playback_pause_and_vfx_ui)
 
         def folder_analysis_both_entries():
             src_dir = Path(fx["ui_pref_dir"].replace("local:", ""))
@@ -2930,7 +3055,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     const manual = PrefUI.labelOf(el.dataset.prefBadgePath || '');
                     if (manual.disliked) return t === '不喜欢';
                     if (Number(manual.rating) > 0) return t === ('★' + manual.rating);
-                    return /^(喜欢|不喜欢)( \d+)?$/.test(t) || t === '待定';
+                    return /^(👍|👎)\\s*\\d+$/.test(t) || t === '待定';
                   });
                 }""", timeout=8000)
                 badges = page.evaluate("""() => {
@@ -2951,9 +3076,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(len(badges) >= 3 and all(b["slotIndex"] == 1 for b in badges),
                              f"file analysis badge should sit in first column: {badges}")
                 analysis_b = [b for b in badges if not b["manual"]]
-                # 多模型投票后标签带票数：喜欢 N / 不喜欢 N（单模型为 喜欢 1）
+                # 模型投票徽标用大拇指+票数（👍 N / 👎 N），手动评价为 ★N / 不喜欢
                 self.require(len(analysis_b) >= 1 and all(
-                    (b["text"] == "待定" or bool(re.match(r"^(喜欢|不喜欢)( \d+)?$", b["text"]))) and
+                    (b["text"] == "待定" or bool(re.match(r"^(👍|👎)\s*\d+$", b["text"]))) and
                     ("like" in b["cls"] or "dislike" in b["cls"] or "uncertain" in b["cls"]) and
                     b["display"] != "none" and "喜好分析" in b["title"] for b in analysis_b),
                              f"analyzed files should show own analysis badge in first column: {badges}")

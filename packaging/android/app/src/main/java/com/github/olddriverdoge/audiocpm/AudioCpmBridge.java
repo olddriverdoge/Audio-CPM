@@ -303,6 +303,7 @@ public class AudioCpmBridge {
                     sb.append(",\"preferredDeviceId\":").append(PlaybackService.getPreferredDeviceId());
             sb.append(",\"player\":true");
                     sb.append(",\"playing\":").append(p.isPlaying());
+                    sb.append(",\"playWhenReady\":").append(p.getPlayWhenReady());
                     sb.append(",\"playbackState\":").append(p.getPlaybackState());
                     // audioInfo 是 1.5s 一次的面板数据，可以承受在主线程读一次
                     // getCurrentTracks；state 的 250ms 轮询才使用固定空值。
@@ -551,14 +552,16 @@ public class AudioCpmBridge {
                 return new Object[]{
                         p.getCurrentPosition(), p.getDuration(), p.isPlaying(),
                         p.getCurrentMediaItemIndex(), p.getPlaybackState(), p.getVolume(), path,
-                        "{\"sampleRate\":0,\"channels\":0,\"encoding\":0}"
+                        "{\"sampleRate\":0,\"channels\":0,\"encoding\":0}",
+                        p.getPlayWhenReady()
                 };
             }, null);
-            if (snap == null || snap.length < 8) return "{\"ok\":false,\"error\":\"state timeout\"}";
+            if (snap == null || snap.length < 9) return "{\"ok\":false,\"error\":\"state timeout\"}";
             long pos = ((Long) snap[0]);
             long rawDur = ((Long) snap[1]);
             long dur = (rawDur <= 0 || rawDur == androidx.media3.common.C.TIME_UNSET) ? 0 : rawDur;
             boolean playing = ((Boolean) snap[2]);
+            boolean wantPlay = Boolean.TRUE.equals(snap[8]);
             int idx = ((Integer) snap[3]);
             int pbState = ((Integer) snap[4]);
             float vol = ((Float) snap[5]);
@@ -584,7 +587,7 @@ public class AudioCpmBridge {
                     ? (aaEncoding == 4 ? 32 : (aaEncoding == 21 ? 24 : 16))
                     : sBitDepth;
             return "{\"ok\":true,\"positionMs\":" + pos + ",\"durationMs\":" + dur
-                    + ",\"playing\":" + playing + ",\"index\":" + idx
+                    + ",\"playing\":" + playing + ",\"playWhenReady\":" + wantPlay + ",\"index\":" + idx
                     + ",\"path\":\"" + esc(cur) + "\""
                     + ",\"playbackState\":" + pbState + ",\"volume\":" + vol
                     + ",\"error\":\"" + esc(PlaybackService.getLastError()) + "\""

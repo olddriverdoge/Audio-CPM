@@ -212,7 +212,7 @@ const PrefUI = (() => {
   }
 
   /* ---------- 列表中的状态标记 ---------- */
-  // 第一列标签优先级：手动评价（★N / 不喜欢）> 喜好分析结果（喜欢 / 不喜欢 / 待定）
+  // 第一列标签优先级：手动评价（★N / 不喜欢）> 喜好分析结果（👍 N / 👎 N / 待定）
   function badgeText(path) {
     const lab = labelOf(path);
     if (lab.disliked) return {cls: 'dislike', text: '不喜欢', title: '手动评价：不喜欢'};
@@ -227,13 +227,13 @@ const PrefUI = (() => {
     if (info.bucket === 'liked') {
       const v = Number(info.likedVotes) > 0 ? Number(info.likedVotes) : 1;
       const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
-      return {cls: 'like', text: '喜欢 ' + v,
+      return {cls: 'like', text: '👍 ' + v,
               title: '喜好分析：可能喜欢（匹配' + sc + ' · 喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
     }
     if (info.bucket === 'disliked') {
       const v = Number(info.dislikedVotes) > 0 ? Number(info.dislikedVotes) : 1;
       const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
-      return {cls: 'dislike', text: '不喜欢 ' + v,
+      return {cls: 'dislike', text: '👎 ' + v,
               title: '喜好分析：可能不喜欢（排斥' + sc + ' · 不喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
     }
     return {cls: 'uncertain', text: '待定', title: '喜好分析：待定（两组特征边界附近）' + src + stale};
@@ -345,6 +345,12 @@ const PrefUI = (() => {
   }
 
   /* ---------- 个人喜好模型：训练与理解 ---------- */
+  function currentPublishedModels() {
+    if (state && Array.isArray(state.publishedModels)) return state.publishedModels;
+    if (modelsData && Array.isArray(modelsData.publishedModels)) return modelsData.publishedModels;
+    return [];
+  }
+
   function paintTraining() {
     const counts = document.getElementById('pref-counts');
     if (counts) {
@@ -360,17 +366,6 @@ const PrefUI = (() => {
     }
     const trState = (state && state.training) || {};
     const running = !!trState.running;
-    const btn = document.getElementById('pref-train-btn');
-    if (btn) {
-      btn.disabled = running;
-      btn.textContent = running ? '训练中…' : '开始训练';
-    }
-    const rb = document.getElementById('pref-rollback-btn');
-    if (rb) {
-      const can = !running && state && Number(state.modelCount) > 1;
-      rb.classList.toggle('hidden', !can);
-      rb.disabled = !can;
-    }
     const status = document.getElementById('pref-train-status');
     if (status) {
       let text = '';
@@ -379,32 +374,45 @@ const PrefUI = (() => {
         if (trState.total) text += '（' + (trState.done || 0) + '/' + trState.total + '）';
       } else if (trState.phase === 'error' && trState.error) {
         text = '训练失败：' + trState.error;
-      } else if (trState.phase === 'done') {
-        text = '训练完成' + (state && state.model ? ' · ' + state.model.version : '');
-      } else if (state && state.model) {
-        text = '当前模型：' + state.model.version;
-      } else {
-        text = '还没有训练好的本地模型。先在播放页给歌曲打星或点“不喜欢”。';
       }
       status.textContent = text;
+      status.classList.toggle('hidden', !text);
       status.classList.toggle('err', trState.phase === 'error' && !!trState.error);
+    }
+    const pubList = currentPublishedModels();
+    const votersEl = document.getElementById('pref-voters');
+    if (votersEl) {
+      if (pubList.length) {
+        const names = pubList.map(m => (m && m.name) ? m.name : '未命名').join('、');
+        votersEl.innerHTML = '<b>参与打分</b>：' + esc(names) + '（' + pubList.length + ' 个已发布模型）';
+        votersEl.classList.remove('empty');
+      } else {
+        votersEl.innerHTML = '<b>参与打分</b>：暂无已发布模型 · 训练后点模型卡「发布」加入投票';
+        votersEl.classList.add('empty');
+      }
     }
     const auto = document.getElementById('pref-auto-train');
     if (auto && state && state.auto) auto.checked = !!state.auto.enabled;
     const report = document.getElementById('pref-report');
+    const fromEl = document.getElementById('pref-report-from');
     if (report) {
       if (state && state.model && state.model.summary) {
         report.textContent = state.model.summary;
         report.classList.remove('empty');
+        if (fromEl) {
+          const m = state.model;
+          fromEl.textContent = '来自模型：' + (m.name || '未命名') +
+            (m.kind ? '（' + (m.kind === 'sub' ? '子模型' : '主模型') + '）' : '');
+        }
       } else {
         report.textContent = '完成一次训练后，这里会用文字写出模型目前对你喜好的理解。';
         report.classList.add('empty');
+        if (fromEl) fromEl.textContent = '';
       }
     }
     const head = document.getElementById('pref-head-state');
     if (head && state) {
-      const m = state.model;
-      head.textContent = m ? ('模型 ' + m.version) : '尚未训练';
+      head.textContent = pubList.length ? ('已发布 ' + pubList.length + ' 个模型') : '暂无已发布模型';
     }
   }
 
@@ -493,7 +501,13 @@ const PrefUI = (() => {
   async function refreshModels() {
     try {
       const r = await Api.prefModels();
-      if (r && r.ok) modelsData = r;
+      if (r && r.ok) {
+        modelsData = r;
+        // 保持顶部「参与打分」名单与列表「已发布」徽标即时同步（即使 state 还没重新拉）
+        if (state) {
+          state.publishedModels = (r.publishedModels || (r.models || []).filter(m => m.status === 'published' && m.hasWeights).map(m => ({id: m.id, name: m.name, kind: m.kind})));
+        }
+      }
     } catch (_) {}
     renderModels();
   }
@@ -517,37 +531,49 @@ const PrefUI = (() => {
     if (!models.length) {
       el.innerHTML = '<div class="pref-models-empty">' + ((d.models || []).length
         ? '没有匹配当前筛选的模型。'
-        : '还没有命名模型。点「新建模型」，按不同喜欢类别分别训练；打星曲目 ' + likedTotal +
-          ' 首，不喜欢曲目 ' + dislikedTotal + ' 首（所有模型共享）。') + '</div>';
+        : '还没有模型。点「新建模型」按不同喜好类别分别建主模型或子模型，训练后点「发布」即可参与打分；打星曲目 ' + likedTotal +
+          ' 首，共享不喜欢 ' + dislikedTotal + ' 首。') + '</div>';
+      paintTraining();
       return;
     }
     el.innerHTML = models.map(m => {
       const isTraining = busy && trainMid === Number(m.id);
+      const isPub = m.status === 'published';
       const kindChip = m.kind === 'sub'
         ? '<span class="pref-model-chip">子模型</span>'
         : '<span class="pref-model-chip main">主模型</span>';
-      const statusChip = m.status === 'published'
+      const statusChip = isPub
         ? '<span class="pref-model-chip pub">已发布</span>'
         : '<span class="pref-model-chip draft">草稿</span>';
       const nTracks = (m.trainTracks || []).length;
       const prog = isTraining
         ? '<div class="pref-model-prog">' + esc(tr.message || '训练中…') + ' ' + Number(tr.done || 0) + '/' + Number(tr.total || 0) + '</div>'
         : '';
-      const act = (a, label) => '<button type="button" class="small" data-model-act="' + a + '" data-id="' +
+      const srcLine = m.kind === 'sub'
+        ? ('训练曲目：曲库已选 ' + nTracks + ' 首；共享不喜欢 ' + dislikedTotal + ' 首')
+        : ('训练曲目：全部打星喜欢 ' + likedTotal + ' 首；共享不喜欢 ' + dislikedTotal + ' 首');
+      const voteLine = isPub
+        ? '<div class="pref-model-vote on">● 正在参与打分投票（已发布模型全部投票）</div>'
+        : (m.hasWeights
+          ? '<div class="pref-model-vote draft">○ 草稿不参与打分：点「发布」立即加入投票</div>'
+          : '<div class="pref-model-vote off">○ 尚未训练：点「训练」或「发布」（会自动先训练、完成后自动发布）</div>');
+      const act = (a, label, cls) => '<button type="button" class="small' + (cls ? ' ' + cls : '') + '" data-model-act="' + a + '" data-id="' +
         Number(m.id) + '"' + (busy ? ' disabled' : '') + '>' + label + '</button>';
-      return '<div class="pref-model-item">' +
+      const trainBtn = act('train', m.hasWeights ? '重新训练' : '训练', !m.hasWeights && !isPub ? 'primary' : '');
+      const pubBtn = act('publish', isPub ? '取消发布' : '发布', (!isPub && m.hasWeights) ? 'primary' : '');
+      return '<div class="pref-model-item' + (isPub ? ' is-pub' : '') + '">' +
         '<div class="pref-model-head"><b>' + esc(modelDisplayName(m)) + '</b>' + kindChip + statusChip +
         '<span class="pref-model-date">' + esc(fmtWhen(m.updatedAt)) + '</span></div>' +
-        '<div class="pref-model-sub">训练曲目：喜欢 ' + nTracks + ' 首；不喜欢 ' + dislikedTotal + ' 首共享，训练时自动带上</div>' +
+        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + voteLine +
         prog +
         '<div class="pref-model-actions">' +
-        act('train', m.hasWeights ? '重新训练' : '训练') +
-        act('publish', m.status === 'published' ? '取消发布' : '发布') +
-        act('tracks', '选曲') +
+        trainBtn + pubBtn +
+        act('tracks', m.kind === 'sub' ? '选曲' : '查看曲目') +
         act('rename', '改名') +
         act('del', '删除') +
         '</div></div>';
     }).join('');
+    paintTraining();
   }
 
   function renderModelPool() {
@@ -716,15 +742,26 @@ const PrefUI = (() => {
     }
   }
 
+  const AUTO_PUB_KEY = 'ac2_auto_publish_after_train';
+  function _autoPubSet() {
+    try { return new Set(JSON.parse(sessionStorage.getItem(AUTO_PUB_KEY) || '[]').map(Number)); }
+    catch (_) { return new Set(); }
+  }
+  function _saveAutoPub(s) {
+    try { sessionStorage.setItem(AUTO_PUB_KEY, JSON.stringify(Array.from(s || []))); } catch (_) {}
+  }
+
   async function startModelTrain(id) {
     try {
       const r = await Api.prefModelTrain(Number(id));
       if (!r || !r.ok) throw new Error((r && r.error) || '训练启动失败');
       stopTrainingPoll();
       startModelPoll();
+      return true;
     } catch (e) {
       Utils.toast('训练失败: ' + (e.message || e), 'err');
       refreshModels();
+      return false;
     }
   }
 
@@ -734,6 +771,7 @@ const PrefUI = (() => {
       modelPollTimer = 0;
       try {
         const r = await Api.prefTrainState();
+        if (r && r.state) applyState(r.state);
         const t = (r && r.training) || {};
         if (modelsData) modelsData.training = t;
         renderModels();
@@ -741,8 +779,23 @@ const PrefUI = (() => {
           modelPollTimer = setTimeout(tick, 900);
         } else {
           await refreshModels();
-          if (t.phase === 'done') Utils.toast(t.message || '模型训练完成');
-          else if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
+          try { await refresh(); } catch (_) {}
+          try { if (bprefActive) bprefLoad(); } catch (_) {}
+          if (t.phase === 'done') {
+            const autoIds = _autoPubSet();
+            const tid = Number(t.modelId || 0);
+            if (tid && autoIds.has(tid)) {
+              autoIds.delete(tid);
+              _saveAutoPub(autoIds);
+              await publishModel(tid, true);
+            } else {
+              Utils.toast(t.message || '模型训练完成');
+            }
+          } else {
+            const tid = Number(t.modelId || 0);
+            if (tid) { const s = _autoPubSet(); s.delete(tid); _saveAutoPub(s); }
+            if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
+          }
         }
       } catch (e) {
         modelPollTimer = setTimeout(tick, 900);
@@ -751,14 +804,30 @@ const PrefUI = (() => {
     tick();
   }
 
-  async function publishModel(id) {
+  async function publishModel(id, forceWant) {
     const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
-    const want = !(m && m.status === 'published');
+    const want = typeof forceWant === 'boolean' ? forceWant : !(m && m.status === 'published');
+    if (want && m && !m.hasWeights) {
+      if (m.kind === 'sub' && !(m.trainTracks || []).length) {
+        Utils.toast('「' + modelDisplayName(m) + '」还没有训练曲目：请先点「选曲」勾选曲目并保存训练。', 'err');
+        return;
+      }
+      const s = _autoPubSet();
+      s.add(Number(id));
+      _saveAutoPub(s);
+      Utils.toast('「' + modelDisplayName(m) + '」尚未训练：先开始训练，完成后自动发布并参与打分');
+      const started = await startModelTrain(id);
+      if (!started) {
+        const s2 = _autoPubSet(); s2.delete(Number(id)); _saveAutoPub(s2);
+      }
+      return;
+    }
     try {
       const r = await Api.prefModelPublish(id, want);
       if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
       Utils.toast(want ? '已发布，开始参与打分投票' : '已取消发布，不再参与打分投票');
       await refreshModels();
+      try { if (bprefActive) bprefLoad(); } catch (_) {}
     } catch (e) {
       Utils.toast('操作失败: ' + (e.message || e), 'err');
     }
@@ -773,6 +842,7 @@ const PrefUI = (() => {
       if (!r || !r.ok) throw new Error((r && r.error) || '改名失败');
       Utils.toast('已改名');
       await refreshModels();
+      try { if (bprefActive) bprefLoad(); } catch (_) {}
     } catch (e) {
       Utils.toast('改名失败: ' + (e.message || e), 'err');
     }
@@ -786,6 +856,7 @@ const PrefUI = (() => {
       if (!r || !r.ok) throw new Error((r && r.error) || '删除失败');
       Utils.toast('已删除模型');
       await refreshModels();
+      try { if (bprefActive) bprefLoad(); } catch (_) {}
     } catch (e) {
       Utils.toast('删除失败: ' + (e.message || e), 'err');
     }
@@ -901,36 +972,44 @@ const PrefUI = (() => {
     const tagsHtml = tags.length
       ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
       : '';
-    // 快捷评价：打星（喜欢）走星级浮窗，不喜欢一键标记
+    // 快捷评价：★ 打星（喜欢）、× 不喜欢，放在右侧独立操作区；已评状态高亮给即时确认
+    const _lab = labelOf(p) || {};
+    const _rated = !_lab.disliked && Number(_lab.rating || 0) > 0 ? Number(_lab.rating) : 0;
+    const _dis = !!_lab.disliked;
     const rateHtml = isPending ? '' :
       '<span class="pref-row-rate">' +
-      '<button type="button" class="small pref-row-like" data-rate-path="' + esc(p) + '" title="给这首歌打星（喜欢）">★</button>' +
-      '<button type="button" class="small pref-row-dislike" data-rate-path="' + esc(p) + '" title="标记不喜欢">×</button>' +
+      '<button type="button" class="small pref-row-like' + (_rated ? ' on-like' : '') + '" data-rate-path="' + esc(p) + '" title="' + (_rated ? ('已打 ' + _rated + ' 星（点击修改）') : '给这首歌打星（喜欢）') + '">★</button>' +
+      '<button type="button" class="small pref-row-dislike' + (_dis ? ' on-disc' : '') + '" data-rate-path="' + esc(p) + '" title="' + (_dis ? '已标记不喜欢（再次打星可覆盖）' : '标记不喜欢') + '">×</button>' +
       '</span>';
-    // 多模型投票：喜欢/不喜欢标签后带票数，点击可看逐模型明细
+    // 多模型投票：大拇指图标 + 票数（不写「喜欢/不喜欢/票」字样），点击弹出逐模型明细浮窗。
+    // 平票归「不确定」的已分析行同样显示两组票数，方便直接看各投了几票。
     let voteHtml = '';
-    if (bucket === 'liked' || bucket === 'disliked') {
-      const vn = bucket === 'liked' ? Number(t.likedVotes || 0) : Number(t.dislikedVotes || 0);
-      const tot = Number(t.modelCount || 0) || 1;
-      const safe = Math.max(1, vn || 1);
-      voteHtml = '<span class="pref-vote-chip' + (bucket === 'disliked' ? ' pref-vote-chip-disc' : '') +
-        '" data-vote-path="' + esc(p) + '" title="点击查看每个模型的投票">' +
-        (bucket === 'liked' ? '喜欢' : '不喜欢') + ' <b>' + safe + '</b>/' + tot + ' 票</span>';
-      voteRowMap.set(p, {title: title, artist: artist, detail: t.voteDetail || null,
-                         likedVotes: Number(t.likedVotes || 0), dislikedVotes: Number(t.dislikedVotes || 0),
-                         modelCount: tot});
+    const vd = Array.isArray(t.voteDetail) ? t.voteDetail : null;
+    if (!isPending && vd && vd.length) {
+      const lv = Number(t.likedVotes || 0);
+      const dv = Number(t.dislikedVotes || 0);
+      voteHtml = '<span class="pref-vote-chip pv-' + (bucket || 'uncertain') + '" data-vote-path="' + esc(p) +
+        '" title="点击查看每个模型的投票明细" role="button" aria-label="查看模型投票明细">' +
+        '<span class="pv-num pv-l"><i>👍</i><b>' + lv + '</b></span>' +
+        '<span class="pv-num pv-d"><i>👎</i><b>' + dv + '</b></span>' +
+        '</span>';
+      voteRowMap.set(p, {title: title, artist: artist, detail: vd,
+                         likedVotes: lv, dislikedVotes: dv,
+                         modelCount: vd.length});
     }
-    return '<div class="lib-row pref-result-row' + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
+    const sideHtml = (voteHtml || rateHtml)
+      ? '<span class="pref-row-side">' + voteHtml + rateHtml + '</span>'
+      : '';
+    const metaAll = metaParts.concat(['<span class="pref-meta-score">' + esc(side.join(' · ')) + '</span>']);
+    return '<div class="lib-row pref-result-row pv-bucket-' + (bucket || 'uncertain') + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
       (isPending ? ' pref-row-pending' : '') +
       '" data-path="' + esc(p) + '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
       icon +
       '<span class="lib-row-main"><span class="lib-row-title">' + esc(title) + '</span>' +
-      (metaParts.length ? '<span class="lib-row-meta">' + metaParts.join('') + '</span>' : '') +
-      tagsHtml + rateHtml +
+      '<span class="lib-row-meta pref-inline-meta">' + metaAll.join('<i class="pm-sep">·</i>') + '</span>' +
+      tagsHtml +
       '</span>' +
-      voteHtml +
-      '<span class="lib-row-side"><b>' + esc(side[0]) + '</b>' +
-      esc(side.slice(1).join(' · ')) + '</span></div>';
+      sideHtml + '</div>';
   }
 
   function renderResultList(el, items, bucket, emptyText) {
@@ -971,10 +1050,10 @@ const PrefUI = (() => {
       '<button type="button" class="pref-vote-pop-x" aria-label="关闭">×</button></div>' +
       '<div class="pref-vote-pop-title"></div>' +
       '<div class="pref-vote-pop-sec">' +
-      '<div class="pref-vote-pop-cap like"><b>喜欢</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-cap like"><b>👍</b><span class="pref-vote-pop-n"></span></div>' +
       '<div class="pref-vote-pop-names"></div></div>' +
       '<div class="pref-vote-pop-sec">' +
-      '<div class="pref-vote-pop-cap dislike"><b>不喜欢</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-cap dislike"><b>👎</b><span class="pref-vote-pop-n"></span></div>' +
       '<div class="pref-vote-pop-names"></div></div>' +
       '<div class="pref-vote-pop-sec">' +
       '<div class="pref-vote-pop-cap abstain"><b>弃权</b><span class="pref-vote-pop-n"></span></div>' +
@@ -1014,15 +1093,27 @@ const PrefUI = (() => {
        detail ? voteNames(abstain) : '<span class="pref-vote-none">—</span>');
     pop.classList.remove('hidden');
     const pad = 10;
-    let x = (ev && ev.clientX != null) ? ev.clientX + pad : window.innerWidth / 2;
-    let y = (ev && ev.clientY != null) ? ev.clientY + pad : window.innerHeight / 2;
+    const r = chip.getBoundingClientRect();
     pop.style.left = '0px';
     pop.style.top = '0px';
     pop.style.visibility = 'hidden';
     const w = pop.offsetWidth || 300;
     const h = pop.offsetHeight || 220;
+    let x, y;
+    if (ev && ev.clientX) {
+      x = ev.clientX + pad;
+      y = ev.clientY + pad;
+      if (x + w > window.innerWidth - pad) x = Math.max(pad, ev.clientX - w - pad);
+    } else {
+      // 键盘回车 / 程序触发（无鼠标坐标）时贴着芯片展示
+      x = r.right + 8;
+      y = r.top - 6;
+      if (x + w > window.innerWidth - pad) x = r.left - w - 8;
+    }
     if (x + w > window.innerWidth - pad) x = Math.max(pad, window.innerWidth - pad - w);
-    if (y + h > window.innerHeight - pad) y = Math.max(pad, window.innerHeight - pad - h);
+    x = Math.max(pad, x);
+    if (y + h > window.innerHeight - pad) y = Math.max(pad, (ev && ev.clientY ? ev.clientY : r.bottom) - h - pad);
+    y = Math.max(pad, y);
     pop.style.left = x + 'px';
     pop.style.top = y + 'px';
     pop.style.visibility = '';
@@ -1032,9 +1123,10 @@ const PrefUI = (() => {
     document.addEventListener('click', e => {
       const t = e.target;
       const chip = t && t.closest ? t.closest('.pref-vote-chip') : null;
-      if (chip) { openVotePop(chip, e); return; }
+      if (chip) { e.preventDefault(); e.stopPropagation(); openVotePop(chip, e); return; }
       const rate = t && t.closest ? t.closest('.pref-row-rate button') : null;
       if (rate) {
+        e.preventDefault(); e.stopPropagation();
         const p = rate.getAttribute('data-rate-path') || '';
         if (!p) return;
         if (rate.classList.contains('pref-row-like')) {
@@ -1042,6 +1134,7 @@ const PrefUI = (() => {
         } else {
           applySingle(p, 'dislike', 0, '已标记不喜欢', true).then(ok => {
             if (!ok) return;
+            try { if (bprefLast) renderBrowsePref(bprefLast); } catch (_) {}
             try { bprefLoad(); } catch (_) {}
             refreshModels().catch(() => {});
           });
@@ -1235,6 +1328,11 @@ const PrefUI = (() => {
     const uncertain = filterTag ? allUncertain.filter(matches) : allUncertain;
     const inherited = !!d.inheritedFrom;
     const inheritedName = String(d.inheritedName || '上层目录');
+    const pubVoters = Array.isArray(d.publishedModels) && d.publishedModels.length
+      ? d.publishedModels
+      : (d.publishedModelCount === 0 ? [] : currentPublishedModels());
+    const voterNames = pubVoters.map(x => (x && x.name) ? x.name : '').filter(Boolean);
+    const voterText = voterNames.length ? voterNames.join('、') + '（' + voterNames.length + ' 个）' : '暂无已发布模型';
     const meta = document.getElementById('browse-pref-meta');
     if (meta) {
       let txt = '视图：仅当前目录（不含子目录） · 分析范围：' + (bprefInclude ? '含子目录' : '仅当前目录');
@@ -1243,12 +1341,12 @@ const PrefUI = (() => {
       else if (stopped) txt += ' · 已停止 · 已分析 ' + (d.done || analyzed) + '/' + total + ' 首' + (pending > 0 ? ' · 待分析 ' + pending + ' 首' : '');
       else if (d.status === 'error') txt += ' · 分析失败';
       else if (cached) {
-        txt += ' · 模型 ' + (d.modelVersion || '未知') + ' · 已分析 ' + analyzed + '/' + total + ' 首';
+        txt += ' · 已分析 ' + analyzed + '/' + total + ' 首';
         if (pending > 0) txt += ' · 待分析 ' + pending + ' 首';
       } else {
         txt += ' · 尚未分析 · 共 ' + total + ' 首 · 待分析 ' + pending + ' 首';
       }
-      meta.textContent = txt;
+      meta.textContent = txt + ' · 打分模型：' + voterText;
     }
     // 进度条：整任务进度（含子目录任务）只在这里出现一次；本目录进度在状态行单独显示
     const prog = document.getElementById('browse-pref-progress');
@@ -1283,17 +1381,18 @@ const PrefUI = (() => {
         ' 首，进度已保留；点「继续」接着分析，已分析完的曲目不会重复计算。', 'warn');
     } else if (d.status === 'error') {
       bprefSetStatus('分析失败：' + (d.error || '未知错误'), 'err');
-    } else if (cached && d.stale) {
-      bprefSetStatus((inherited ? ('已继承上层目录「' + inheritedName + '」最近一次分析结果（') : '已加载该文件夹最近一次分析结果（') +
-        '由旧模型 ' + (d.modelVersion || '') +
-        ' 生成，可能已过期）；未分析或新增的曲目已放入「不确定（待分析）」。可点「立即分析」用当前模型重算。', 'warn');
+    } else if (cached && !voterNames.length && analyzed > 0) {
+      bprefSetStatus('当前没有已发布的模型参与打分（已取消发布的模型票已撤下）。到「个人喜好」给模型点「发布」后，点「立即分析」重新打分。', 'warn');
+    } else if (cached && (d.voteRefreshNeeded || d.stale)) {
+      bprefSetStatus('部分结果来自之前的模型组合（当前打分模型：' + voterNames.join('、') +
+        '）。已取消发布的模型票已撤下；点「立即分析」让当前全部已发布模型刷新所有票数' + (pending > 0 ? '（另有 ' + pending + ' 首待分析）' : '') + '。', 'warn');
     } else if (cached && pending > 0) {
-      bprefSetStatus((inherited ? ('已继承上层目录「' + inheritedName + '」的分析结果；本文件夹还有 ') : '已加载该文件夹分析结果；还有 ') + pending +
+      bprefSetStatus((inherited ? ('已继承上层目录「' + inheritedName + '」的分析结果；本文件夹还有 ') : '已加载该文件夹分析结果（打分模型：' + voterNames.join('、') + '）；还有 ') + pending +
         ' 首没有分析，已全部放在「不确定（待分析）」。可点「立即分析」或「加入离线队列」。', 'warn');
     } else if (cached) {
       bprefSetStatus(inherited
-        ? ('已继承上层目录「' + inheritedName + '」的分析结果：本文件夹的 ' + total + ' 首曲目都已有结果，只展示当前文件夹的曲目。')
-        : ('已加载该文件夹的全部分析结果；当前文件夹的 ' + total + ' 首曲目都已分析。'));
+        ? ('已继承上层目录「' + inheritedName + '」的分析结果：本文件夹的 ' + total + ' 首曲目都已有结果，只展示当前文件夹的曲目。打分模型：' + voterNames.join('、'))
+        : ('已加载该文件夹的全部分析结果；当前文件夹的 ' + total + ' 首曲目都已分析。打分模型：' + voterNames.join('、')));
     } else if (total === 0) {
       bprefSetStatus('这个文件夹没有可分析的音频文件。');
     } else {
@@ -1576,6 +1675,11 @@ const PrefUI = (() => {
     });
     const pv = byId('browse-pref-view');
     if (pv) pv.addEventListener('click', e => {
+      // 行内操作按钮（★/×）与投票芯片、标签各自响应点击，绝不触发歌曲播放或 seek
+      if (e.target.closest('.pref-vote-chip') || e.target.closest('.pref-row-rate') ||
+          e.target.closest('[data-row-tag]') || e.target.closest('button')) {
+        return;
+      }
       const tagBtn = e.target.closest('[data-row-tag]');
       if (tagBtn && pv.contains(tagBtn)) {
         e.preventDefault(); e.stopPropagation();
@@ -1902,12 +2006,12 @@ const PrefUI = (() => {
   }
 
   function bindTraining() {
-    const btn = document.getElementById('pref-train-btn');
-    if (btn) btn.addEventListener('click', startTraining);
-    const rb = document.getElementById('pref-rollback-btn');
-    if (rb) rb.addEventListener('click', rollbackModel);
     const dbg = document.getElementById('pref-debug-btn');
     if (dbg) dbg.addEventListener('click', loadSemanticDebug);
+    // 页面刷新后若有「训练后自动发布」待办且训练仍在运行，恢复轮询
+    if (_autoPubSet().size) {
+      Api.prefTrainState().then(r => { if (r && r.training && r.training.running) startModelPoll(); }).catch(() => {});
+    }
     const auto = document.getElementById('pref-auto-train');
     if (auto) auto.addEventListener('change', async () => {
       try {

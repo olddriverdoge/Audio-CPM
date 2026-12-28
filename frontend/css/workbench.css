@@ -557,7 +557,26 @@ body.float-mode #pf-resize{display:block}
 .vfx-table .vfx-hit { text-align: center; color: var(--ok-text); }
 
 /* 播放管理里的 VFX 面板（0.7.8） */
-.pf-vfx-sec { margin-top: 6px; }
+.pf-vfx-sec { flex: 1 1 auto; min-height: 0; margin-top: 4px; display: flex; flex-direction: column; overflow: hidden; }
+.pf-vfx-sec .pf-sf-head { flex: 0 0 auto; min-width: 0; }
+.pf-vfx-sec .pf-sf-toggle { min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.pf-vfx-sec .pf-sf-toggle span:first-child { white-space: nowrap; }
+.pf-vfx-sec .pf-sf-toggle .pf-sf-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+.pf-sf-head { flex-wrap: nowrap; }
+.pf-sf-toggle > span:first-child { white-space: nowrap; }
+.pf-vfx-sec .vfx-row { padding: 5px 4px; flex-wrap: nowrap; }
+.pf-vfx-sec .vt-meters { grid-template-columns: 1fr; gap: 4px; }
+.pf-vfx-sec .vt-bar > span { flex: 0 0 auto; white-space: nowrap; font-size: 11px; }
+.pf-vfx-sec .vfx-row-txt { min-width: 0; }
+.pf-vfx-sec .vfx-row-txt span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+.pf-vfx-sec .vfx-row .vfx-params, .pf-vfx-sec .vfx-row .vfx-subparams { flex-wrap: wrap; }
+.pf-vfx-sec .vfx-body { display: block; flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; overflow-x: hidden; padding-bottom: 32px; }
+/* 展开 VFx 选项面板时自动给足主体高度（不顶上方顶栏；用户手动改过内联高度时仍尊重内联） */
+.play-float.pf-vfx-open { height: min(560px, calc(100vh - 170px)); }
+/* VFx 作为与「频谱/声谱」平级的主体展示区：展开时上方只保留切换按钮行，下面整块给 VFx 选项 */
+.play-float.pf-vfx-open #pf-sf-sec { flex: 0 0 auto !important; min-height: 0 !important; }
+.play-float.pf-vfx-open #pf-sf-sec > .pf-sf-body { display: none !important; }
+.pf-vfx-btn.vfx-off:not(.active) { opacity: .65; }
 .vfx-body { max-height: 46vh; overflow-y: auto; overflow-x: hidden; padding: 6px 4px 10px; }
 .vfx-row { display: flex; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px solid var(--glass-6); flex-wrap: wrap; }
 .vfx-row-txt { flex: 1 1 150px; min-width: 120px; display: flex; flex-direction: column; }

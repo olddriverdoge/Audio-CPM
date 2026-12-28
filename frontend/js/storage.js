@@ -129,13 +129,16 @@
       return '<div class="space-row-desc">还没有训练好的偏好模型；完成训练后会显示在这里。</div>';
     }
     return '<div class="space-models">' + models.map(m => {
-      const meta = '模型 #' + m.id + ' · ' + (m.encoder || '') + (m.createdAt ? ' · ' + fmtTime(m.createdAt) : '');
+      const isPub = m.status === 'published';
+      const kindTxt = m.kind === 'sub' ? '子模型' : '主模型';
+      const title = m.name || m.version || ('模型 #' + m.id);
+      const meta = kindTxt + ' · ' + (m.encoder || '') + (m.createdAt ? ' · ' + fmtTime(m.createdAt) : '');
       const delBtn = '<button type="button" class="space-btn danger" data-space-action="pref_model" data-model-id="' +
-        Number(m.id) + '" data-space-title="模型 #' + Number(m.id) + '" data-space-bytes="' + Number(m.bytes || 0) +
-        '" data-model-active="' + (m.active ? '1' : '0') + '">删除</button>';
+        Number(m.id) + '" data-space-title="' + esc(title) + '" data-space-bytes="' + Number(m.bytes || 0) +
+        '" data-model-active="' + (isPub ? '1' : '0') + '">删除</button>';
       return '<div class="space-model"><div class="space-model-main">'
-        + '<div class="space-model-title">' + esc(m.version || ('模型 #' + m.id))
-        + (m.active ? ' <span class="space-badge">当前使用</span>' : '') + '</div>'
+        + '<div class="space-model-title">' + esc(title)
+        + ' <span class="space-badge">' + (isPub ? '已发布 · 参与打分' : '草稿 · 不投票') + '</span>' + '</div>'
         + '<div class="space-model-meta">' + esc(meta) + ' · ' + esc(fmtBytes(m.bytes)) + '</div></div>'
         + delBtn + '</div>';
     }).join('') + '</div>';
@@ -150,8 +153,9 @@
         if (t.id === 'models') {
           const models = t.models || [];
           const extra = [];
-          if (models.length > 1) {
-            extra.push('<button type="button" class="space-btn danger" data-space-action="pref_models_old" data-space-title="旧的偏好模型版本">删除旧模型</button>');
+          const drafts = models.filter(m => m.status !== 'published').length;
+          if (drafts > 0) {
+            extra.push('<button type="button" class="space-btn danger" data-space-action="pref_models_old" data-space-title="未发布的草稿模型">删除草稿模型</button>');
           }
           if (models.length) {
             extra.push('<button type="button" class="space-btn danger" data-space-action="pref_models_all" data-space-title="全部偏好模型">删除全部模型</button>');

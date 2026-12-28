@@ -1705,7 +1705,11 @@ class ApiRegression:
                 time.sleep(0.1)
             self.require(t.get("phase") == "done", f"retrain failed: {t}")
             m1 = self.jget("/api/preference/state").get("model") or {}
-            self.require(int(m1.get("id") or 0) != int(m0.get("id") or 0), "retrain did not switch active model")
+            # 0.8.36：统一命名主模型原地重训（id 不变，version 更新），不再制造无名新行
+            self.require(int(m1.get("id") or 0) == int(m0.get("id") or 0) and int(m1.get("id") or 0) > 0,
+                         f"retrain should update the same named model in place: {m0.get('id')} -> {m1.get('id')}")
+            self.require(m1.get("version") and m1.get("version") != m0.get("version") and m1.get("name"),
+                         f"retrain should refresh version and keep name: {m0.get('version')} -> {m1.get('version')}")
             cache = self.jget("/api/preference/analysis_cache", params={
                 "dir": fx["pref_dir"], "includeSubdirs": "1"})
             state = cache.get("state") or {}
@@ -1717,7 +1721,7 @@ class ApiRegression:
             api_node = _find_tree_node_by_dir(tree.get("tree") or [], fx["pref_dir"])
             self.require(api_node and api_node.get("cached") is True and api_node.get("stale") is True,
                          f"tree node should be marked stale after retrain: {api_node}")
-            return f"model {m0.get('id')}→{m1.get('id')}; old analysis kept and restorable as stale"
+            return f"same model {m0.get('id')} retrained in place ({m1.get('name')}); old analysis kept and marked stale"
 
         self.check("training keeps analysis history and marks old-model results stale", history_survives_retrain_and_marks_stale)
 
@@ -1847,7 +1851,29 @@ class ApiRegression:
                          f"liked/disliked rows should never be tied: {rows[:2]}")
             unpub = self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
             self.require(unpub.get("ok") is True and unpub["model"]["status"] == "draft", f"unpublish: {unpub}")
-            # 旧格式（打星池指纹字符串）仍兼容：解析为打星池条目
+            # 0.8.36：取消发布后无需重跑分析，缓存结果 voteDetail 与 publishedModels 立即剔除该模型
+            cc = self.jget("/api/preference/analysis_cache", params={"dir": vref, "includeSubdirs": "0"})
+            cst = cc.get("state") or {}
+            self.require(cc.get("hit") is True and all(
+                int(v.get("id") or 0) != mid
+                for r in ((cst.get("liked") or []) + (cst.get("disliked") or []) + (cst.get("uncertain") or []))
+                for v in (r.get("voteDetail") or [])), f"unpublished model must vanish from cached voteDetail immediately: {cst.get('counts')}")
+            self.require(not any(int(m.get("id") or 0) == mid for m in (cst.get("publishedModels") or [])),
+                         f"publishedModels in cache payload should exclude unpublished model: {cst.get('publishedModels')}")
+            # 重名保护：同名创建与同名改名返回 400（避免投票浮窗分不清两个同名模型）
+            other_name = next((m.get("name") for m in lst1["models"] if int(m.get("id") or 0) != mid and (m.get("name") or "").strip()), "主模型")
+            dup_c = self.post("/api/preference/models", {"name": other_name, "kind": "sub", "tracks": [{"path": lib1}]})
+            self.require(dup_c.status_code == 400 and "同名" in dup_c.text, f"duplicate create should be 400: {dup_c.status_code} {dup_c.text[:120]}")
+            dup_r = self.post("/api/preference/models/%d/rename" % mid, {"name": other_name})
+            self.require(dup_r.status_code == 400 and "同名" in dup_r.text, f"duplicate rename should be 400: {dup_r.status_code} {dup_r.text[:120]}")
+            # 已发布模型改选曲/重训保持已发布；草稿仍是草稿
+            pub_again = self.jpost("/api/preference/models/%d/publish" % mid, {"published": True})
+            self.require(pub_again.get("ok") and pub_again["model"]["status"] == "published", f"re-publish: {pub_again}")
+            upd_keep = self.jpost("/api/preference/models/%d/tracks" % mid, {"tracks": [{"path": lib1}, {"path": lib2}]})
+            self.require(upd_keep.get("ok") is True and upd_keep["model"]["status"] == "published",
+                         f"published model updating tracks must stay published: {upd_keep.get('model', {}).get('status')}")
+            # 旧格式（打星池指纹字符串）仍兼容：解析为打星池条目；取消发布后改选曲仍为草稿
+            self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
             upd = self.jpost("/api/preference/models/%d/tracks" % mid,
                              {"tracks": [x["fingerprint"] for x in liked[:1]]})
             self.require(upd.get("ok") is True and upd["model"]["status"] == "draft" and

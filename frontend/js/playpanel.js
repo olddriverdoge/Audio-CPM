@@ -99,8 +99,8 @@ function createPlayPanel() {
     // 频谱只在播放列表收起后有空间显示；这里同步把真实频谱模块挂进来/放回去。
     try {
       // 浮窗里没有工作台画布，播放列表和声谱要同时可见；普通模式仍然
-      // 只在列表收起时给声谱腾空间。
-      const active = (queueCollapsed || window.__AC2_FLOAT_MODE) && !sfCollapsed
+      // 只在列表收起时给声谱腾空间（VFx 面板展开时让位给 VFx）。
+      const active = (queueCollapsed || window.__AC2_FLOAT_MODE) && !sfCollapsed && !vfxOpen()
         && !win.classList.contains('hidden');
       win.classList.toggle('pf-sf-live', active);
       if (active && typeof Spectrum !== 'undefined' && Spectrum.setEmbedded) {
@@ -114,6 +114,7 @@ function createPlayPanel() {
   /* 进入目录/专辑视图时：收起频谱声谱、展开播放列表区。 */
   function expandQueueForView() {
     const sfWas = sfCollapsed, queueWas = queueCollapsed;
+    if (vfxOpen() && typeof VfxPanel !== 'undefined') VfxPanel.open(false);
     sfCollapsed = true;
     queueCollapsed = false;
     if (sfWas !== sfCollapsed) Store.set('ac3_play_sf_collapsed', true);
@@ -165,10 +166,16 @@ function createPlayPanel() {
     armIdleTimer();
   }
 
+  function vfxOpen() {
+    const sec = document.getElementById('pf-vfx-sec');
+    return !!(sec && !sec.classList.contains('hidden'));
+  }
+
   function setModeButtonState() {
     const mode = (typeof Spectrum !== 'undefined' && Spectrum.mode) ? Spectrum.mode : 'spectrum';
-    document.querySelectorAll('#pf-sf-sec .pf-sf-mode').forEach(b => {
-      b.classList.toggle('active', b.dataset.sfMode === mode);
+    const vx = vfxOpen();
+    document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]').forEach(b => {
+      b.classList.toggle('active', !vx && b.dataset.sfMode === mode);
     });
     if (sfMeta) sfMeta.textContent = tr('长按调整');
   }
@@ -740,30 +747,67 @@ function createPlayPanel() {
   document.querySelectorAll('#pf-sf-sec .pf-sf-mode[data-sf-mode]').forEach(b => {
     b.addEventListener('click', e => {
       e.stopPropagation();
+      // 切回 频谱/声谱：收起 VFx 面板并展示对应谱面，三个标签互斥切换
+      if (vfxOpen() && typeof VfxPanel !== 'undefined') VfxPanel.open(false);
       try { if (typeof Spectrum !== 'undefined' && Spectrum.setMode) Spectrum.setMode(b.dataset.sfMode); } catch (_) {}
+      if (sfCollapsed) showSpectrum(b.dataset.sfMode);
       setModeButtonState();
+      syncVfxBtn();
     });
   });
 
-  /* VFX：与 频谱/声谱 平级的常驻开关，默认开；状态与 CoverFx 配置双向同步 */
+  /* VFX：与 频谱/声谱 平级的主体展示区；按钮高亮代表「当前展示 VFx 面板」，与总开关解耦 */
   document.addEventListener('ac2:sfcollapse', () => {
     if (!sfCollapsed) { sfCollapsed = true; Store.set('ac3_play_sf_collapsed', true); paintSfState(); }
+  });
+  let vfxSavedHeight = null;
+  document.addEventListener('ac2:vfxpanel', e => {
+    if (vfxOpen() && e.detail && e.detail.opened) {
+      sfCollapsed = true;
+      if (!queueCollapsed) { queueCollapsed = true; Store.set('ac3_play_queue_collapsed', true); paintQueueState(); }
+      // 默认 440px 窗口放不下几行效果选项：展开 VFx 时自动撑高，并同步上移 top 保证完整落在视口内
+      try {
+        if (vfxSavedHeight === null) vfxSavedHeight = win.style.height || '';
+        const r = win.getBoundingClientRect();
+        const targetH = Math.min(600, Math.max(0, window.innerHeight - 170));
+        if (targetH >= 420 && r.height < targetH - 16) {
+          const maxTop = Math.max(64, window.innerHeight - targetH - 84);
+          win.style.height = targetH + 'px';
+          win.style.bottom = 'auto';
+          win.style.top = Math.max(64, Math.min(r.top, maxTop)) + 'px';
+        }
+      } catch (_) {}
+    } else if (!vfxOpen() && vfxSavedHeight !== null) {
+      try {
+        if (vfxSavedHeight) win.style.height = vfxSavedHeight;
+        else win.style.removeProperty('height');
+      } catch (_) {}
+      vfxSavedHeight = null;
+    }
+    paintSfState();
+    setModeButtonState();
+    syncVfxBtn();
   });
 
   const vfxBtn = document.getElementById('pf-vfx-btn');
   function syncVfxBtn() {
-    if (!vfxBtn || typeof CoverFx === 'undefined') return;
-    const on = CoverFx.options().on !== false;
-    vfxBtn.classList.toggle('active', on);
-    vfxBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    if (!vfxBtn) return;
+    const open = vfxOpen();
+    const on = (typeof CoverFx === 'undefined') || CoverFx.options().on !== false;
+    vfxBtn.classList.toggle('active', open);
+    vfxBtn.classList.toggle('vfx-off', !on);
+    vfxBtn.setAttribute('aria-pressed', open ? 'true' : 'false');
+    vfxBtn.title = 'VFX 选项面板（当前动效总开关：' + (on ? '开' : '关') + '；长按快速开关）';
+    win.classList.toggle('pf-vfx-open', open);
   }
   if (vfxBtn) {
-    // 点 VFX = 打开/收起播放管理里的动效面板（总开关在面板里），不再一按就整个关掉
+    // 点 VFX = 打开/收起播放管理里的 VFx 选项面板（与频谱/声谱平级切换）
     vfxBtn.addEventListener('click', e => {
       e.stopPropagation();
       if (typeof VfxPanel !== 'undefined') VfxPanel.open();
       syncVfxBtn();
-      wake();
+      setModeButtonState();
+      if (idleDimmed) wakeFromIdle(); else armIdleTimer();
     });
     // 长按 = 快速开关动效（保留肌肉记忆）
     let holdTimer = null, held = false;

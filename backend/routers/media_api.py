@@ -336,6 +336,10 @@ def api_waveform(request: Request):
     peaks = compute_wave_peaks(path, buckets)
     _ms = int((_t.perf_counter() - _t0) * 1000)
     if not peaks:
+        # 请求排队或 ffmpeg 子进程启动期间，文件被移动/重命名/删除（如边整理边浏览）：
+        # 资源已不存在按 404 返回；文件仍在才属于真实解码失败，保留 500 报警。
+        if not os.path.isfile(path):
+            raise HTTPException(404, "file not found")
         raise HTTPException(500, "decode failed")
     return J({"path": path, "buckets": len(peaks), "peaks": peaks, "ms": _ms,
               "durationMs": _duration_ms(path)})

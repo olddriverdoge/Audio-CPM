@@ -152,6 +152,7 @@ def _model_rows() -> List[Dict[str, Any]]:
         return out
     try:
         from .preference import preference
+        preference._migrate_unnamed_models()
         active = preference.active_model()
         active_id = int(active["id"]) if active else 0
     except Exception:
@@ -160,13 +161,15 @@ def _model_rows() -> List[Dict[str, Any]]:
         c = _conn(PREF_DB)
         try:
             rows = c.execute(
-                "SELECT id,version,encoder,created_at,"
+                "SELECT id,version,encoder,name,kind,status,created_at,"
                 "LENGTH(weights)+LENGTH(meta)+LENGTH(COALESCE(summary_text,'')) AS bytes "
                 "FROM models ORDER BY id DESC").fetchall()
             for r in rows:
                 out.append({
                     "id": int(r["id"]), "version": r["version"] or "",
                     "encoder": r["encoder"] or "", "createdAt": float(r["created_at"] or 0),
+                    "name": r["name"] or "", "kind": r["kind"] or "main",
+                    "status": r["status"] or "published",
                     "bytes": int(r["bytes"] or 0), "active": int(r["id"]) == active_id,
                 })
         finally:
@@ -282,7 +285,7 @@ def overview() -> Dict[str, Any]:
                                 "bytesEstimated": _table_estimated("semantic_embeddings", pref_tables),
                                 "protected": False, "deletable": True, "action": "pref_semantic", "note": "清理后首次训练/分析会重新跑 YAMNet"},
         "models": {"title": "偏好模型", "rows": len(models), "bytes": model_bytes,
-                   "protected": False, "models": models, "note": "可删除旧版本或指定模型；删除当前模型后需重新训练"},
+                   "protected": False, "models": models, "note": "已发布模型参与打分投票；可清理草稿模型、删除单个模型或删除全部"},
         "analysis_cache": {"title": "文件夹分析缓存", "rows": int((pref_tables.get("analysis_cache") or {}).get("rows") or 0),
                            "bytes": _table_bytes_known("analysis_cache", pref_tables, pref_bytes),
                            "bytesEstimated": _table_estimated("analysis_cache", pref_tables),
@@ -447,14 +450,10 @@ def clean(action: str, model_id: int = 0) -> Dict[str, Any]:
                             c.execute("DELETE FROM analysis_cache")
                             c.commit(); msg = "已清空文件夹分析缓存"
                         elif action == "pref_models_old":
-                            aid = _active_model_id()
-                            if aid:
-                                c.execute("DELETE FROM models WHERE id<>?", (aid,))
-                                c.execute("DELETE FROM analysis_cache WHERE model_id<>?", (aid,))
-                            else:
-                                c.execute("DELETE FROM models")
-                                c.execute("DELETE FROM analysis_cache")
-                            c.commit(); msg = "已删除除当前模型外的旧模型版本"
+                            # 多模型时代：「删除旧模型/草稿模型」只清理未发布的草稿，绝不动已发布模型
+                            c.execute("DELETE FROM models WHERE COALESCE(status,'published') <> 'published'")
+                            c.execute("DELETE FROM analysis_cache WHERE model_id NOT IN (SELECT id FROM models)")
+                            c.commit(); msg = "已删除未发布的草稿模型（已发布模型全部保留）"
                         elif action == "pref_models_all":
                             c.execute("DELETE FROM models")
                             c.execute("DELETE FROM analysis_cache")

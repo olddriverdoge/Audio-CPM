@@ -15,6 +15,7 @@
   var curTab = 'fx';
   var shimLive = null;
   var liveTimer = 0;
+  var openGroups = {};   // 参数分组默认折叠（首屏全是清爽的效果开关），展开状态记忆不丢
 
   /* 跟随节奏时，把当前真实生效的 5 个参数刷到滑杆旁（只读展示） */
   function tickShimLive() {
@@ -143,6 +144,7 @@
     var txt = document.createElement('div');
     txt.className = 'vfx-row-txt';
     txt.innerHTML = '<b>' + opt.label + '</b>' + (opt.desc ? '<span>' + opt.desc + '</span>' : '');
+    if (opt.desc) d.title = opt.desc;
     var ctl = document.createElement('label');
     ctl.className = 'vfx-switch';
     var cb = document.createElement('input');
@@ -188,6 +190,8 @@
     var wrap = document.createElement('div');
     wrap.className = 'vfx-group';
     wrap.dataset.grp = opt.id || '';
+    var isOpen = (opt.id && Object.prototype.hasOwnProperty.call(openGroups, opt.id))
+      ? !!openGroups[opt.id] : (!opt.id && !!opt.open);
     var head = document.createElement('div');
     head.className = 'vfx-group-head';
     var pr = row({
@@ -198,18 +202,19 @@
     var caret = document.createElement('button');
     caret.type = 'button';
     caret.className = 'vfx-caret';
-    caret.setAttribute('aria-expanded', opt.open ? 'true' : 'false');
-    caret.textContent = opt.open ? '▾' : '▸';
+    caret.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    caret.textContent = isOpen ? '▾' : '▸';
     head.appendChild(caret);
     wrap.appendChild(head);
     var body = document.createElement('div');
-    body.className = 'vfx-group-body' + (opt.open ? '' : ' hidden');
+    body.className = 'vfx-group-body' + (isOpen ? '' : ' hidden');
     (opt.children || []).forEach(function (n) { body.appendChild(n); });
     wrap.appendChild(body);
     var toggle = function () {
       var hid = body.classList.toggle('hidden');
       caret.textContent = hid ? '▸' : '▾';
       caret.setAttribute('aria-expanded', hid ? 'false' : 'true');
+      if (opt.id) openGroups[opt.id] = !hid;
     };
     caret.onclick = toggle;
     head.addEventListener('click', function (e) {
@@ -248,6 +253,11 @@
   function paintFx() {
     var host = $('vfx-tab-fx');
     if (!host) return;
+    // 正在拖动参数滑杆时不要整表重建 DOM，否则滑块会被销毁导致拖拽中断
+    var ae = document.activeElement;
+    if (ae && host.contains(ae) && ae.tagName === 'INPUT' && ae.type === 'range') return;
+    var scroller = $('pf-vfx-body');
+    var prevTop = scroller ? scroller.scrollTop : 0;
     var o = (root.CoverFx && CoverFx.options()) || {};
     var F = o.fx || {};
     var P = o.shim || {};
@@ -363,6 +373,7 @@
     });
 
     if (autoOn) tickShimLive();
+    if (scroller) scroller.scrollTop = prevTop;
   }
 
   /* ---------- 元素页 ---------- */
@@ -554,6 +565,7 @@
 
   /* ---------- 收尾：标签切换 / 同步 ---------- */
   function showTab(t) {
+    var changed = (curTab !== t);
     curTab = t;
     ['fx', 'elems', 'tune'].forEach(function (k) {
       var el = $('vfx-tab-' + k);
@@ -568,6 +580,7 @@
       var el = $('vfx-tab-tune');
       if (el && root.VfxTune) root.VfxTune.build(el);
     }
+    if (changed) { var sc = $('pf-vfx-body'); if (sc) sc.scrollTop = 0; }
   }
 
   function syncAll() {
@@ -585,8 +598,13 @@
     if (!sec) return;
     var want = (on === undefined) ? sec.classList.contains('hidden') : !!on;
     sec.classList.toggle('hidden', !want);
+    var tg = $('pf-vfx-toggle');
+    if (tg) {
+      tg.setAttribute('aria-expanded', want ? 'true' : 'false');
+      tg.title = want ? '收起 VFX 面板' : '展开 VFX 面板';
+    }
     if (want) {
-      // 声谱/频谱默认收起：开 VFX 时自动收掉，避免两块抢高度
+      // 声谱/频谱收起让位：开 VFX 时自动收掉，避免两块抢高度
       document.dispatchEvent(new CustomEvent('ac2:sfcollapse'));
       showTab(curTab);
       syncAll();
@@ -594,6 +612,7 @@
     } else if (liveTimer) {
       clearInterval(liveTimer); liveTimer = 0; shimLive = null;
     }
+    try { document.dispatchEvent(new CustomEvent('ac2:vfxpanel', {detail: {opened: want}})); } catch (_) {}
     return want;
   }
 

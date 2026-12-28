@@ -792,10 +792,9 @@ const Spectrum = (() => {
       // 不要只用 hifiPlaying：WebDAV 是 WebView 播放，hifi 标志可能还是上一首的缓存值，
       // 会误判为“已播放”或一直等不到，导致声谱卡在“切换中…”。
       const playing = (typeof Player.isPlaying === 'function') ? !!Player.isPlaying() : true;
-      // 以前 10×300ms(≈3s) 就放弃：往后拖进度时 ExoPlayer 定位+续读常超过 3s，
-      // 一旦放弃频谱就永久停在"切换中…"，只能收起重开。改成持续等待（≈20s 上限）。
-      if (!playing && tries < 50) { scheduleResume(tok, 400, tries + 1); return; }
-      if (!playing) { resumeStream(); return; }
+      // 用户已暂停：直接进 idle 停算（enterIdle 每秒检查，重新播放 1s 内自动恢复），
+      // 不再空转重试 20s 后又盲目 resumeStream 拉起原生 FFT 和后台轮询。
+      if (!playing) { if (!stopped) enterIdle(); return; }
       resumeStream();
     }, ms);
   }
@@ -803,6 +802,11 @@ const Spectrum = (() => {
   let resolveTimer = 0;
   function resumeStream() {
     if (!open) return;
+    // 暂停态兜底：任何迟到/定时恢复都不得在用户暂停时拉起取数链和原生 FFT
+    if (typeof Player !== 'undefined' && Player.isPlaying && !Player.isPlaying()) {
+      if (!stopped) enterIdle();
+      return;
+    }
     waitResume = false;
     if (resolveTimer) { clearTimeout(resolveTimer); resolveTimer = 0; }
     suspended = false; stopped = false; pausedAt = 0;
@@ -893,12 +897,14 @@ const Spectrum = (() => {
     armWaitResume();
   }
 
-  /* 兜底：万一播放状态轮询也断了，15s 后无条件恢复，避免永久停在"定位中…" */
+  /* 兜底：万一播放状态轮询也断了，15s 后检查真实播放态；若已暂停则转 idle 停算 */
   function armWaitResume() {
     if (resolveTimer) clearTimeout(resolveTimer);
     resolveTimer = setTimeout(() => {
       resolveTimer = 0;
       if (!waitResume || !open) return;
+      const playing = (typeof Player.isPlaying === 'function') ? !!Player.isPlaying() : true;
+      if (!playing) { if (!stopped) enterIdle(); return; }
       resumeStream();
     }, 15000);
   }
@@ -908,6 +914,8 @@ const Spectrum = (() => {
     const tok = ++switchTok;
     setTimeout(() => {
       if (tok !== switchTok || !open) return;
+      const playing = (typeof Player.isPlaying === 'function') ? !!Player.isPlaying() : true;
+      if (!playing) { if (!stopped) enterIdle(); return; }
       resumeStream();
     }, 350);
   }

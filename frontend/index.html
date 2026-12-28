@@ -112,7 +112,7 @@
         <div class="bpv-head">
           <div class="bpv-meta" id="browse-pref-meta"></div>
           <div class="bpv-actions">
-            <button type="button" class="small primary" id="browse-pref-run" title="立即用当前模型分析当前文件夹及所有子文件夹（本视图只显示当前文件夹的曲目，结果按文件夹保存）">立即分析</button>
+            <button type="button" class="small primary" id="browse-pref-run" title="立即用所有已发布模型投票分析当前文件夹及所有子文件夹（本视图只显示当前文件夹的曲目，结果按文件夹保存）">立即分析</button>
             <button type="button" class="small hidden" id="browse-pref-stop" title="处理完当前曲目后停止，保留已分析进度">停止</button>
             <button type="button" class="small hidden" id="browse-pref-resume" title="从上次停止的曲目继续分析">继续</button>
             <button type="button" class="small" id="browse-pref-queue" title="把当前文件夹及所有子文件夹加入离线分析队列；充电且电量高于 80% 才运行">加入离线队列</button>
@@ -635,24 +635,24 @@
       </div>
       <div class="pf-sf-body" id="pf-sf-body"><div class="pf-sf-host" id="pf-sf-host"></div></div>
     </div>
-  </div>
-  <div class="pf-sf-sec pf-vfx-sec hidden" id="pf-vfx-sec">
-    <div class="pf-sf-head">
-      <button type="button" class="pf-sf-toggle" id="pf-vfx-toggle" aria-expanded="true" title="收起 VFX 面板">
-        <span>封面动效 VFX</span>
-        <span class="pf-sf-meta" id="pf-vfx-meta">未播放</span>
-        <span class="pf-sf-caret" aria-hidden="true">⌃</span>
-      </button>
-      <span class="pf-sf-tabs">
-        <button type="button" class="pf-sf-mode active" data-vfx-tab="fx">效果</button>
-        <button type="button" class="pf-sf-mode" data-vfx-tab="elems">元素</button>
-        <button type="button" class="pf-sf-mode" data-vfx-tab="tune">调参 / 状态</button>
-      </span>
-    </div>
-    <div class="pf-sf-body vfx-body" id="pf-vfx-body">
-      <div id="vfx-tab-fx"></div>
-      <div id="vfx-tab-elems" class="hidden"></div>
-      <div id="vfx-tab-tune" class="hidden"></div>
+    <div class="pf-sf-sec pf-vfx-sec hidden" id="pf-vfx-sec">
+      <div class="pf-sf-head">
+        <button type="button" class="pf-sf-toggle" id="pf-vfx-toggle" aria-expanded="true" title="收起 VFX 面板">
+          <span>封面动效 VFX</span>
+          <span class="pf-sf-meta" id="pf-vfx-meta">未播放</span>
+          <span class="pf-sf-caret" aria-hidden="true">⌃</span>
+        </button>
+        <span class="pf-sf-tabs">
+          <button type="button" class="pf-sf-mode active" data-vfx-tab="fx">效果</button>
+          <button type="button" class="pf-sf-mode" data-vfx-tab="elems">元素</button>
+          <button type="button" class="pf-sf-mode" data-vfx-tab="tune">调参</button>
+        </span>
+      </div>
+      <div class="vfx-body" id="pf-vfx-body">
+        <div id="vfx-tab-fx"></div>
+        <div id="vfx-tab-elems" class="hidden"></div>
+        <div id="vfx-tab-tune" class="hidden"></div>
+      </div>
     </div>
   </div>
   <div class="pf-idle-guard" id="pf-idle-guard" aria-hidden="true"></div>
@@ -701,14 +701,11 @@
   </div>
   <div class="fw-body pref-body" id="fw-pref-body">
     <div class="pref-card">
-      <div class="pref-section-title">模型状态</div>
+      <div class="pref-section-title">喜好数据池</div>
       <div class="pref-counts" id="pref-counts">正在读取本地数据…</div>
+      <div class="pref-voters" id="pref-voters"></div>
       <div class="pref-train-status" id="pref-train-status"></div>
-      <div class="pref-actions">
-        <button type="button" class="small primary" id="pref-train-btn">开始训练</button>
-        <button type="button" class="small hidden" id="pref-rollback-btn">回滚上一版</button>
-        <label class="pref-auto"><input type="checkbox" id="pref-auto-train" checked> 充电且电量&gt;80% 时自动训练</label>
-      </div>
+      <label class="pref-auto"><input type="checkbox" id="pref-auto-train" checked> 充电且电量&gt;80% 时自动重训主模型</label>
     </div>
     <div class="pref-card">
       <div class="pref-section-title">我的模型
@@ -723,10 +720,10 @@
         <input type="text" id="pref-models-search" maxlength="24" placeholder="按命名筛选，便于重复训练">
       </div>
       <div class="pref-models-list" id="pref-models-list"></div>
-      <div class="pref-models-hint">打分时，「开始训练」的主模型与所有已发布模型同时投票，喜欢/不喜欢标签会显示票数；点结果行的票数可看每个模型投了什么。主/子模型按命名区分，可用上面的筛选定位要重复训练的模型。</div>
+      <div class="pref-models-hint">只有「已发布」的模型参与打分投票（上方「参与打分」名单 = 下面带「已发布」徽标的模型）。主模型 / 子模型只区分训练曲目来源：主模型一键全选打星曲目，子模型在曲库手选；「不喜欢」曲目所有模型共享。已发布模型重训后仍为已发布，草稿训练完需点「发布」上场。</div>
     </div>
     <div class="pref-card">
-      <div class="pref-section-title">AI 对我的理解</div>
+      <div class="pref-section-title">AI 对我的理解 <span class="pref-report-from" id="pref-report-from"></span></div>
       <div class="pref-report" id="pref-report">完成一次训练后，这里会用文字写出模型目前对你喜好的理解。</div>
     </div>
     <details class="pref-card pref-details" id="pref-details">
@@ -988,10 +985,11 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
     </div>
     <div class="pref-model-kind" id="pref-model-kind">
       <label class="pref-model-kind-opt on"><input type="radio" name="pref-model-kind" value="main" checked>
-        <span><b>主模型</b><i>一键全选所有打星曲目（不喜欢曲目自动带上）</i></span></label>
+        <span><b>主模型</b><i>曲库来源：一键全选所有打星曲目（不喜欢共享）</i></span></label>
       <label class="pref-model-kind-opt"><input type="radio" name="pref-model-kind" value="sub">
-        <span><b>子模型</b><i>去曲库勾选已有歌曲（不喜欢曲目所有模型共享）</i></span></label>
+        <span><b>子模型</b><i>曲库来源：手动去曲库挑选已有歌曲（不喜欢共享）</i></span></label>
     </div>
+    <div class="pref-model-kind-tip">提示：主/子只区分训练曲目怎么选；是否参与打分由模型卡上的「发布」按钮决定，新模型训练后默认是草稿，点「发布」才上场。</div>
     <div class="pref-model-pool-head">
       <span id="pref-model-pool-title">喜欢曲目（打星曲目）</span>
       <span class="pref-model-pool-count" id="pref-model-pool-count">已选 0</span>
