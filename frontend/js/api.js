@@ -96,6 +96,13 @@ const Api = (() => {
     prefSettings: data => jpost('/api/preference/settings', data || {}),
     prefTrain: force => jpost('/api/preference/train', {force: force !== false, source: 'manual'}),
     prefTrainState: () => jfetch('/api/preference/train/state'),
+    prefModels: () => jfetch('/api/preference/models'),
+    prefModelCreate: (name, kind, fps) => jpost('/api/preference/models', {name, kind, trackFingerprints: fps || []}),
+    prefModelRename: (id, name) => jpost('/api/preference/models/' + enc(id) + '/rename', {name}),
+    prefModelTracks: (id, fps) => jpost('/api/preference/models/' + enc(id) + '/tracks', {trackFingerprints: fps || []}),
+    prefModelTrain: id => jpost('/api/preference/models/' + enc(id) + '/train', {}),
+    prefModelPublish: (id, published) => jpost('/api/preference/models/' + enc(id) + '/publish', {published: !!published}),
+    prefModelDelete: id => jfetch('/api/preference/models/' + enc(id), {method: 'DELETE'}),
     prefRollback: () => jpost('/api/preference/rollback', {}),
     prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
     prefAnalysisState: (job, dir) => jfetch('/api/preference/analysis_state?job=' + enc(job || '') +

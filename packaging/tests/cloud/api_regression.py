@@ -1772,6 +1772,79 @@ class ApiRegression:
 
         self.check("auto training follows the same charging/SOC gate and yields to the queue", auto_train_follows_same_gate)
 
+        def multi_model_lifecycle_and_vote():
+            lst0 = self.jget("/api/preference/models")
+            self.require(lst0.get("ok") is True and isinstance(lst0.get("pools"), dict),
+                         f"models list should expose pools: {lst0}")
+            liked = (lst0["pools"] or {}).get("liked") or []
+            disliked = (lst0["pools"] or {}).get("disliked") or []
+            self.require(len(liked) >= 2, f"liked pool should have >=2 tracks: {len(liked)}")
+            self.require(len(disliked) >= 1, f"disliked pool should be shared and non-empty: {len(disliked)}")
+            fps = [x["fingerprint"] for x in liked[:2]]
+            d = self.jpost("/api/preference/models", {"name": "测试子模型", "kind": "sub", "trackFingerprints": fps})
+            self.require(d.get("ok") is True and d.get("model"), f"create sub model: {d}")
+            mid = int(d["model"]["id"])
+            self.require(d["model"]["status"] == "draft" and sorted(d["model"]["trainTracks"]) == sorted(fps),
+                         f"created model should be draft with selected tracks: {d['model']}")
+            p0 = self.post("/api/preference/models/%d/publish" % mid, {"published": True})
+            self.require(p0.status_code == 400, f"publish before training should be rejected: {p0.status_code}")
+            rn = self.jpost("/api/preference/models/%d/rename" % mid, {"name": "重命名子模型"})
+            self.require(rn.get("ok") is True and rn["model"]["name"] == "重命名子模型", f"rename: {rn}")
+            tr = self.jpost("/api/preference/models/%d/train" % mid, {})
+            self.require(tr.get("ok") is True and tr.get("started") is True, f"model train start: {tr}")
+            deadline = time.time() + 60
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(t.get("phase") == "done" and int(t.get("modelId") or 0) == mid,
+                         f"model training should finish on the model: {t}")
+            pb = self.jpost("/api/preference/models/%d/publish" % mid, {"published": True})
+            self.require(pb.get("ok") is True and pb["model"]["status"] == "published", f"publish: {pb}")
+            lst1 = self.jget("/api/preference/models")
+            self.require(any(int(m["id"]) == mid and m["status"] == "published" for m in lst1["models"]),
+                         f"published model should appear in list: {lst1}")
+            # 用全新目录分析，避免历史缓存行（单模型旧结果）被续用
+            vbase = Path(self.local_path(fx["pref_dir"])).parent
+            vref, _vw = _make_wav_folder(vbase, "Vote Folder", 4, 1.2)
+            a = self.jpost("/api/preference/analyze", {"dir": vref, "includeSubdirs": False})
+            self.require(a.get("ok") is True and a.get("job"), f"analyze with voting: {a}")
+            job = a["job"]
+            deadline = time.time() + 90
+            st = {}
+            while time.time() < deadline:
+                st = self.jget("/api/preference/analysis_state", params={"job": job})
+                if not st.get("running"):
+                    break
+                time.sleep(0.2)
+            self.require(st.get("status") == "done", f"voting analysis should finish: {st.get('error')}")
+            self.require(int(st.get("modelCount") or 0) >= 2, f"voting should use >=2 models: {st.get('modelCount')}")
+            rows = (st.get("liked") or []) + (st.get("disliked") or [])
+            self.require(rows, f"voting analysis should produce liked/disliked rows: {st.get('counts')}")
+            self.require(all(r.get("voteDetail") and len(r["voteDetail"]) == st.get("modelCount")
+                             for r in rows), f"every row should carry per-model vote detail: {rows[:2]}")
+            self.require(all(1 <= (r.get("likedVotes") or 0) + (r.get("dislikedVotes") or 0) <= st.get("modelCount")
+                             for r in rows), f"votes must be within model count: {rows[:2]}")
+            self.require(all((r.get("likedVotes") or 0) != (r.get("dislikedVotes") or 0) for r in rows),
+                         f"liked/disliked rows should never be tied: {rows[:2]}")
+            unpub = self.jpost("/api/preference/models/%d/publish" % mid, {"published": False})
+            self.require(unpub.get("ok") is True and unpub["model"]["status"] == "draft", f"unpublish: {unpub}")
+            upd = self.jpost("/api/preference/models/%d/tracks" % mid,
+                             {"trackFingerprints": [x["fingerprint"] for x in liked[:1]]})
+            self.require(upd.get("ok") is True and upd["model"]["status"] == "draft" and
+                         len(upd["model"]["trainTracks"]) == 1, f"track update should reset to draft: {upd}")
+            dr = self.client.delete("/api/preference/models/%d" % mid)
+            self.require(dr.status_code == 200, f"delete model: {dr.status_code} {dr.text[:160]}")
+            d2 = dr.json()
+            self.require(d2.get("ok") is True, f"delete model: {d2}")
+            lst2 = self.jget("/api/preference/models")
+            self.require(not any(int(m["id"]) == mid for m in lst2["models"]), "deleted model should be gone")
+            return f"sub model create/train/publish/vote({st.get('modelCount')} models)/unpublish/delete"
+
+        self.check("multi-model lifecycle + voting with per-model vote detail", multi_model_lifecycle_and_vote)
+
         def settings_and_errors():
             st = self.jpost("/api/preference/settings", {"auto_train": False, "auto_threshold": 6})
             self.require(st.get("ok") is True and st["auto"]["enabled"] is False, f"settings: {st}")

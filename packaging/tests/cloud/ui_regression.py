@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import time
@@ -66,7 +67,10 @@ class UiRegression:
                 detail = str(detail)[:300]
             self.ok(name, str(detail))
         except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc}"
+            tb = traceback.extract_tb(exc.__traceback__)
+            our = [f.lineno for f in tb if f.filename.endswith("ui_regression.py")]
+            loc = ":" + str(our[-1]) if our else ""
+            detail = f"{type(exc).__name__}{loc}: {exc}"
             if shot:
                 try:
                     self.shot(shot)
@@ -2467,6 +2471,144 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
 
         self.check("preference: standalone training module", training_module)
 
+        def multi_model_manager_and_vote_pop():
+            page.evaluate("App.openModule('pref')")
+            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
+            page.wait_for_function("() => (document.getElementById('pref-models-list').textContent || '').length > 0", timeout=8000)
+            page.click("#pref-model-add-btn")
+            page.wait_for_function("() => !document.getElementById('pref-model-overlay').classList.contains('hidden')", timeout=4000)
+            # 主模型：一键全选、不可单独取消
+            page.evaluate("() => { const r = document.querySelector('#pref-model-kind input[value=main]'); if (r) r.click(); }")
+            page.wait_for_function("() => document.querySelectorAll('#pref-model-pool input[type=checkbox]').length >= 2", timeout=6000)
+            main_sel = page.evaluate("""() => {
+              const cs = [...document.querySelectorAll('#pref-model-pool input[type=checkbox]')];
+              return {n: cs.length, checked: cs.filter(c => c.checked).length, disabled: cs.filter(c => c.disabled).length};
+            }""")
+            self.require(main_sel["n"] >= 2 and main_sel["checked"] == main_sel["n"] and main_sel["disabled"] == main_sel["n"],
+                         f"main model should auto-select all liked tracks: {main_sel}")
+            # 子模型：可手动取消勾选（先全部取消，再勾两首）
+            page.evaluate("() => { const r = document.querySelector('#pref-model-kind input[value=sub]'); if (r) r.click(); }")
+            page.wait_for_function("() => document.querySelectorAll('#pref-model-pool input:not([disabled])').length >= 2", timeout=6000)
+            page.evaluate("""() => {
+              const cs = [...document.querySelectorAll('#pref-model-pool input[type=checkbox]')];
+              cs.forEach(c => { if (c.checked) c.click(); });
+              cs[0].click(); cs[1].click();
+            }""")
+            page.wait_for_function("() => (document.getElementById('pref-model-pool-count').textContent || '').indexOf('已选 2') >= 0", timeout=6000)
+            page.fill("#pref-model-name", "UI 测试模型")
+            page.click("#pref-model-confirm")
+            page.wait_for_function("() => document.getElementById('pref-model-overlay').classList.contains('hidden')", timeout=4000)
+            # 训练完成后列表出现该模型（草稿）
+            page.wait_for_function("""() => {
+              const t = document.getElementById('pref-models-list').textContent || '';
+              return t.indexOf('UI 测试模型') >= 0;
+            }""", timeout=4000)
+            # 等待模型训练结束（后端训练状态），再发布
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                running = page.evaluate(
+                    "() => fetch('/api/preference/train/state').then(r => r.json()).then(j => !!(j.training || {}).running)")
+                if not running:
+                    break
+                time.sleep(0.4)
+            self.require(not running, "model training should finish within 60s")
+            page.wait_for_function("""() => {
+              const el = document.getElementById('pref-models-list');
+              if (!el) return false;
+              const row = [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0);
+              return row ? row.textContent.indexOf('草稿') >= 0 : false;
+            }""", timeout=8000)
+            # 发布（按钮可能因训练状态轮询短暂禁用：等到可用时点击，再等状态变为已发布）
+            page.wait_for_function("""() => {
+              const el = document.getElementById('pref-models-list');
+              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
+              if (!row) return false;
+              const b = row.querySelector('[data-model-act=publish]');
+              if (b && !b.disabled && !window.__pubClicked) { window.__pubClicked = true; b.click(); }
+              return row.textContent.indexOf('已发布') >= 0;
+            }""", timeout=15000)
+            # 分析结果行出现票数芯片，点击弹出逐模型投票明细浮窗。
+            # 用 API 夹具 pref 目录的 like/ 子目录（2 首训练用喜欢曲目）：pref 根目录唯一的
+            # Archive Dislike.flac 已被 API 回归「永久封存」用例 unlink 删除，根目录为空；
+            # 不用 ui_pref_dir，避免覆盖后续用例依赖的「未分析」目录徽标状态。
+            page.evaluate("App.openModule('browse')")
+            page.evaluate("() => App.browse(%s)" % json.dumps(fx["pref_dir"] + "/like"))
+            page.wait_for_function("() => App.path && App.path.indexOf('/like') >= 0 && document.querySelectorAll('#view1 .item.file').length >= 2", timeout=10000)
+            page.click("#browse-seg-pref")
+            page.wait_for_function("() => !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=6000)
+            # 用多模型重新分析该文件夹，确保行内带逐模型投票明细
+            req_cap = {}
+            with page.expect_response(lambda r: "/api/preference/analyze" in r.url and r.request.method == "POST", timeout=15000) as resp_info:
+                page.click("#browse-pref-run")
+            try:
+                req_cap["body"] = resp_info.value.request.post_data
+                req_cap["status"] = resp_info.value.status
+                req_cap["resp"] = resp_info.value.text()[:200]
+            except Exception as e:
+                req_cap["err"] = str(e)
+            deadline = time.time() + 60
+            diag = {}
+            while time.time() < deadline:
+                diag = page.evaluate("""() => ({
+                  chips: document.querySelectorAll('.pref-result-row .pref-vote-chip').length,
+                  rows: document.querySelectorAll('#browse-pref-view .pref-result-row').length,
+                  status: (document.getElementById('browse-pref-status') || {}).textContent || '',
+                  meta: (document.getElementById('browse-pref-meta') || {}).textContent || '',
+                  liked: (document.getElementById('bpv-liked-list') || {}).childElementCount || 0,
+                  disliked: (document.getElementById('bpv-disliked-list') || {}).childElementCount || 0,
+                  uncertain: (document.getElementById('bpv-uncertain-list') || {}).childElementCount || 0
+                })""")
+                if diag.get("chips") >= 1:
+                    break
+                time.sleep(0.5)
+            self.require(diag.get("chips") and diag["chips"] >= 1,
+                         f"vote chips missing after multi-model analysis: {diag} req={req_cap}")
+            chip = page.evaluate("""() => {
+              const c = document.querySelector('.pref-result-row .pref-vote-chip');
+              return c ? {text: c.textContent, cls: c.className} : null;
+            }""")
+            self.require(chip and (('喜欢' in chip["text"]) or ('不喜欢' in chip["text"])) and ('票' in chip["text"]),
+                         f"vote chip with count missing: {chip}")
+            page.click(".pref-result-row .pref-vote-chip")
+            page.wait_for_function("() => { const p = document.getElementById('pref-vote-pop'); return !!p && !p.classList.contains('hidden'); }", timeout=4000)
+            pop = page.evaluate("""() => {
+              const p = document.getElementById('pref-vote-pop');
+              return {title: p.querySelector('.pref-vote-pop-title').textContent || '',
+                      names: p.querySelectorAll('.pref-vote-model').length,
+                      text: p.textContent || ''};
+            }""")
+            self.require(pop["names"] >= 2 and ('喜欢' in pop["text"] or '不喜欢' in pop["text"]),
+                         f"vote popup should list per-model votes: {pop}")
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => document.getElementById('pref-vote-pop').classList.contains('hidden')", timeout=3000)
+            # 返回普通文件浏览，避免影响后续用例
+            page.click("#browse-seg-files")
+            page.wait_for_function("() => !document.getElementById('view1').classList.contains('hidden') && document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=4000)
+            # 清理：回到喜好模块删除测试模型
+            page.evaluate("App.openModule('pref')")
+            page.wait_for_function("() => !document.getElementById('fw-pref').classList.contains('hidden')", timeout=4000)
+            page.wait_for_function("""() => {
+              const el = document.getElementById('pref-models-list');
+              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
+              return !!row;
+            }""", timeout=8000)
+            self.page.once("dialog", lambda d: d.accept())
+            page.wait_for_function("""() => {
+              const el = document.getElementById('pref-models-list');
+              const row = el ? [...el.querySelectorAll('.pref-model-item')].find(x => (x.textContent || '').indexOf('UI 测试模型') >= 0) : null;
+              if (!row) return true;
+              const b = row.querySelector('[data-model-act=del]');
+              if (b && !b.disabled && !window.__delClicked) { window.__delClicked = true; b.click(); }
+              return false;
+            }""", timeout=8000)
+            page.wait_for_function("""() => {
+              const el = document.getElementById('pref-models-list');
+              return (el.textContent || '').indexOf('UI 测试模型') < 0;
+            }""", timeout=6000)
+            return "model create/publish list + vote chip popup with per-model votes"
+
+        self.check("preference: multi-model manager + vote popup", multi_model_manager_and_vote_pop)
+
         def folder_analysis_both_entries():
             src_dir = Path(fx["ui_pref_dir"].replace("local:", ""))
             nested_dir = src_dir / "Sub Folder"
@@ -2720,7 +2862,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     const manual = PrefUI.labelOf(el.dataset.prefBadgePath || '');
                     if (manual.disliked) return t === '不喜欢';
                     if (Number(manual.rating) > 0) return t === ('★' + manual.rating);
-                    return t === '喜欢' || t === '不喜欢' || t === '待定';
+                    return /^(喜欢|不喜欢)( \d+)?$/.test(t) || t === '待定';
                   });
                 }""", timeout=8000)
                 badges = page.evaluate("""() => {
@@ -2741,9 +2883,11 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(len(badges) >= 3 and all(b["slotIndex"] == 1 for b in badges),
                              f"file analysis badge should sit in first column: {badges}")
                 analysis_b = [b for b in badges if not b["manual"]]
-                self.require(len(analysis_b) >= 1 and all(b["text"] in ("喜欢", "不喜欢", "待定") and
-                                                          ("like" in b["cls"] or "dislike" in b["cls"] or "uncertain" in b["cls"]) and
-                                                          b["display"] != "none" and "喜好分析" in b["title"] for b in analysis_b),
+                # 多模型投票后标签带票数：喜欢 N / 不喜欢 N（单模型为 喜欢 1）
+                self.require(len(analysis_b) >= 1 and all(
+                    (b["text"] == "待定" or bool(re.match(r"^(喜欢|不喜欢)( \d+)?$", b["text"]))) and
+                    ("like" in b["cls"] or "dislike" in b["cls"] or "uncertain" in b["cls"]) and
+                    b["display"] != "none" and "喜好分析" in b["title"] for b in analysis_b),
                              f"analyzed files should show own analysis badge in first column: {badges}")
                 self.require(all(("手动评价" in b["title"]) for b in badges if b["manual"]),
                              f"manual ratings should keep priority over analysis badge: {badges}")
@@ -2812,7 +2956,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(manage["resultLists"] == 0 and manage["filters"] >= 5,
                              f"analysis task center layout invalid: {manage}")
                 with page.expect_response(lambda r: "/api/preference/analysis_cache" in r.url and r.request.method == "GET", timeout=8000):
-                    page.locator("#pref-tc-list [data-tc-view]").first.click()
+                    # 点「Pref Folder」自己的行：任务中心按缓存更新时间排序，前面可能有其他用例新分析的行
+                    page.wait_for_function("() => [...document.querySelectorAll('#pref-tc-list .pref-tc-row')].some(r => (r.textContent || '').indexOf('Pref Folder') >= 0)", timeout=8000)
+                    page.locator("#pref-tc-list .pref-tc-row", has_text="Pref Folder").locator("[data-tc-view]").first.click()
                 page.wait_for_function("() => document.getElementById('pref-analysis').classList.contains('hidden') && !document.getElementById('browse-pref-view').classList.contains('hidden')", timeout=6000)
                 page.wait_for_function("() => document.querySelectorAll('#browse-pref-view .pref-result-row').length === 3", timeout=6000)
                 # 底栏播放条不被文件管理浮窗遮挡

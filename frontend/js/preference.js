@@ -26,6 +26,8 @@ const PrefUI = (() => {
   let fileBadgeTimer = 0;
   let fileBadgeForce = false;
   let fileBadgeSig = '';
+  // 投票明细：结果行渲染时记录 path -> {title, detail}
+  const voteRowMap = new Map();
   // 文件管理内嵌的当前文件夹喜好视图
   let bprefActive = false;
   let bprefDir = '';
@@ -222,8 +224,18 @@ const PrefUI = (() => {
     const stale = info.stale ? '（旧模型结果，重新分析后会更新）' : '';
     const score = info.bucket === 'liked' ? info.likeScore : (info.bucket === 'disliked' ? info.dislikeScore : null);
     const sc = (score != null && isFinite(Number(score))) ? ' ' + Math.round(Number(score)) : '';
-    if (info.bucket === 'liked') return {cls: 'like', text: '喜欢', title: '喜好分析：可能喜欢（匹配' + sc + '）' + src + stale};
-    if (info.bucket === 'disliked') return {cls: 'dislike', text: '不喜欢', title: '喜好分析：可能不喜欢（排斥' + sc + '）' + src + stale};
+    if (info.bucket === 'liked') {
+      const v = Number(info.likedVotes) > 0 ? Number(info.likedVotes) : 1;
+      const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
+      return {cls: 'like', text: '喜欢 ' + v,
+              title: '喜好分析：可能喜欢（匹配' + sc + ' · 喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
+    }
+    if (info.bucket === 'disliked') {
+      const v = Number(info.dislikedVotes) > 0 ? Number(info.dislikedVotes) : 1;
+      const tot = Number(info.modelCount) > 0 ? Number(info.modelCount) : 1;
+      return {cls: 'dislike', text: '不喜欢 ' + v,
+              title: '喜好分析：可能不喜欢（排斥' + sc + ' · 不喜欢 ' + v + '/' + tot + ' 票）' + src + stale};
+    }
     return {cls: 'uncertain', text: '待定', title: '喜好分析：待定（两组特征边界附近）' + src + stale};
   }
 
@@ -428,6 +440,7 @@ const PrefUI = (() => {
           if (t.phase === 'done') Utils.toast('训练完成，已更新“AI 对我的理解”');
           else if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
         }
+        refreshModels().catch(() => {});
       } catch (e) {
         trainingTimer = setTimeout(tick, 1200);
       }
@@ -457,6 +470,280 @@ const PrefUI = (() => {
       Utils.toast('已回滚到上一版模型');
     } catch (e) {
       Utils.toast('回滚失败: ' + (e.message || e), 'err');
+    }
+  }
+
+  /* ---------- 多模型管理（主模型 / 子模型、发布、追加重训） ---------- */
+  let modelsData = null;
+  let modelPollTimer = 0;
+  const modelEdit = {mode: 'create', id: 0, kind: 'main', fps: new Set()};
+
+  function modelDisplayName(m) {
+    return (m && m.name) ? m.name : ((m && m.kind === 'sub') ? '子模型' : '主模型');
+  }
+
+  function fmtWhen(ts) {
+    if (!ts) return '';
+    try {
+      const d = new Date(Number(ts) * 1000);
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    } catch (_) { return ''; }
+  }
+
+  async function refreshModels() {
+    try {
+      const r = await Api.prefModels();
+      if (r && r.ok) modelsData = r;
+    } catch (_) {}
+    renderModels();
+  }
+
+  function renderModels() {
+    const el = document.getElementById('pref-models-list');
+    if (!el) return;
+    const d = modelsData || {models: [], pools: {liked: [], disliked: []}, training: {}};
+    const tr = d.training || {};
+    const likedTotal = (d.pools && d.pools.liked) ? d.pools.liked.length : 0;
+    const dislikedTotal = (d.pools && d.pools.disliked) ? d.pools.disliked.length : 0;
+    const busy = !!tr.running;
+    const trainMid = busy ? Number(tr.modelId || 0) : 0;
+    const models = d.models || [];
+    if (!models.length) {
+      el.innerHTML = '<div class="pref-models-empty">还没有命名模型。点「新建模型」，按不同喜欢类别分别训练；打星曲目 ' +
+        likedTotal + ' 首，不喜欢曲目 ' + dislikedTotal + ' 首（所有模型共享）。</div>';
+      return;
+    }
+    el.innerHTML = models.map(m => {
+      const isTraining = busy && trainMid === Number(m.id);
+      const kindChip = m.kind === 'sub'
+        ? '<span class="pref-model-chip">子模型</span>'
+        : '<span class="pref-model-chip main">主模型</span>';
+      const statusChip = m.status === 'published'
+        ? '<span class="pref-model-chip pub">已发布</span>'
+        : '<span class="pref-model-chip draft">草稿</span>';
+      const nTracks = (m.trainTracks || []).length;
+      const prog = isTraining
+        ? '<div class="pref-model-prog">' + esc(tr.message || '训练中…') + ' ' + Number(tr.done || 0) + '/' + Number(tr.total || 0) + '</div>'
+        : '';
+      const act = (a, label) => '<button type="button" class="small" data-model-act="' + a + '" data-id="' +
+        Number(m.id) + '"' + (busy ? ' disabled' : '') + '>' + label + '</button>';
+      return '<div class="pref-model-item">' +
+        '<div class="pref-model-head"><b>' + esc(modelDisplayName(m)) + '</b>' + kindChip + statusChip +
+        '<span class="pref-model-date">' + esc(fmtWhen(m.updatedAt)) + '</span></div>' +
+        '<div class="pref-model-sub">训练曲目：喜欢 ' + nTracks + ' 首；不喜欢 ' + dislikedTotal + ' 首共享，训练时自动带上</div>' +
+        prog +
+        '<div class="pref-model-actions">' +
+        act('train', m.hasWeights ? '重新训练' : '训练') +
+        act('publish', m.status === 'published' ? '取消发布' : '发布') +
+        act('tracks', '选曲') +
+        act('rename', '改名') +
+        act('del', '删除') +
+        '</div></div>';
+    }).join('');
+  }
+
+  function renderModelPool() {
+    const box = document.getElementById('pref-model-pool');
+    const note = document.getElementById('pref-model-dislike-note');
+    const liked = (modelsData && modelsData.pools && modelsData.pools.liked) || [];
+    const disliked = (modelsData && modelsData.pools && modelsData.pools.disliked) || [];
+    if (note) note.textContent = '不喜欢曲目所有模型共享：' + disliked.length + ' 首，训练时自动带上';
+    if (!box) return;
+    if (!liked.length) {
+      box.innerHTML = '<div class="pref-models-empty">还没有打星的曲目。先到播放页或曲库给喜欢的歌打星，再来建模型。</div>';
+      updatePoolCount();
+      return;
+    }
+    const main = modelEdit.kind === 'main';
+    box.innerHTML = liked.map(l => {
+      const chk = main || modelEdit.fps.has(l.fingerprint);
+      const sub = [l.artist, l.album].filter(Boolean).join(' · ');
+      return '<label class="pref-model-track' + (chk ? ' on' : '') + '">' +
+        '<input type="checkbox" data-fp="' + esc(l.fingerprint) + '"' + (chk ? ' checked' : '') + (main ? ' disabled' : '') + '>' +
+        '<span class="pref-model-track-main"><b>' + esc(l.title || '未命名曲目') + '</b>' +
+        (sub ? '<i>' + esc(sub) + '</i>' : '') + '</span>' +
+        '<span class="pref-model-track-star">★' + Number(l.rating || 0) + '</span></label>';
+    }).join('');
+    if (main) modelEdit.fps = new Set(liked.map(l => l.fingerprint));
+    updatePoolCount();
+  }
+
+  function updatePoolCount() {
+    const n = document.getElementById('pref-model-pool-count');
+    if (n) n.textContent = '已选 ' + modelEdit.fps.size;
+  }
+
+  async function openModelEditor(mode, model) {
+    // 曲目池随时会变（新打星），打开编辑器前总是拉取最新池
+    await refreshModels().catch(() => {});
+    modelEdit.mode = mode || 'create';
+    modelEdit.id = model ? Number(model.id) : 0;
+    modelEdit.kind = model ? (model.kind || 'sub') : 'main';
+    modelEdit.fps = new Set(model && model.trainTracks ? model.trainTracks : []);
+    const ov = document.getElementById('pref-model-overlay');
+    const title = document.getElementById('pref-model-title');
+    const nameBox = document.getElementById('pref-model-name');
+    const nameRow = nameBox ? nameBox.closest('.pref-model-name-row') : null;
+    const kindEl = document.getElementById('pref-model-kind');
+    const edit = modelEdit.mode === 'edit';
+    if (title) title.textContent = edit ? '编辑训练曲目' : '新建模型';
+    if (nameRow) nameRow.classList.toggle('hidden', edit);
+    if (nameBox && !edit) nameBox.value = '';
+    if (kindEl) {
+      kindEl.classList.toggle('locked', edit);
+      kindEl.querySelectorAll('input[type=radio]').forEach(r => {
+        r.checked = (r.value === modelEdit.kind);
+        r.disabled = edit;
+      });
+    }
+    renderModelPool();
+    if (ov) ov.classList.remove('hidden');
+  }
+
+  function closeModelEditor() {
+    const ov = document.getElementById('pref-model-overlay');
+    if (ov) ov.classList.add('hidden');
+  }
+
+  async function saveModelEditor() {
+    const nameBox = document.getElementById('pref-model-name');
+    const fps = Array.from(modelEdit.fps);
+    let id = modelEdit.id;
+    try {
+      if (modelEdit.mode === 'create') {
+        const name = ((nameBox && nameBox.value) || '').trim();
+        if (!name) { Utils.toast('请先给模型起个名字', 'warn'); return; }
+        if (!fps.length && modelEdit.kind !== 'main') { Utils.toast('请至少勾选一首喜欢的曲目', 'warn'); return; }
+        const r = await Api.prefModelCreate(name, modelEdit.kind, fps);
+        if (!r || !r.ok || !r.model) throw new Error((r && r.error) || '创建失败');
+        id = Number(r.model.id);
+      } else {
+        const r = await Api.prefModelTracks(id, fps);
+        if (!r || !r.ok) throw new Error((r && r.error) || '保存失败');
+      }
+      closeModelEditor();
+      await refreshModels();
+      Utils.toast('已保存，开始训练…');
+      await startModelTrain(id);
+    } catch (e) {
+      Utils.toast('保存失败: ' + (e.message || e), 'err');
+    }
+  }
+
+  async function startModelTrain(id) {
+    try {
+      const r = await Api.prefModelTrain(Number(id));
+      if (!r || !r.ok) throw new Error((r && r.error) || '训练启动失败');
+      stopTrainingPoll();
+      startModelPoll();
+    } catch (e) {
+      Utils.toast('训练失败: ' + (e.message || e), 'err');
+      refreshModels();
+    }
+  }
+
+  function startModelPoll() {
+    if (modelPollTimer) clearTimeout(modelPollTimer);
+    const tick = async () => {
+      modelPollTimer = 0;
+      try {
+        const r = await Api.prefTrainState();
+        const t = (r && r.training) || {};
+        if (modelsData) modelsData.training = t;
+        renderModels();
+        if (t.running) {
+          modelPollTimer = setTimeout(tick, 900);
+        } else {
+          await refreshModels();
+          if (t.phase === 'done') Utils.toast(t.message || '模型训练完成');
+          else if (t.phase === 'error' && t.error) Utils.toast('训练失败: ' + t.error, 'err');
+        }
+      } catch (e) {
+        modelPollTimer = setTimeout(tick, 900);
+      }
+    };
+    tick();
+  }
+
+  async function publishModel(id) {
+    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
+    const want = !(m && m.status === 'published');
+    try {
+      const r = await Api.prefModelPublish(id, want);
+      if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
+      Utils.toast(want ? '已发布，开始参与打分投票' : '已取消发布，不再参与打分投票');
+      await refreshModels();
+    } catch (e) {
+      Utils.toast('操作失败: ' + (e.message || e), 'err');
+    }
+  }
+
+  async function renameModel(id) {
+    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
+    const name = prompt('新的模型名称：', modelDisplayName(m));
+    if (!name || !String(name).trim()) return;
+    try {
+      const r = await Api.prefModelRename(id, String(name).trim());
+      if (!r || !r.ok) throw new Error((r && r.error) || '改名失败');
+      Utils.toast('已改名');
+      await refreshModels();
+    } catch (e) {
+      Utils.toast('改名失败: ' + (e.message || e), 'err');
+    }
+  }
+
+  async function deleteModel(id) {
+    const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === Number(id));
+    if (!confirm('删除模型「' + modelDisplayName(m) + '」？删除后不再参与打分投票。')) return;
+    try {
+      const r = await Api.prefModelDelete(id);
+      if (!r || !r.ok) throw new Error((r && r.error) || '删除失败');
+      Utils.toast('已删除模型');
+      await refreshModels();
+    } catch (e) {
+      Utils.toast('删除失败: ' + (e.message || e), 'err');
+    }
+  }
+
+  function bindModels() {
+    const add = document.getElementById('pref-model-add-btn');
+    if (add) add.addEventListener('click', () => openModelEditor('create'));
+    const list = document.getElementById('pref-models-list');
+    if (list) list.addEventListener('click', e => {
+      const b = e.target.closest ? e.target.closest('[data-model-act]') : null;
+      if (!b || b.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const id = Number(b.dataset.id || 0);
+      const act = b.dataset.modelAct;
+      if (act === 'train') startModelTrain(id);
+      else if (act === 'publish') publishModel(id);
+      else if (act === 'rename') renameModel(id);
+      else if (act === 'del') deleteModel(id);
+      else if (act === 'tracks') {
+        const m = (modelsData && modelsData.models || []).find(x => Number(x.id) === id);
+        openModelEditor('edit', m);
+      }
+    });
+    const ov = document.getElementById('pref-model-overlay');
+    if (ov) {
+      const close = document.getElementById('pref-model-close');
+      if (close) close.addEventListener('click', closeModelEditor);
+      const confirmBtn = document.getElementById('pref-model-confirm');
+      if (confirmBtn) confirmBtn.addEventListener('click', saveModelEditor);
+      const kindEl = document.getElementById('pref-model-kind');
+      if (kindEl) kindEl.addEventListener('change', e => {
+        modelEdit.kind = e.target.value === 'sub' ? 'sub' : 'main';
+        renderModelPool();
+      });
+      const pool = document.getElementById('pref-model-pool');
+      if (pool) pool.addEventListener('change', e => {
+        const fp = e.target.getAttribute('data-fp');
+        if (!fp) return;
+        if (e.target.checked) modelEdit.fps.add(fp);
+        else modelEdit.fps.delete(fp);
+        updatePoolCount();
+      });
     }
   }
 
@@ -502,6 +789,19 @@ const PrefUI = (() => {
     const tagsHtml = tags.length
       ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
       : '';
+    // 多模型投票：喜欢/不喜欢标签后带票数，点击可看逐模型明细
+    let voteHtml = '';
+    if (bucket === 'liked' || bucket === 'disliked') {
+      const vn = bucket === 'liked' ? Number(t.likedVotes || 0) : Number(t.dislikedVotes || 0);
+      const tot = Number(t.modelCount || 0) || 1;
+      const safe = Math.max(1, vn || 1);
+      voteHtml = '<span class="pref-vote-chip' + (bucket === 'disliked' ? ' pref-vote-chip-disc' : '') +
+        '" data-vote-path="' + esc(p) + '" title="点击查看每个模型的投票">' +
+        (bucket === 'liked' ? '喜欢' : '不喜欢') + ' <b>' + safe + '</b>/' + tot + ' 票</span>';
+      voteRowMap.set(p, {title: title, artist: artist, detail: t.voteDetail || null,
+                         likedVotes: Number(t.likedVotes || 0), dislikedVotes: Number(t.dislikedVotes || 0),
+                         modelCount: tot});
+    }
     return '<div class="lib-row pref-result-row' + (bucket === 'disliked' ? ' pref-row-dislike' : '') +
       (isPending ? ' pref-row-pending' : '') +
       '" data-path="' + esc(p) + '" data-pref-result-path="' + esc(p) + '" title="' + esc(plain(p) + (tags.length ? ' · ' + tags.join(' / ') : '')) + '">' +
@@ -510,6 +810,7 @@ const PrefUI = (() => {
       (metaParts.length ? '<span class="lib-row-meta">' + metaParts.join('') + '</span>' : '') +
       tagsHtml +
       '</span>' +
+      voteHtml +
       '<span class="lib-row-side"><b>' + esc(side[0]) + '</b>' +
       esc(side.slice(1).join(' · ')) + '</span></div>';
   }
@@ -526,6 +827,99 @@ const PrefUI = (() => {
     }
     // 与文件管理/曲库一致：重绘后让正在播放的曲目行重新铺上波形
     try { if (typeof Player !== 'undefined' && Player.paintRows) Player.paintRows(); } catch (_) {}
+  }
+
+  /* ---------- 投票明细浮窗 ---------- */
+  function modelName(v) {
+    return (v && v.name) ? v.name : ((v && v.kind === 'sub') ? '子模型' : '主模型');
+  }
+
+  function voteNames(list) {
+    return (list || []).map(v => {
+      const sc = v.vote === 'liked' ? ('匹配 ' + Math.round(Number(v.likeScore) || 0))
+               : (v.vote === 'disliked' ? ('排斥 ' + Math.round(Number(v.dislikeScore) || 0)) : '未达判定阈值');
+      return '<span class="pref-vote-model"><b>' + esc(modelName(v)) + '</b>' +
+        '<i>' + esc(v.kind === 'sub' ? '子模型' : '主模型') + '</i><em>' + esc(sc) + '</em></span>';
+    }).join('') || '<span class="pref-vote-none">无</span>';
+  }
+
+  function ensureVotePop() {
+    if (document.getElementById('pref-vote-pop')) return;
+    const pop = document.createElement('div');
+    pop.id = 'pref-vote-pop';
+    pop.className = 'pref-vote-pop hidden';
+    pop.innerHTML =
+      '<div class="pref-vote-pop-head"><b>投票明细</b>' +
+      '<button type="button" class="pref-vote-pop-x" aria-label="关闭">×</button></div>' +
+      '<div class="pref-vote-pop-title"></div>' +
+      '<div class="pref-vote-pop-sec">' +
+      '<div class="pref-vote-pop-cap like"><b>喜欢</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-names"></div></div>' +
+      '<div class="pref-vote-pop-sec">' +
+      '<div class="pref-vote-pop-cap dislike"><b>不喜欢</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-names"></div></div>' +
+      '<div class="pref-vote-pop-sec">' +
+      '<div class="pref-vote-pop-cap abstain"><b>弃权</b><span class="pref-vote-pop-n"></span></div>' +
+      '<div class="pref-vote-pop-names"></div></div>';
+    document.body.appendChild(pop);
+  }
+
+  function closeVotePop() {
+    const pop = document.getElementById('pref-vote-pop');
+    if (pop) pop.classList.add('hidden');
+  }
+
+  function openVotePop(chip, ev) {
+    ensureVotePop();
+    const pop = document.getElementById('pref-vote-pop');
+    const p = chip.getAttribute('data-vote-path') || '';
+    const row = voteRowMap.get(p) || {title: '', detail: null, likedVotes: 0, dislikedVotes: 0, modelCount: 1};
+    const detail = Array.isArray(row.detail) && row.detail.length ? row.detail : null;
+    const liked = detail ? detail.filter(v => v.vote === 'liked') : [];
+    const disliked = detail ? detail.filter(v => v.vote === 'disliked') : [];
+    const abstain = detail ? detail.filter(v => v.vote !== 'liked' && v.vote !== 'disliked') : [];
+    const tot = detail ? detail.length : (Number(row.modelCount) || 1);
+    pop.querySelector('.pref-vote-pop-title').textContent =
+      (row.title || '这首曲目') + (row.artist ? ' · ' + row.artist : '') +
+      (detail ? '' : '（旧结果，无逐模型明细）');
+    const secs = pop.querySelectorAll('.pref-vote-pop-sec');
+    const set = (i, count, names) => {
+      secs[i].querySelector('.pref-vote-pop-n').textContent = String(count);
+      secs[i].querySelector('.pref-vote-pop-names').innerHTML = names;
+      secs[i].style.display = (count > 0 || detail === null) ? '' : 'none';
+    };
+    set(0, detail ? liked.length : row.likedVotes,
+       detail ? voteNames(liked) : '<span class="pref-vote-none">—</span>');
+    set(1, detail ? disliked.length : row.dislikedVotes,
+       detail ? voteNames(disliked) : '<span class="pref-vote-none">—</span>');
+    set(2, detail ? abstain.length : (tot - Number(row.likedVotes || 0) - Number(row.dislikedVotes || 0)),
+       detail ? voteNames(abstain) : '<span class="pref-vote-none">—</span>');
+    pop.classList.remove('hidden');
+    const pad = 10;
+    let x = (ev && ev.clientX != null) ? ev.clientX + pad : window.innerWidth / 2;
+    let y = (ev && ev.clientY != null) ? ev.clientY + pad : window.innerHeight / 2;
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    pop.style.visibility = 'hidden';
+    const w = pop.offsetWidth || 300;
+    const h = pop.offsetHeight || 220;
+    if (x + w > window.innerWidth - pad) x = Math.max(pad, window.innerWidth - pad - w);
+    if (y + h > window.innerHeight - pad) y = Math.max(pad, window.innerHeight - pad - h);
+    pop.style.left = x + 'px';
+    pop.style.top = y + 'px';
+    pop.style.visibility = '';
+  }
+
+  function bindVotePop() {
+    document.addEventListener('click', e => {
+      const t = e.target;
+      const chip = t && t.closest ? t.closest('.pref-vote-chip') : null;
+      if (chip) { openVotePop(chip, e); return; }
+      const pop = document.getElementById('pref-vote-pop');
+      if (pop && !pop.classList.contains('hidden')) {
+        if (t && t.closest && !t.closest('#pref-vote-pop')) closeVotePop();
+      }
+    });
   }
 
   /* ---------- 统一跳转：文件管理内嵌「喜好分析」视图 ---------- */
@@ -1519,13 +1913,17 @@ const PrefUI = (() => {
   function bindAnalysisGlobal() {
     document.addEventListener('keydown', e => {
       if (e.key !== 'Escape') return;
+      closeVotePop();
       const win = document.getElementById('pref-analysis');
       if (win && !win.classList.contains('hidden')) closeAnalysis();
       const rate = document.getElementById('pref-rate-overlay');
       if (rate && !rate.classList.contains('hidden')) closeRateSheet();
       const batch = document.getElementById('pref-batch-overlay');
       if (batch && !batch.classList.contains('hidden')) closeBatch();
+      const modelOv = document.getElementById('pref-model-overlay');
+      if (modelOv && !modelOv.classList.contains('hidden')) closeModelEditor();
     });
+    bindVotePop();
   }
 
   function observeBadges() {
@@ -1546,6 +1944,7 @@ const PrefUI = (() => {
     bindRatingOverlay();
     bindBatchOverlay();
     bindTraining();
+    bindModels();
     if (!fwAnalysis) initAnalysisWindow();
     bindAnalysisGlobal();
     bindBrowsePref();
@@ -1553,6 +1952,7 @@ const PrefUI = (() => {
     bindDirBadges();
     observeBadges();
     refresh();
+    refreshModels();
     loadSemanticDebug();
     scheduleDirBadges();
   }

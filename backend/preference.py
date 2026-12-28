@@ -129,6 +129,11 @@ CREATE TABLE IF NOT EXISTS models (
     weights TEXT NOT NULL,
     meta TEXT NOT NULL,
     summary_text TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'main',
+    status TEXT NOT NULL DEFAULT 'published',
+    train_tracks TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS analysis_cache (
@@ -179,6 +184,17 @@ def _init_db() -> None:
     try:
         with _conn() as c:
             c.executescript(_SCHEMA)
+            # 多模型字段迁移：旧库补充 name/kind/status/train_tracks/updated_at
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(models)").fetchall()}
+            for col, ddl in (
+                ("name", "TEXT NOT NULL DEFAULT ''"),
+                ("kind", "TEXT NOT NULL DEFAULT 'main'"),
+                ("status", "TEXT NOT NULL DEFAULT 'published'"),
+                ("train_tracks", "TEXT NOT NULL DEFAULT '[]'"),
+                ("updated_at", "REAL NOT NULL DEFAULT 0"),
+            ):
+                if col not in cols:
+                    c.execute("ALTER TABLE models ADD COLUMN %s %s" % (col, ddl))
     except Exception as e:
         _log("init db failed: %s" % e)
 
@@ -1558,6 +1574,202 @@ class PreferenceStore:
                 c.close()
 
     # ---------- models ----------
+    def _model_dict(self, row) -> Dict[str, Any]:
+        try:
+            tracks = json.loads(row["train_tracks"] or "[]")
+        except Exception:
+            tracks = []
+        try:
+            weights = json.loads(row["weights"] or "{}")
+        except Exception:
+            weights = {}
+        return {
+            "id": row["id"], "version": row["version"], "encoder": row["encoder"],
+            "name": row["name"] or "", "kind": row["kind"] or "main",
+            "status": row["status"] or "published",
+            "trainTracks": tracks if isinstance(tracks, list) else [],
+            "hasWeights": bool(weights),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"] or row["created_at"],
+        }
+
+    def list_models(self) -> Dict[str, Any]:
+        """多模型管理：列出命名模型 + 候选曲目池 + 当前主模型信息。"""
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT * FROM models WHERE encoder=? ORDER BY id DESC", (MODEL_VERSION,)
+                ).fetchall()
+                models = [self._model_dict(r) for r in rows if (r["name"] or "").strip()]
+            active = self.active_model()
+            liked = self._liked_pool()
+            with _conn() as c:
+                disliked_rows = c.execute(
+                    "SELECT * FROM dislike_archive ORDER BY id ASC").fetchall()
+            latest_dis: Dict[str, sqlite3.Row] = {}
+            for r in disliked_rows:
+                latest_dis[r["fingerprint"]] = r
+            return {
+                "ok": True,
+                "models": models,
+                "pools": {
+                    "liked": [{
+                        "fingerprint": x["fingerprint"], "rating": x["rating"],
+                        "title": x["title"] or "", "artist": x["artist"] or "",
+                        "album": x["album"] or "",
+                    } for x in liked],
+                    "disliked": [{
+                        "fingerprint": r["fingerprint"], "title": r["title"] or "",
+                        "artist": r["artist"] or "", "album": r["album"] or "",
+                    } for r in latest_dis.values()],
+                },
+                "active": {
+                    "id": active["id"], "name": active.get("name") or "",
+                    "hasWeights": True,
+                } if active else None,
+                "training": self.training_state(),
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:200]}
+
+    def _liked_pool(self) -> List[Dict[str, Any]]:
+        with _conn() as c:
+            rows = self._latest_labels(c)
+        return [{
+            "fingerprint": r["fingerprint"], "kind": r["action"],
+            "rating": int(r["rating"] or 0), "path": r["path"] or "",
+            "title": r["title"] or "", "artist": r["artist"] or "",
+            "album": r["album"] or "", "event_id": r["id"],
+        } for r in rows if r["action"] == "like"]
+
+    def create_model(self, name: Any, kind: Any, track_fps: Any) -> Dict[str, Any]:
+        nm = str(name or "").strip()
+        if not nm:
+            return {"ok": False, "error": "模型名称不能为空"}
+        kd = str(kind or "sub").strip()
+        if kd not in ("main", "sub"):
+            return {"ok": False, "error": "模型类型只能是主模型或子模型"}
+        liked = {x["fingerprint"]: x for x in self._liked_pool()}
+        fps = [str(f) for f in (track_fps or []) if str(f) in liked]
+        if kd == "main":
+            # 主模型一键全选：全部喜欢曲目
+            fps = list(liked.keys())
+        if not fps:
+            return {"ok": False, "error": "还没有打星的喜欢曲目，请先给曲目打星"}
+        now = time.time()
+        try:
+            with _conn() as c:
+                cur = c.execute(
+                    "INSERT INTO models(version,encoder,weights,meta,summary_text,name,kind,"
+                    "status,train_tracks,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    ("", MODEL_VERSION, "{}", "{}", "", nm, kd, "draft",
+                     json.dumps(fps, ensure_ascii=False), now, now),
+                )
+                mid = int(cur.lastrowid)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:160]}
+        return {"ok": True, "model": self._get_model_by_id(mid)}
+
+    def _get_model_by_id(self, mid: int) -> Optional[Dict[str, Any]]:
+        with _conn() as c:
+            row = c.execute("SELECT * FROM models WHERE id=?", (int(mid),)).fetchone()
+        return self._model_dict(row) if row else None
+
+    def rename_model(self, mid: Any, name: Any) -> Dict[str, Any]:
+        nm = str(name or "").strip()
+        if not nm:
+            return {"ok": False, "error": "模型名称不能为空"}
+        with _conn() as c:
+            cur = c.execute(
+                "UPDATE models SET name=?, updated_at=? WHERE id=?",
+                (nm, time.time(), int(mid)))
+            if cur.rowcount == 0:
+                return {"ok": False, "error": "模型不存在"}
+        return {"ok": True, "model": self._get_model_by_id(int(mid))}
+
+    def update_model_tracks(self, mid: Any, track_fps: Any) -> Dict[str, Any]:
+        liked = {x["fingerprint"] for x in self._liked_pool()}
+        fps = [str(f) for f in (track_fps or []) if str(f) in liked]
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        if model.get("kind") == "main":
+            fps = list(liked.keys())
+        if not fps:
+            return {"ok": False, "error": "请至少选择一首喜欢的曲目"}
+        with _conn() as c:
+            # 改选曲后回到草稿态：需要重新训练并再次发布才会参与投票
+            c.execute(
+                "UPDATE models SET train_tracks=?, status='draft', updated_at=? WHERE id=?",
+                (json.dumps(fps, ensure_ascii=False), time.time(), int(mid)))
+        return {"ok": True, "model": self._get_model_by_id(int(mid))}
+
+    def publish_model(self, mid: Any, published: Any) -> Dict[str, Any]:
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        want = bool(published)
+        if want and not model.get("hasWeights"):
+            return {"ok": False, "error": "模型还没有训练完成，请先训练再发布"}
+        with _conn() as c:
+            c.execute(
+                "UPDATE models SET status=?, updated_at=? WHERE id=?",
+                ("published" if want else "draft", time.time(), int(mid)))
+        return {"ok": True, "model": self._get_model_by_id(int(mid))}
+
+    def delete_model(self, mid: Any) -> Dict[str, Any]:
+        with _conn() as c:
+            if str(self._meta_get("active_model_id", 0)) == str(int(mid)):
+                self._meta_set("active_model_id", 0)
+            cur = c.execute("DELETE FROM models WHERE id=?", (int(mid),))
+            if cur.rowcount == 0:
+                return {"ok": False, "error": "模型不存在"}
+        return {"ok": True}
+
+    def _voting_models(self) -> List[Dict[str, Any]]:
+        """参与打分投票的模型：当前主模型 + 所有已发布且已训练的命名模型（按 id 去重）。"""
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT * FROM models WHERE encoder=? ORDER BY id ASC", (MODEL_VERSION,)
+                ).fetchall()
+            named = [r for r in rows if (r["name"] or "").strip()]
+            published = []
+            for r in named:
+                if (r["status"] or "published") != "published":
+                    continue
+                try:
+                    if not json.loads(r["weights"] or "{}"):
+                        continue
+                except Exception:
+                    continue
+                published.append(r)
+            active = self.active_model()
+            candidates = []
+            if active:
+                candidates.append(active)
+            for r in published:
+                candidates.append({
+                    "id": r["id"], "version": r["version"], "encoder": r["encoder"],
+                    "weights": json.loads(r["weights"] or "{}"),
+                    "meta": json.loads(r["meta"] or "{}"),
+                    "summary": r["summary_text"] or "",
+                    "name": r["name"] or "", "kind": r["kind"] or "main",
+                    "createdAt": r["created_at"],
+                })
+            for m in candidates:
+                if not m.get("weights"):
+                    continue
+                if m["id"] in seen:
+                    continue
+                seen.add(m["id"])
+                out.append(m)
+        except Exception:
+            pass
+        return out
+
     def active_model(self) -> Optional[Dict[str, Any]]:
         mid = self._meta_get("active_model_id", 0) or 0
         try:
@@ -1578,6 +1790,8 @@ class PreferenceStore:
                     "weights": json.loads(row["weights"] or "{}"),
                     "meta": json.loads(row["meta"] or "{}"),
                     "summary": row["summary_text"] or "",
+                    "name": row["name"] or "", "kind": row["kind"] or "main",
+                    "status": row["status"] or "published",
                     "createdAt": row["created_at"],
                 }
         except Exception:
@@ -1611,57 +1825,62 @@ class PreferenceStore:
                 "album": r["album"] or "", "event_id": r["id"],
             } for r in rows]
 
+    def _build_train_samples(self, labels: List[Dict[str, Any]]
+                             ) -> Tuple[List[Dict[str, Any]], int, int]:
+        samples: List[Dict[str, Any]] = []
+        unavailable = 0
+        semantic_missing = 0
+        # 不在整段特征提取期间持有写事务，避免阻塞用户正在进行的打星/不喜欢保存。
+        for idx, lab in enumerate(labels):
+            self._train_state.update({"phase": "embedding", "done": idx,
+                                      "total": len(labels),
+                                      "message": "分析音频与语义特征 %d/%d" % (idx + 1, len(labels))})
+            fp = lab["fingerprint"]
+            with _conn() as c:
+                got = self._get_embedding(c, fp)
+            p = _norm_local_file(lab["path"])
+            if got is None:
+                if p and os.path.isfile(p):
+                    try:
+                        vec, prof = extract_embedding(p)
+                        with _conn() as c:
+                            self._save_embedding(c, fp, vec, prof)
+                            c.commit()
+                        got = (vec, prof)
+                    except Exception as e:
+                        _log("embedding failed %s: %s" % (os.path.basename(p), e))
+                        got = None
+                else:
+                    got = None
+            if got is None:
+                unavailable += 1
+                continue
+            vec, prof = got
+            # 预训练语义画像：按 fingerprint 缓存；老设备升级后每首只分析一次。
+            with _conn() as c:
+                sem = self._get_semantic(c, fp)
+            if sem is None and p and os.path.isfile(p):
+                if semantic_lib.available():
+                    try:
+                        sem_new = semantic_lib.analyze_file(p)
+                        if sem_new:
+                            with _conn() as c:
+                                self._save_semantic(c, fp, sem_new)
+                                c.commit()
+                            sem = sem_new
+                    except Exception as e:
+                        _log("semantic failed %s: %s" % (os.path.basename(p), e))
+            if sem is None:
+                semantic_missing += 1
+            concepts = semantic_lib.model_concepts_from_profile(sem)
+            samples.append(dict(lab, vec=vec, profile=prof, semantic=sem, concepts=concepts))
+        return samples, unavailable, semantic_missing
+
     def _train_worker(self, source: str) -> None:
         started = time.time()
         try:
             labels = self._active_label_rows()
-            samples: List[Dict[str, Any]] = []
-            unavailable = 0
-            semantic_missing = 0
-            # 不在整段特征提取期间持有写事务，避免阻塞用户正在进行的打星/不喜欢保存。
-            for idx, lab in enumerate(labels):
-                self._train_state.update({"phase": "embedding", "done": idx,
-                                          "total": len(labels),
-                                          "message": "分析音频与语义特征 %d/%d" % (idx + 1, len(labels))})
-                fp = lab["fingerprint"]
-                with _conn() as c:
-                    got = self._get_embedding(c, fp)
-                p = _norm_local_file(lab["path"])
-                if got is None:
-                    if p and os.path.isfile(p):
-                        try:
-                            vec, prof = extract_embedding(p)
-                            with _conn() as c:
-                                self._save_embedding(c, fp, vec, prof)
-                                c.commit()
-                            got = (vec, prof)
-                        except Exception as e:
-                            _log("embedding failed %s: %s" % (os.path.basename(p), e))
-                            got = None
-                    else:
-                        got = None
-                if got is None:
-                    unavailable += 1
-                    continue
-                vec, prof = got
-                # 预训练语义画像：按 fingerprint 缓存；老设备升级后每首只分析一次。
-                with _conn() as c:
-                    sem = self._get_semantic(c, fp)
-                if sem is None and p and os.path.isfile(p):
-                    if semantic_lib.available():
-                        try:
-                            sem_new = semantic_lib.analyze_file(p)
-                            if sem_new:
-                                with _conn() as c:
-                                    self._save_semantic(c, fp, sem_new)
-                                    c.commit()
-                                sem = sem_new
-                        except Exception as e:
-                            _log("semantic failed %s: %s" % (os.path.basename(p), e))
-                if sem is None:
-                    semantic_missing += 1
-                concepts = semantic_lib.model_concepts_from_profile(sem)
-                samples.append(dict(lab, vec=vec, profile=prof, semantic=sem, concepts=concepts))
+            samples, unavailable, semantic_missing = self._build_train_samples(labels)
             if len(samples) < MIN_TRAIN_SAMPLES:
                 raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
             self._train_state.update({"phase": "train", "message": "训练本地模型…",
@@ -1713,6 +1932,88 @@ class PreferenceStore:
                         self._meta_set("auto_train_attempt", att)
             except Exception:
                 pass
+
+    # ---------- 命名模型训练（主模型 / 子模型） ----------
+    def start_model_training(self, mid: Any) -> Dict[str, Any]:
+        with self._lock:
+            if self._train_state.get("running"):
+                return {"ok": True, "alreadyRunning": True, "state": self.training_state()}
+            model = self._get_model_by_id(int(mid))
+            if not model:
+                return {"ok": False, "error": "模型不存在"}
+            liked_fps = {str(f) for f in (model.get("trainTracks") or [])}
+            liked = [x for x in self._liked_pool() if x["fingerprint"] in liked_fps]
+            with _conn() as c:
+                rows = self._latest_labels(c)
+            disliked = [{
+                "fingerprint": r["fingerprint"], "kind": r["action"],
+                "rating": int(r["rating"] or 0), "path": r["path"] or "",
+                "title": r["title"] or "", "artist": r["artist"] or "",
+                "album": r["album"] or "", "event_id": r["id"],
+            } for r in rows if r["action"] == "dislike"]
+            labels = liked + disliked
+            if len(labels) < MIN_TRAIN_SAMPLES:
+                return {"ok": False,
+                        "error": "至少需要 2 首曲目才能训练（所选喜欢曲目 + 共享的不喜欢曲目）"}
+            self._train_state = {
+                "running": True, "phase": "prepare", "message": "准备训练…",
+                "done": 0, "total": len(labels), "error": "",
+                "modelId": int(mid), "modelName": model.get("name") or "",
+                "startedAt": time.time(), "finishedAt": 0,
+            }
+            th = threading.Thread(target=self._model_train_worker,
+                                  args=(int(mid), model.get("name") or ""), daemon=True)
+            self._train_thread = th
+            th.start()
+        return {"ok": True, "started": True, "state": self.training_state()}
+
+    def _model_train_worker(self, mid: int, name: str) -> None:
+        started = time.time()
+        try:
+            model = self._get_model_by_id(mid)
+            if not model:
+                raise RuntimeError("模型不存在")
+            liked_fps = {str(f) for f in (model.get("trainTracks") or [])}
+            liked = [x for x in self._liked_pool() if x["fingerprint"] in liked_fps]
+            with _conn() as c:
+                rows = self._latest_labels(c)
+            disliked = [{
+                "fingerprint": r["fingerprint"], "kind": r["action"],
+                "rating": int(r["rating"] or 0), "path": r["path"] or "",
+                "title": r["title"] or "", "artist": r["artist"] or "",
+                "album": r["album"] or "", "event_id": r["id"],
+            } for r in rows if r["action"] == "dislike"]
+            labels = liked + disliked
+            samples, unavailable, semantic_missing = self._build_train_samples(labels)
+            if len(samples) < MIN_TRAIN_SAMPLES:
+                raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
+            self._train_state.update({"phase": "train",
+                                      "message": "训练「%s」…" % (name or "模型"),
+                                      "done": len(labels), "total": len(labels)})
+            weights, meta = _train_weights(samples)
+            meta["unavailable"] = unavailable
+            meta["semanticMissing"] = semantic_missing
+            meta["source"] = "model:" + str(mid)
+            meta["summaryVersion"] = SUMMARY_REPORT_VERSION
+            summary = self._build_summary(weights, meta, samples)
+            version = "pref-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(started))
+            with _conn() as c:
+                c.execute(
+                    "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, updated_at=? WHERE id=?",
+                    (version, json.dumps(weights, ensure_ascii=False),
+                     json.dumps(meta, ensure_ascii=False), summary, time.time(), mid),
+                )
+            self._train_state.update({
+                "running": False, "phase": "done", "message": "「%s」训练完成" % (name or "模型"),
+                "done": len(samples), "total": len(labels), "error": "",
+                "modelId": mid, "finishedAt": time.time(),
+            })
+        except Exception as e:
+            _log("model train failed (%s): %s" % (mid, e))
+            self._train_state.update({
+                "running": False, "phase": "error", "message": "",
+                "error": str(e)[:240], "modelId": mid, "finishedAt": time.time(),
+            })
 
     def training_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -2719,15 +3020,13 @@ class PreferenceStore:
                     self._update_offline_task(tid, status="error", error="目录不存在或不在允许范围内",
                                               finished_at=now, updated_at=now)
                     continue
-                model = self.active_model()
-                if not model:
+                models = self._voting_models()
+                if not models:
                     self._set_sched_outcome("离线分析等待模型训练完成")
                     break
+                model = models[0]
                 inc = bool(row["include_subdirs"])
                 files = self._collect_folder(directory, inc)
-                self._update_offline_task(tid, status="running", progress_done=0, progress_total=len(files),
-                                          model_id=model["id"], model_version=model["version"],
-                                          error="", started_at=now, finished_at=0, updated_at=now)
                 job_id = "offline-" + uuid.uuid4().hex[:12]
                 preload = []
                 try:
@@ -2739,6 +3038,10 @@ class PreferenceStore:
                 job = {
                     "job": job_id, "dir": local_uri(directory), "includeSubdirs": inc,
                     "modelId": model["id"], "modelVersion": model["version"],
+                    "modelIds": [int(m["id"]) for m in models],
+                    "modelCount": len(models),
+                    "votingModels": [{"id": m["id"], "name": m.get("name") or "",
+                                      "kind": m.get("kind") or "main"} for m in models],
                     "status": "running", "done": 0, "total": len(files), "current": "",
                     "error": "", "startedAt": now, "finishedAt": 0, "items": preload, "errors": 0,
                     "partial": False, "stopRequested": False, "offlineTaskId": tid,
@@ -2750,10 +3053,15 @@ class PreferenceStore:
                                 and _norm_local_dir(old.get("dir")) == directory
                                 and bool(old.get("includeSubdirs")) == inc):
                             old["status"] = "superseded"
+                    # 先注册再标记 running：停止请求按离线任务 id 直接找到内存任务，
+                    # 避免「DB 已 running 但任务尚未注册」的竞态窗口。
                     self._jobs[job_id] = job
                     if len(self._jobs) > 12:
                         for k in list(self._jobs.keys())[:-12]:
                             self._jobs.pop(k, None)
+                self._update_offline_task(tid, status="running", progress_done=0, progress_total=len(files),
+                                          model_id=model["id"], model_version=model["version"],
+                                          error="", started_at=now, finished_at=0, updated_at=now)
                 # 注册任务与停止请求之间可能存在极短竞争窗口：若任务在启动前已被标为暂停，则不再真正跑。
                 try:
                     with _conn() as c2:
@@ -2766,7 +3074,7 @@ class PreferenceStore:
                 except Exception:
                     pass
                 try:
-                    self._analysis_worker(job, directory, files, model, task_id=tid)
+                    self._analysis_worker(job, directory, files, models, task_id=tid)
                 except Exception as e:
                     job["status"] = "error"
                     job["error"] = str(e)[:240]
@@ -2932,6 +3240,13 @@ class PreferenceStore:
             return {"ok": False, "error": str(e)[:160]}
         if not row:
             return {"ok": False, "error": "离线任务不存在"}
+        # 优先命中内存中的运行任务（含刚注册、DB 尚未标 running 的窗口）：
+        # 让工作线程处理完当前曲目后停在断点，保留真实进度。
+        out = self.stop_folder_analysis(task_id=tid)
+        if out.get("stopped"):
+            return {"ok": True, "stopping": True,
+                    "message": "正在停止：处理完当前曲目后停下并保留进度",
+                    "status": self.offline_status()}
         status = str(row["status"] or "")
         if status == "waiting":
             self._update_offline_task(tid, status="paused", error="", finished_at=0)
@@ -2940,11 +3255,9 @@ class PreferenceStore:
         if status != "running":
             return {"ok": True, "stopping": False, "message": "任务不在运行中",
                     "status": self.offline_status()}
-        out = self.stop_folder_analysis(task_id=tid)
-        if not out.get("stopped"):
-            self._update_offline_task(tid, status="paused", error="", finished_at=0)
-        return {"ok": True, "stopping": bool(out.get("stopped")),
-                "message": "正在停止：处理完当前曲目后停下并保留进度" if out.get("stopped") else "已停止",
+        self._update_offline_task(tid, status="paused", error="", finished_at=0)
+        return {"ok": True, "stopping": False,
+                "message": "已停止",
                 "status": self.offline_status()}
 
     def resume_offline_task(self, task_id: Any) -> Dict[str, Any]:
@@ -3242,15 +3555,20 @@ class PreferenceStore:
             return {"ok": False, "error": "目录不存在或不是本地目录"}
         if not _allowed_local_path(p):
             return {"ok": False, "error": "目录不在允许的本地范围内"}
-        active = self.active_model()
-        if not active:
-            return {"ok": False, "error": "还没有训练好的本地模型，请先到「个人喜好」模块完成一次训练"}
+        models = self._voting_models()
+        if not models:
+            return {"ok": False, "error": "还没有可用的本地模型，请先到「个人喜好」模块完成一次训练"}
+        primary = models[0]
         inc = bool(include_subdirs)
         files = self._collect_folder(p, inc)
         job_id = uuid.uuid4().hex[:16]
         job = {
             "job": job_id, "dir": local_uri(p), "includeSubdirs": inc,
-            "modelId": active["id"], "modelVersion": active["version"],
+            "modelId": primary["id"], "modelVersion": primary["version"],
+            "modelIds": [int(m["id"]) for m in models],
+            "modelCount": len(models),
+            "votingModels": [{"id": m["id"], "name": m.get("name") or "",
+                              "kind": m.get("kind") or "main"} for m in models],
             "status": "running", "done": 0, "total": len(files), "current": "",
             "error": "", "startedAt": time.time(), "finishedAt": 0,
             "items": [], "errors": 0, "partial": False, "stopRequested": False,
@@ -3258,7 +3576,7 @@ class PreferenceStore:
         try:
             job["_files"] = list(files)
             valid = {_norm_local_file(f) for f in files}
-            preload = [x for x in self._partial_cache_items(p, inc, active["id"])
+            preload = [x for x in self._partial_cache_items(p, inc, primary["id"])
                        if _norm_local_file(x.get("path") or "") in valid]
         except Exception:
             job["_files"] = list(files)
@@ -3276,14 +3594,18 @@ class PreferenceStore:
             if len(self._jobs) > 12:
                 for k in list(self._jobs.keys())[:-12]:
                     self._jobs.pop(k, None)
-        th = threading.Thread(target=self._analysis_worker, args=(job, p, files, active), daemon=True)
+        th = threading.Thread(target=self._analysis_worker, args=(job, p, files, models), daemon=True)
         th.start()
         return {"ok": True, "job": job_id, "resumed": bool(preload), "state": self.analysis_state(job_id)}
 
     def _analysis_worker(self, job: Dict[str, Any], directory: str,
-                         files: List[str], model: Dict[str, Any], task_id: int = 0) -> None:
-        weights, meta = model["weights"], model["meta"]
-        has_pos, has_neg = bool(meta.get("has_pos")), bool(meta.get("has_neg"))
+                         files: List[str], models: List[Dict[str, Any]], task_id: int = 0) -> None:
+        models = [m for m in (models or []) if m.get("weights")]
+        if not models:
+            job["status"] = "error"
+            job["error"] = "没有可用的投票模型"
+            job["finishedAt"] = time.time()
+            return
         conn = _conn()
         last_progress = [0.0]
         files = list(files or [])
@@ -3306,7 +3628,8 @@ class PreferenceStore:
             job["items"] = kept
             stopped_now = False
             for idx, path in enumerate(files):
-                if job.get("stopRequested"):
+                # 停在第 idx 首之前：至少处理完当前（第 0 首）曲目再停，保证暂停时进度 > 0
+                if job.get("stopRequested") and idx > 0:
                     job["done"] = idx
                     job["current"] = ""
                     job["status"] = "stopped"
@@ -3355,24 +3678,58 @@ class PreferenceStore:
                                 except Exception as e:
                                     _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
                             concepts = semantic_lib.model_concepts_from_profile(sem)
-                            a_dim = int(meta.get("acoustic_dim") or weights.get("acoustic_dim") or len(vec))
-                            k_dim = int(meta.get("concept_dim") or weights.get("concept_dim") or semantic_lib.concept_dim())
-                            model_x, model_c = _prepare_feature_vec({"vec": vec, "concepts": concepts}, a_dim, k_dim)
-                            lp, dp = _predict(weights, model_x, model_c)
-                            pred_rating = round(5.0 * lp, 2)
-                            bucket = "uncertain"
-                            if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
-                                bucket = "disliked"
-                            elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
+                            # 多模型投票：每个已训练模型独立打分，统计喜欢/不喜欢票数
+                            lsum, dsum, n = 0.0, 0.0, 0
+                            liked_votes = disliked_votes = 0
+                            vote_detail: List[Dict[str, Any]] = []
+                            for m in models:
+                                w2, m2 = m["weights"], m["meta"]
+                                has_pos = bool(m2.get("has_pos"))
+                                has_neg = bool(m2.get("has_neg"))
+                                a_dim = int(m2.get("acoustic_dim") or w2.get("acoustic_dim") or len(vec))
+                                k_dim = int(m2.get("concept_dim") or w2.get("concept_dim") or semantic_lib.concept_dim())
+                                model_x, model_c = _prepare_feature_vec(
+                                    {"vec": vec, "concepts": concepts}, a_dim, k_dim)
+                                lp, dp = _predict(w2, model_x, model_c)
+                                lsum += lp
+                                dsum += dp
+                                n += 1
+                                if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
+                                    vote = "disliked"
+                                    disliked_votes += 1
+                                elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
+                                    vote = "liked"
+                                    liked_votes += 1
+                                else:
+                                    vote = "uncertain"
+                                vote_detail.append({
+                                    "id": int(m["id"]),
+                                    "name": m.get("name") or "",
+                                    "kind": m.get("kind") or "main",
+                                    "vote": vote,
+                                    "likeScore": round(lp * 100.0, 1),
+                                    "dislikeScore": round(dp * 100.0, 1),
+                                })
+                            if liked_votes == disliked_votes:
+                                bucket = "uncertain"  # 平票（含全部弃权）归入不确定
+                            elif liked_votes > disliked_votes:
                                 bucket = "liked"
+                            else:
+                                bucket = "disliked"
+                            mean_lp = lsum / n if n else 0.0
+                            mean_dp = dsum / n if n else 0.0
                             row = _track_snapshot(path)
                             row.update({
                                 "fingerprint": fp,
-                                "predictedRating": pred_rating,
-                                "likeScore": round(lp * 100.0, 1),
-                                "dislikeScore": round(dp * 100.0, 1),
-                                "confidence": round(max(lp, dp) * 100.0, 1),
+                                "predictedRating": round(5.0 * mean_lp, 2),
+                                "likeScore": round(mean_lp * 100.0, 1),
+                                "dislikeScore": round(mean_dp * 100.0, 1),
+                                "confidence": round(max(mean_lp, mean_dp) * 100.0, 1),
                                 "bucket": bucket,
+                                "likedVotes": liked_votes,
+                                "dislikedVotes": disliked_votes,
+                                "modelCount": n,
+                                "voteDetail": vote_detail,
                                 "topConcepts": semantic_lib.top_concepts(sem, 3),
                                 "styleTags": _style_tags(prof, sem, 6),
                             })
@@ -3388,7 +3745,7 @@ class PreferenceStore:
                 if proceeded:
                     job["current"] = ""
             if stopped_now:
-                self._save_analysis_result(directory, job, model["id"], partial=True)
+                self._save_analysis_result(directory, job, models[0]["id"], partial=True)
                 if task_id:
                     self._update_offline_task(int(task_id), status="paused",
                                               progress_done=int(job.get("done") or 0),
@@ -3400,7 +3757,7 @@ class PreferenceStore:
             job["partial"] = False
             job["stopRequested"] = False
             # 先构建并落盘缓存，再把任务标为 done，避免前端刚看到完成就立即关闭重开时读不到缓存。
-            self._save_analysis_result(directory, job, model["id"], partial=False)
+            self._save_analysis_result(directory, job, models[0]["id"], partial=False)
             job["status"] = "done"
             if task_id:
                 self._update_offline_task(int(task_id), progress_done=len(files), progress_total=len(files))
@@ -3424,6 +3781,13 @@ class PreferenceStore:
         uncertain = [x for x in items if x.get("bucket") == "uncertain"]
         for row in liked + disliked + uncertain:
             try:
+                # 旧缓存行没有票数字段：按单模型结果归一（判定方记 1 票）
+                if not row.get("modelCount"):
+                    row["modelCount"] = 1
+                    if row.get("bucket") == "liked":
+                        row["likedVotes"] = row.get("likedVotes") or 1
+                    elif row.get("bucket") == "disliked":
+                        row["dislikedVotes"] = row.get("dislikedVotes") or 1
                 if not row.get("styleTags"):
                     row["styleTags"] = _row_style_tags(row)
             except Exception:
@@ -3437,6 +3801,9 @@ class PreferenceStore:
             "canResume": st == "stopped",
             "dir": job["dir"], "includeSubdirs": job["includeSubdirs"],
             "modelVersion": job["modelVersion"], "modelId": job["modelId"],
+            "modelIds": job.get("modelIds") or [],
+            "modelCount": job.get("modelCount") or 0,
+            "votingModels": job.get("votingModels") or [],
             "done": job["done"], "total": job["total"], "current": job["current"],
             "error": job["error"], "errors": job["errors"],
             "liked": liked, "disliked": disliked, "uncertain": uncertain,
@@ -3533,9 +3900,10 @@ class PreferenceStore:
     def resume_folder_analysis(self, job_id: str = "", directory: Any = "",
                                include_subdirs: bool = True) -> Dict[str, Any]:
         """继续已停止的分析任务：优先复用内存中的断点任务，应用重启后从 partial 缓存续跑。"""
-        active = self.active_model()
-        if not active:
+        models = self._voting_models()
+        if not models:
             return {"ok": False, "error": "还没有训练好的本地模型，请先到「个人喜好」模块完成一次训练"}
+        active = models[0]
         job: Optional[Dict[str, Any]] = None
         with self._lock:
             if job_id:
@@ -3572,13 +3940,17 @@ class PreferenceStore:
                     job["finishedAt"] = 0
                     job["startedAt"] = now
                     job["_files"] = list(files)
+                    job["modelIds"] = [int(m["id"]) for m in models]
+                    job["modelCount"] = len(models)
+                    job["votingModels"] = [{"id": m["id"], "name": m.get("name") or "",
+                                            "kind": m.get("kind") or "main"} for m in models]
                 if tid:
                     self._update_offline_task(tid, status="running",
                                               progress_done=int(job.get("done") or 0),
                                               progress_total=len(files), error="",
                                               started_at=now, finished_at=0, updated_at=now)
                 th = threading.Thread(target=self._analysis_worker,
-                                      args=(job, directory_path, files, active, tid), daemon=True)
+                                      args=(job, directory_path, files, models, tid), daemon=True)
                 th.start()
                 return {"ok": True, "job": job.get("job"), "resumed": True,
                         "state": self.analysis_state(str(job.get("job")))}

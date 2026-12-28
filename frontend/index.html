@@ -707,6 +707,13 @@
       </div>
     </div>
     <div class="pref-card">
+      <div class="pref-section-title">我的模型
+        <button type="button" class="small primary" id="pref-model-add-btn">新建模型</button>
+      </div>
+      <div class="pref-models-list" id="pref-models-list"></div>
+      <div class="pref-models-hint">打分时，「开始训练」的主模型与所有已发布模型同时投票，喜欢/不喜欢标签会显示票数；点结果行的票数可看每个模型投了什么。</div>
+    </div>
+    <div class="pref-card">
       <div class="pref-section-title">AI 对我的理解</div>
       <div class="pref-report" id="pref-report">完成一次训练后，这里会用文字写出模型目前对你喜好的理解。</div>
     </div>
@@ -954,6 +961,34 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
       <button type="button" class="small primary" id="pref-batch-confirm">确认应用到 0 项</button>
     </div>
     <div class="pref-sheet-hint">只处理选中的音频文件；非音频项会自动跳过。批量操作执行前需要这一次确认。</div>
+  </div>
+</div>
+
+<!-- 多模型：新建 / 编辑训练曲目 -->
+<div class="pref-overlay hidden" id="pref-model-overlay" role="dialog" aria-modal="true" aria-label="模型设置">
+  <div class="pref-sheet pref-model-sheet">
+    <div class="pref-sheet-head">
+      <b id="pref-model-title">新建模型</b>
+      <button type="button" class="small" id="pref-model-close">✕</button>
+    </div>
+    <div class="pref-model-name-row">
+      <input type="text" id="pref-model-name" maxlength="24" placeholder="模型名称，例如：夜晚安静的歌">
+    </div>
+    <div class="pref-model-kind" id="pref-model-kind">
+      <label class="pref-model-kind-opt on"><input type="radio" name="pref-model-kind" value="main" checked>
+        <span><b>主模型</b><i>一键全选所有喜欢的曲目（含全部不喜欢，自动带上）</i></span></label>
+      <label class="pref-model-kind-opt"><input type="radio" name="pref-model-kind" value="sub">
+        <span><b>子模型</b><i>手动挑选部分喜欢的曲目（不喜欢曲目所有模型共享）</i></span></label>
+    </div>
+    <div class="pref-model-pool-head">
+      <span>喜欢曲目（打星曲目）</span>
+      <span class="pref-model-pool-count" id="pref-model-pool-count">已选 0</span>
+    </div>
+    <div class="pref-model-pool" id="pref-model-pool"></div>
+    <div class="pref-model-dislike-note" id="pref-model-dislike-note"></div>
+    <div class="pref-sheet-actions">
+      <button type="button" class="small primary" id="pref-model-confirm">保存并训练</button>
+    </div>
   </div>
 </div>
 

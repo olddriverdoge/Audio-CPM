@@ -64,6 +64,70 @@ async def pref_train_state(request: Request):
                   "state": await run_in_threadpool(preference.state)})
 
 
+def _mid(request: Request) -> int:
+    try:
+        return int(request.path_params.get("model_id") or 0)
+    except Exception:
+        return 0
+
+
+async def pref_models(request: Request):
+    return _json(await run_in_threadpool(preference.list_models))
+
+
+async def pref_model_create(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(
+        preference.create_model, data.get("name") or "", data.get("kind") or "sub",
+        data.get("trackFingerprints") or [],
+    )
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_rename(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.rename_model, _mid(request), data.get("name") or "")
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_tracks(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.update_model_tracks, _mid(request),
+                                  data.get("trackFingerprints") or [])
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_train(request: Request):
+    out = await run_in_threadpool(preference.start_model_training, _mid(request))
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_publish(request: Request):
+    data = await body(request)
+    published = data.get("published")
+    if published is None:
+        published = data.get("publish", True)
+    out = await run_in_threadpool(preference.publish_model, _mid(request), bool(published))
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
+async def pref_model_delete(request: Request):
+    out = await run_in_threadpool(preference.delete_model, _mid(request))
+    if not out.get("ok"):
+        return _json(out, 400)
+    return _json(out)
+
+
 async def pref_analyze(request: Request):
     data = await body(request)
     include = data.get("includeSubdirs")
@@ -211,6 +275,13 @@ routes = [
     Route('/api/preference/state', pref_state, methods=['GET']),
     Route('/api/preference/feedback', pref_feedback, methods=['POST']),
     Route('/api/preference/settings', pref_settings, methods=['POST']),
+    Route('/api/preference/models', pref_models, methods=['GET']),
+    Route('/api/preference/models', pref_model_create, methods=['POST']),
+    Route('/api/preference/models/{model_id}/rename', pref_model_rename, methods=['POST']),
+    Route('/api/preference/models/{model_id}/tracks', pref_model_tracks, methods=['POST']),
+    Route('/api/preference/models/{model_id}/train', pref_model_train, methods=['POST']),
+    Route('/api/preference/models/{model_id}/publish', pref_model_publish, methods=['POST']),
+    Route('/api/preference/models/{model_id}', pref_model_delete, methods=['DELETE']),
     Route('/api/preference/train', pref_train, methods=['POST']),
     Route('/api/preference/rollback', pref_rollback, methods=['POST']),
     Route('/api/preference/train/state', pref_train_state, methods=['GET']),
