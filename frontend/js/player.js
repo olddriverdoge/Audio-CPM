@@ -172,7 +172,8 @@ const Player = (() => {
     setWave(p);
     paintRows();
     try { syncBar(); } catch (_) {}
-    try { if (typeof App !== 'undefined' && App.onPlayed) App.onPlayed(p, {quiet: !!window.__AC2_FLOAT_MODE}); } catch (_) {}
+    // 原生队列切歌同步只刷新界面信息（含自动切歌、通知栏切歌），一律 quiet，禁止弹出播放管理窗口抢占当前 focusMod。
+    try { if (typeof App !== 'undefined' && App.onPlayed) App.onPlayed(p, {quiet: true}); } catch (_) {}
   }
 
   async function refreshRemoteQueue() {

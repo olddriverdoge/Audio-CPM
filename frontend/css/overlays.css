@@ -1,8 +1,8 @@
   /* ---------- 浮层 ---------- */
   /* 底部播放条 */
   #audio-el{display:none}
-  .player-bar{position:fixed;left:0;right:0;bottom:0;z-index:220;display:flex;align-items:center;
-    gap:8px;padding:6px 10px calc(6px + env(safe-area-inset-bottom));
+  .player-bar{position:fixed;left:0;right:0;bottom:var(--sab,0px);z-index:220;display:flex;align-items:center;
+    gap:8px;padding:6px 10px calc(6px + env(safe-area-inset-bottom,0px));
     background:var(--scrim-panel-97);border-top:1px solid var(--border);
     -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
   .player-bar.hidden{display:none}

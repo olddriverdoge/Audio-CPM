@@ -777,10 +777,11 @@ const App = (() => {
     return PlayMgr.play(path, 0, {quiet: true});
   }
   function autoplayNext() {
+    // 自然播完自动切歌必须走 quiet：只换歌更新播放状态，绝不调 openModule('play') 打断/抢走用户当前专注的窗口。
     const m = playMode();
     if (m === 'one') { Player.replay(); return true; }
-    if (m === 'shuffle') return playRandom();
-    return playNext(m === 'all');
+    if (m === 'shuffle') return playRandom({quiet: true});
+    return playNext(m === 'all', {quiet: true});
   }
 
   /* 输出格式按后端能力裁剪 */
@@ -1194,6 +1195,7 @@ const App = (() => {
           closeModuleMenu();
           if (j.getAttribute('data-jump') === 'prefview') {
             openModule('browse');
+            if (typeof WinTiles !== 'undefined' && WinTiles.revealFromUserAction) WinTiles.revealFromUserAction('browse');
             setTimeout(() => { const b = document.getElementById('browse-seg-pref'); if (b) b.click(); }, 100);
           }
           return;
@@ -1202,6 +1204,7 @@ const App = (() => {
         if (!b) return;
         openModule(b.dataset.mod);
         wakeModule(b.dataset.mod);
+        if (typeof WinTiles !== 'undefined' && WinTiles.revealFromUserAction) WinTiles.revealFromUserAction(b.dataset.mod);
         closeModuleMenu();
         if (typeof WinTiles !== 'undefined') WinTiles.refreshMenu();
       });

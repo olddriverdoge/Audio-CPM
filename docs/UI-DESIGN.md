@@ -266,3 +266,18 @@
 
 - **喜好分析缩略图**：`preference.js` `resultRowHtml` 对所有行输出 `<img class="lib-thumb" data-thumb=".../api/thumb..." data-fbcover=".../api/folder_cover..." onerror="ThumbMgr.onCoverError(this)">` 叠在 `.lib-ico-fb` 占位符号上；`ThumbMgr.onCoverError` 先试目录封面（回退一次），再失败才隐藏 `<img>` 露出占位图标。内嵌封面曲目走 `/api/thumb`，无内嵌封面曲目走 `/api/folder_cover?path=<目录>`。
 - **AIFF / AIFC 波形与播放**：`/api/waveform` 对 `.aif/.aiff/.aifc` 优先用 `waveform.py` `_peaks_aiff`（mmap 纯 Python 直读 `sowt` 小端及 `NONE`/`twos`/`in24`/`in32` 大端 16/24/32bit PCM，抽 160~512 峰值，约 20ms，缓存戳 `v4|`），失败再走 ffmpeg 兜底；`aiff.py` `parse_header` 支持 `NONE/sowt/twos/in24/in32/fl32/FL32` 使后端 WAV 流式重封装正常供 Chromium 播放。播放后窗口 `#pf-wave-base`、正在播放行 `.row-wave`、底部条 `#pb-wave-base` 三处均渲染真实波形。
+
+## 13. 触屏滚动、底部安全区与多窗层级契约（0.9.2–0.9.3）
+
+- **触屏纵向滚动单容器（0.9.2）**：文件浏览「喜好分析」`#browse-pref-view` 是唯一纵向滚动容器（`overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y`）；内层 `.pref-result-list` 与任务中心 `.pref-tc-list` 必须 `overflow:visible; max-height:none`，禁止恢复 `350px` 内嵌滚动 + `overscroll-behavior:contain`（Chromium 触摸锁存会导致滑到底回不来顶）。`.bpv-tags` 横向单行横滑；重绘保持 `scrollTop`、滚动时收起投票浮窗、触屏位移 >10px 后 450ms 内抑制行点击防误播（桌面鼠标点行播放/seek 不变）。
+- **底部手势导航安全区 `--sab` 链（0.9.3）**：Android WebView 中 `env(safe-area-inset-*)` 被原生清零，底部避让必须用 `var(--sab, 0px)`：
+  - 底部播放条 `#player-bar` 的 `bottom` 固定为 `var(--sab, 0px)`，整条播放条（含 `#pb-seek` 进度条与底部时间行）位于手势热区上方。
+  - `--wt-pb-h` 由 `WinTiles.applyLayout` 统一计算并写入根节点，语义是**底坞底边距屏幕物理底边的距离**：播放条可见时 = `vh - pb.getBoundingClientRect().top`（含 `--sab` 与播放条实际高度），播放条隐藏时 = `cssVarPx('--sab')`。
+  - 由此自下而上形成零重叠、零缝隙层级链：`[系统手势区 --sab] → [#player-bar] → [底坞 #phone-module-dock] → [Toast #toast-wrap / 模块抽屉 #module-menu]`。
+  - 设置弹层 `body .sheet-overlay` 上下左右 padding 分别加 `var(--sat)/var(--sab)/var(--sal)/var(--sar)`，`body .sheet` 的 `max-height` 扣除 `--sat` 与 `--sab`。
+- **Toast 与浮层层级（0.9.3）**：`body.wt-dock-on` 下 `#toast-wrap` 的 `bottom` 为 `calc(var(--wt-pb-h, 0px) + 58px)`，`z-index: 2147483550`，不被底坞或窗口遮挡。投票明细小浮窗 `.pref-vote-pop` 的 `z-index` 为 `2147483200`（高于工作台窗口 `40+idx`，低于模型编辑弹窗 `.pref-overlay` 的 `2147483300`），定位时底部上限 `botLim` 取 `vh - --sab` 与可见底坞、可见 `#player-bar` 顶边减间距的最小值；下方放不下时放到投票芯片上方，再不足夹在 `[padTop, botLim - h]`。右滑返回提示胶囊 `.ac2-swipe-hint` 的 `top: calc(var(--sat, 0px) + 48px)`、`z-index: 2147483500`，不落在状态栏里。
+- **多窗可见性与自动切歌不抢焦点（0.9.3）**：芯片临时铺满（`focusMod`）时其余已开窗口以 `opacity:0; pointer-events:none` 收起（不改 `hidden`）。
+  - `WinTiles.noteModuleActivated(mod)` 只做 `activeMod` 同步与重排，**不清 `focusMod`**（它会被程序化 `App.openModule` 调用，不能劫持用户当前铺满窗）。
+  - 用户显式从「模块菜单」点选模块（`[data-mod]`）或点菜单「喜好分析」快捷跳转（`data-jump="prefview"`）、在曲库选曲页点「完成回模型训练面板」（`lib-pick-done`）时，先 `App.openModule(mod)` 再调 **`WinTiles.revealFromUserAction(mod)`**：清空 `focusMod` 回到多窗总览（保持「菜单开窗回总览、窗口按数量增多同屏」的 0.9.1 契约），让目标窗即便已在后台 `opacity:0` 也立即可见可点。
+  - **自动切歌永不抢 UI 焦点**：自然播完自动切歌入口 `App.autoplayNext()`（`playNext`/`playRandom` 传 `{quiet: true}`）与原生队列切歌同步 `player.js` `adoptNative`（`App.onPlayed(p, {quiet: true})`）一律走 quiet，绝不调用 `openModule('play')` 弹出播放管理窗口或改变 `focusMod`；只有用户显式点歌（非 quiet）且当前处于窗口播放模式时才按原契约自动拉起播放管理。
+

@@ -1714,8 +1714,26 @@ const PrefUI = (() => {
     }
     if (x + w > window.innerWidth - pad) x = window.innerWidth - pad - w;
     if (x < pad) x = pad;
-    if (y + h > window.innerHeight - pad) y = (r.top - h - 8 >= padTop) ? (r.top - h - 8) : Math.max(padTop, window.innerHeight - pad - h);
+    // 底部可用边界避开系统手势区 --sab、底坞与底部播放条（浮窗层级低于底坞，超出部分会被遮挡）
+    const sabBot = Math.max(0, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0);
+    let botLim = window.innerHeight - sabBot - pad;
+    ['phone-module-dock', 'player-bar'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains('hidden') && getComputedStyle(el).display !== 'none') {
+        const er = el.getBoundingClientRect();
+        if (er.height > 0 && er.top > satTop + 60) botLim = Math.min(botLim, er.top - pad);
+      }
+    });
+    if (botLim < padTop + 60) botLim = window.innerHeight - sabBot - pad;
+    if (y + h <= botLim) {
+      // 下方空间充足时保持芯片下方/触点下方，不遮挡所点芯片
+    } else if (r.top - h - 8 >= padTop) {
+      y = r.top - h - 8;
+    } else {
+      y = Math.min(Math.max(padTop, y), Math.max(padTop, botLim - h));
+    }
     if (y < padTop) y = padTop;
+    if (y + h > botLim && botLim - h >= padTop) y = Math.max(padTop, botLim - h);
     pop.style.left = Math.round(x) + 'px';
     pop.style.top = Math.round(y) + 'px';
     pop.style.visibility = '';

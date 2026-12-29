@@ -849,9 +849,9 @@ body.wt-dock-on #fav-bar .fav-chip{flex:0 0 auto;padding:2px 8px;font-size:12px}
 body .hdr{height:auto;min-height:calc(37px + var(--sat,0px));padding-top:calc(5px + var(--sat,0px));
   padding-left:calc(10px + var(--sal,0px));padding-right:calc(10px + var(--sar,0px));box-sizing:border-box}
 body.app-mode .hdr{padding-top:calc(5px + var(--sat,0px))}
-body .sheet-overlay{padding-top:calc(var(--sat,0px) + 8px);padding-left:var(--sal,0px);
-  padding-right:var(--sar,0px);box-sizing:border-box}
-body .sheet{max-height:calc(100dvh - var(--sat,0px) - 28px)}
+body .sheet-overlay{padding-top:calc(var(--sat,0px) + 8px);padding-bottom:calc(var(--sab,0px) + 8px);
+  padding-left:var(--sal,0px);padding-right:var(--sar,0px);box-sizing:border-box}
+body .sheet{max-height:calc(100dvh - var(--sat,0px) - var(--sab,0px) - 16px)}
 body #menu-overlay{padding-top:var(--sat,0px)}
 body #batch-confirm{padding-top:calc(var(--sat,0px) + 12px);box-sizing:border-box}
 .modal img{max-height:calc(100dvh - var(--sat,0px) - 16px)}
@@ -860,3 +860,10 @@ body.wt-has-wins #scene-home{display:none !important}
 
 /* 0.9.2 平铺布局（auto/rows/grid）由 WinTiles 统一排布，隐藏右下角自由缩放手柄避免误拖；free 模式自动恢复 */
 body.wt-tiled-active .fw-resize{display:none !important}
+
+/* 0.9.3 底部手势导航安全区 --sab 与底坞统一偏移链（--wt-pb-h 由 WinTiles 按屏幕底边到播放条顶/手势区顶距离下发）：
+   层级链自底向上为 [系统手势区 --sab] -> [底部播放条 #player-bar] -> [模块底坞 #phone-module-dock] -> [Toast #toast-wrap / 模块抽屉 #module-menu]。
+   注意 MainActivity 把 WebView env(safe-area-inset-*) 清零，严禁再用 env() 代替 --sab。 */
+body.wt-dock-on #player-bar{bottom:var(--sab,0px)}
+body.wt-dock-on #toast-wrap{bottom:calc(var(--wt-pb-h,0px) + 58px) !important;z-index:2147483550 !important;
+  max-width:calc(100vw - 24px)}

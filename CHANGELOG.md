@@ -1,5 +1,32 @@
 # 更新日志
 
+# 更新日志
+
+## 0.9.3（versionCode 211）
+
+- 回归：官方全量回归 API **84/84**、UI **95/95** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 514.0s；较 0.9.2 新增 7 组 CDP 真实触屏回归 `test_touch_093_regressions`，与 0.9.1 的 8 组、0.9.2 的 4 组触屏回归共同在模拟 32px 顶部状态栏 + 20px 底部手势导航热区下运行）
+
+本版在 0.9.2「喜好分析滑到底可回顶」基础上做独立全功能真触屏复核（模拟底部手势导航小横条 `--sab` 生效、`env(safe-area-inset-*)` 为 0 的真机环境），继续揪出并根修以下隐藏 bug；完整保留 0.9.2 单容器滚动与全部既有功能契约。
+
+- **底部手势导航安全区 `--sab` 断链（底坞/播放条/进度条伸进手势热区）**：
+  - 根因：`MainActivity` 把 WebView `env(safe-area-inset-*)` 清零并以 `--sab` 下发真实底部手势区高度，但 `#player-bar` 仍是 `bottom:0`（`--wt-pb-h` 只取播放条自身 `height` 未含 `--sab`），导致播放条及进度条伸进底部 20px 手势热区、底坞压在播放条底边上。
+  - 修复：`#player-bar` 改为 `bottom:var(--sab,0px)`；`--wt-pb-h` 语义统一为「底坞底边距屏幕物理底边的距离」（播放条可见时 `vh - pb.top` 含 `--sab`，隐藏时 `cssVarPx('--sab')`），由 `WinTiles.applyLayout()` 单点计算写入。自下而上形成零缝链：`[--sab 手势区] → [#player-bar] → [#phone-module-dock 底坞] → [Toast / 模块抽屉]`。
+  - 设置弹层 `body .sheet-overlay` 增加 `--sab` 下 padding、`body .sheet` `max-height` 同时扣除 `--sat` 与 `--sab`；修复底部按钮贴手势条被挡、弹窗内容滚动后点不到的问题。
+- **Toast 被底坞完全盖住看不见**：`body.wt-dock-on #toast-wrap` 原先 `bottom:18px; z-index:300`（既低于窗口层级又落在底坞矩形内）。改为 `bottom:calc(var(--wt-pb-h,0px) + 58px) !important; z-index:2147483550 !important`，永远在底坞上方且不被平铺窗口遮挡。
+- **投票明细小浮窗贴底被遮 / 被窗口盖住**：
+  - `.pref-vote-pop` `z-index` 从 `1300`（低于窗口动态层级与底坞）提至 `2147483200`（高于平铺窗口、低于模型编辑弹窗 `.pref-overlay`）。
+  - 定位底部上限 `botLim` 取 `vh - --sab`、可见底坞顶、可见 `#player-bar` 顶的最小值减间距；下方放不下自动翻到所点芯片上方，仍不足夹在 `[padTop, botLim - h]` 内。贴底坞行的投票芯片点开完整可见、可滑、`×` 真点可关。
+- **横滑右滑返回提示胶囊落在状态栏下**：`.ac2-swipe-hint` 原先 `top:calc(10px + env(safe-area-inset-top))`（env 恒 0 → 落在 32px 状态栏内）且 `z-index:9999` 低于全屏选曲页/弹窗。改为 `top:calc(var(--sat,0px) + 48px)`、`z-index:2147483500`，横滑途中清晰可见，小滑松手不误退页面。
+- **单窗铺满态下打开「已开但在后台透明收起」的窗口像没反应**：
+  - 根因：芯片临时铺满 A 窗（`focusMod` 非空）时，其余已开窗口保留原内联宽高只设 `opacity:0; pointer-events:none`（无 `hidden`）。此时用户从模块菜单点另一个**已开**的 B 窗，`App.openModule` 检测到 `wasHidden=false` 只调 `noteModuleActivated` 改 `activeMod`，不清 `focusMod`、窗口也不 unhide，屏幕仍只显示 A 窗。曲库选曲页「完成回模型训练面板」（`#lib-pick-done`）在 `pref` 已开于后台时同样中招。
+  - 修复（权责分离，防后台事件劫持焦点）：`noteModuleActivated` 保持纯同步（只更新 `activeMod` 并重排，供 `App.openModule` 程序化路径安全调用）；新增导出 `WinTiles.revealFromUserAction(mod)`（清 `focusMod` 回多窗总览、设 `activeMod` 并 `applyLayout`），只在用户显式导航入口调用：① 模块菜单 `[data-mod]` 点击；② 模块菜单 `data-jump="prefview"` 快捷跳转；③ `library.js` `#lib-pick-done` 点击。保持「菜单打开回多窗总览、窗口按数量增多同屏」与「点底坞芯片铺满/回总览」两套契约互不干扰。
+- **听歌自动切下一首自动弹出「播放管理」窗口并抢走当前专注窗口**：
+  - 根因：自然播完 `App.autoplayNext()` 调 `playNext`/`playRandom` 未传 `opts` → `PlayMgr.play` 回调 `App.onPlayed(path, undefined)`（`quiet` 为 falsy）→ 触发 `openModule('play')` 把播放窗弹出前台并触发 `focusMod` 清空；同时原生队列切歌同步 `player.js` `adoptNative` 在主页面（非 `__AC2_FLOAT_MODE`）也以 `quiet:false` 调 `App.onPlayed`，原生队列每自动切一首歌都会抢一次屏。
+  - 修复：`autoplayNext()` 中 `playRandom({quiet:true})`、`playNext(m==='all', {quiet:true})`（单曲循环 `Player.replay()` 不变）；`adoptNative` 改为 `App.onPlayed(p, {quiet:true})`（只同步曲目信息/波形/行高亮，不拉起窗口）。用户手动点歌与手动切上/下一首行为完全不变。
+- **触屏回归测试新增与加固**：
+  - 新增 `test_touch_093_regressions` 7 组真实 CDP 触屏（`Input.dispatchTouchEvent` 多步带触点 id 滑动 + `touchscreen.tap`）用例：① `--sab` 安全链/底坞芯片/抽屉/Toast/设置弹窗避让与点遮罩关闭；② `bar-wave`/`bar-title` 播放条与进度条避开 `--sab`、底坞零缝贴合、`#pb-expand` 切回窗口后回落；③ 贴底坞投票小浮窗可点可关 + 64 首喜好分析滑到底回顶；④ 曲库 64 首滑到底回顶 + 横滑提示落状态栏下方且小滑不误退；⑤ 任务中心长列表滑到底部操作条、回顶刷新可点 + 底坞 `×` 真点关窗删芯片；⑥ 单窗铺满态从菜单打开已开后台窗口立即可见且后台 `App.openModule` 不抢 `focusMod`；⑦ 自动切下一首只换歌、不弹播放管理窗、不抢当前铺满窗口。
+  - 测试辅助遵循产品自身几何与 DOM 契约：铺满判定以 `WinTiles.safeArea()` 与可见 `opacity` 双重比对；底部播放条模式下通过 `#pb-expand`（而非窗口内 `#pf-view`）切回窗口形态；自动切歌检测直接读取顶层词法全局 `Player.current`（`const Player` 不挂在 `window` 属性上）。
+
 ## 0.9.2（versionCode 210）
 
 - 回归：官方全量回归 API **84/84**、UI **88/88** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 430.5s；较 0.9.1 新增 4 组 CDP 真实触屏回归 `test_touch_092_regressions`）

@@ -457,7 +457,7 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .pref-vote-chip.pv-uncertain .pv-l,
 .pref-vote-chip.pv-uncertain .pv-d{color:var(--text-strong); background:var(--glass-8)}
 .pref-vote-pop{
-  position:fixed; z-index:1300; width:min(320px, calc(100vw - 20px));
+  position:fixed; z-index:2147483200; width:min(320px, calc(100vw - 20px));
   max-height:min(70vh, 480px); overflow:auto; background:var(--panel2);
   border:1px solid var(--border-strong); border-radius:10px;
   box-shadow:0 12px 32px rgba(0,0,0,.45); padding:10px 12px;

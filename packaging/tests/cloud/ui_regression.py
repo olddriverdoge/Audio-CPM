@@ -2908,6 +2908,680 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             except Exception:
                 pass
 
+    def test_touch_093_regressions(self):
+        """0.9.3 独立深度触屏回归：在模拟 Android 32px 顶部状态栏 + 20px 底部手势导航区（--sab，env 清零）双重遮挡下，
+        用真实 CDP touchStart/touchMove/touchEnd 惯性流与 locator.tap() 真触屏点击验证底部安全链、Toast/抽屉不藏底坞后、
+        投票小浮窗避让底坞、曲库 64 首滑到底回顶部与右滑提示胶囊位置、任务中心多任务滚动链与芯片 × 真点关闭。"""
+        import httpx
+        ctx = self.browser.new_context(
+            locale="zh-CN", viewport={"width": 390, "height": 844},
+            has_touch=True, is_mobile=True, device_scale_factor=1,
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(8000)
+        cdp = ctx.new_cdp_session(page)
+        tstate = [130000]
+        music_dir = Path(self.fx["root"]) / "Touch093Music"
+        cli = httpx.Client(base_url=self.base, timeout=45.0)
+        orig_lib_dirs = []
+        try:
+            orig_lib_dirs = list((cli.get("/api/library/state").json() or {}).get("dirs") or [])
+        except Exception:
+            orig_lib_dirs = []
+        orig_off_ids = []
+        added_off_dirs = []
+        for i in range(10):
+            added_off_dirs.append(music_dir.parent / f"Touch093Sub{i:02d}")
+
+        def ck(name, fn):
+            try:
+                d = fn() or ""
+                self.ok(name, str(d)[:300])
+            except Exception as exc:
+                try:
+                    page.evaluate("""() => {
+                      ['sheet-overlay', 'module-menu', 'menu-overlay', 'pref-model-overlay',
+                       'pref-pick-screen', 'pref-vote-pop'].forEach(id => {
+                        const el = document.getElementById(id);
+                        if (el) el.classList.add('hidden');
+                      });
+                      if (window.WinTiles && WinTiles.setMode) WinTiles.setMode('auto');
+                    }""")
+                    page.wait_for_timeout(250)
+                except Exception:
+                    pass
+                tb = traceback.extract_tb(exc.__traceback__)
+                our = [f.lineno for f in tb if f.filename.endswith("ui_regression.py")]
+                loc = ":" + str(our[-1]) if our else ""
+                self.fail(name, f"{type(exc).__name__}{loc}: {str(exc)[-2200:]}")
+
+        def swipe(x, y0, y1, steps=12, dt=0.016, settle=300, dx=0.0):
+            tstate[0] += 1
+            tid = tstate[0]
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y0, "id": tid}]})
+            for i in range(1, steps + 1):
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+                    {"x": x + dx * (i / steps), "y": y0 + (y1 - y0) * (i / steps), "id": tid}]})
+                time.sleep(dt)
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            page.wait_for_timeout(settle)
+
+        def band(sel):
+            return page.evaluate("""(sel) => {
+              const el = document.querySelector(sel);
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              const sat = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sat')) || 0;
+              const sab = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0;
+              let botLim = innerHeight - sab - 4;
+              ['phone-module-dock', 'player-bar'].forEach(id => {
+                const b = document.getElementById(id);
+                if (b && !b.classList.contains('hidden') && getComputedStyle(b).display !== 'none') {
+                  const br = b.getBoundingClientRect();
+                  if (br.height > 0 && br.top > sat + 60) botLim = Math.min(botLim, br.top - 6);
+                }
+              });
+              const vTop = Math.max(r.top, sat + 6), vBot = Math.min(r.bottom, botLim);
+              return {x: Math.round(r.left + r.width * 0.5), vTop, vBot, visH: vBot - vTop,
+                st: Math.round(el.scrollTop), maxST: Math.round(el.scrollHeight - el.clientHeight),
+                topLim: sat, botLim, rect: [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]};
+            }""", sel)
+
+        def touch_cycle(sel, label, min_vis=40):
+            b0 = band(sel)
+            self.require(b0 and b0["visH"] >= min_vis, f"{label}: touch band too small or missing: {b0}")
+            peak = 0
+            for _ in range(20):
+                bb = band(sel)
+                span = max(30.0, bb["vBot"] - bb["vTop"])
+                swipe(bb["x"], bb["vTop"] + span * 0.80, bb["vTop"] + span * 0.24, steps=10, dt=0.016, settle=170)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                peak = max(peak, st)
+                if bb["maxST"] > 20 and st >= bb["maxST"] - 25:
+                    break
+            for _ in range(6):
+                bb = band(sel)
+                span = max(30.0, bb["vBot"] - bb["vTop"])
+                swipe(bb["x"], bb["vTop"] + span * 0.82, bb["vTop"] + span * 0.18, steps=5, dt=0.004, settle=360)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                peak = max(peak, st)
+                if bb["maxST"] > 20 and st >= bb["maxST"] - 25:
+                    break
+            bottom_st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+            for _ in range(24):
+                bb = band(sel)
+                span = max(30.0, bb["vBot"] - bb["vTop"])
+                swipe(bb["x"], bb["vTop"] + span * 0.20, bb["vTop"] + span * 0.78, steps=10, dt=0.016, settle=170)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                if st <= 3:
+                    break
+            for _ in range(5):
+                bb = band(sel)
+                span = max(30.0, bb["vBot"] - bb["vTop"])
+                swipe(bb["x"], bb["vTop"] + span * 0.18, bb["vTop"] + span * 0.85, steps=5, dt=0.004, settle=360)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                if st <= 3:
+                    break
+            fin = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+            if b0["maxST"] > 80:
+                self.require(peak >= min(120, b0["maxST"] * 0.6),
+                             f"{label}: touch push barely scrolled peak={peak} maxST={b0['maxST']}")
+            self.require(fin <= 5, f"{label}: cannot pull back to top via touch: final scrollTop={fin}, bottom={bottom_st}, maxST={b0['maxST']}")
+            return f"visH={b0['visH']:.0f} maxST={b0['maxST']} peak={peak} bottom={bottom_st}->top {fin}"
+
+        def hit_ok(sel, label=""):
+            info = page.evaluate("""(sel) => {
+              const b = document.querySelector(sel);
+              if (!b) return {ok: false, why: 'missing'};
+              const r = b.getBoundingClientRect();
+              const cx = Math.round((r.left + r.right) / 2), cy = Math.round((r.top + r.bottom) / 2);
+              const h = document.elementFromPoint(cx, cy);
+              return {ok: r.width > 0 && r.height > 0 && !!h && (b === h || b.contains(h)),
+                rect: [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)].map(Math.round),
+                hit: h ? (h.id || h.tagName + '.' + String(h.className || '').slice(0, 30)) : null};
+            }""", sel)
+            self.require(info["ok"], f"{label or sel} not touchable by elementFromPoint: {info}")
+            return info
+
+        def tap(sel):
+            page.locator(sel).first.tap(timeout=6000)
+            page.wait_for_timeout(220)
+
+        mod_map = {'browse': 'fw-browse', 'task': 'fw-task', 'library': 'fw-library', 'pref': 'fw-pref',
+                   'analysis': 'pref-analysis', 'play': 'play-float'}
+
+        def win_open(mod):
+            return page.evaluate("(id) => { const e = document.getElementById(id); return !!(e && !e.classList.contains('hidden')); }", mod_map[mod])
+
+        def is_full(mod):
+            return page.evaluate("""(id) => {
+              const e = document.getElementById(id);
+              if (!e || e.classList.contains('hidden')) return false;
+              const r = e.getBoundingClientRect();
+              const s = WinTiles.safeArea();
+              return parseFloat(getComputedStyle(e).opacity) > 0.5
+                && Math.abs(r.width - s.w) <= 2 && Math.abs(r.left - s.left) <= 2
+                && Math.abs(r.top - s.top) <= 2 && Math.abs(r.height - s.h) <= 4;
+            }""", mod_map[mod])
+
+        def open_mod(mod):
+            if not win_open(mod):
+                tap("#wt-add")
+                page.wait_for_selector(f'#module-menu [data-mod="{mod}"]', state="visible", timeout=6000)
+                tap(f'#module-menu [data-mod="{mod}"]')
+            page.wait_for_timeout(350)
+
+        def focus_mod(mod):
+            open_mod(mod)
+            if not is_full(mod):
+                pt = page.evaluate("""(m) => {
+                  const c = document.querySelector('.wt-chip [data-wt-focus="' + m + '"]');
+                  if (!c) return null;
+                  const chip = c.closest('.wt-chip');
+                  if (chip) chip.scrollIntoView({inline: 'center', block: 'nearest'});
+                  const r = c.getBoundingClientRect();
+                  const cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
+                  const h = document.elementFromPoint(cx, cy);
+                  const hb = h ? h.closest('[data-wt-focus]') : null;
+                  return {x: cx, y: cy, hit: hb ? hb.getAttribute('data-wt-focus') : null};
+                }""", mod)
+                self.require(pt is not None and pt["hit"] == mod,
+                             f"focus chip for {mod} not directly touchable at its center: {pt}")
+                page.touchscreen.tap(pt["x"], pt["y"])
+                page.wait_for_timeout(300)
+            dbg = page.evaluate("(id) => { const e = document.getElementById(id); const r = e.getBoundingClientRect(); return {rect: [r.left, r.top, r.width, r.height].map(Math.round), op: getComputedStyle(e).opacity, wtMode: document.getElementById('wt-mode').textContent, sa: WinTiles.safeArea()}; }", mod_map[mod])
+            self.require(is_full(mod), f"{mod} did not enter single-window fullscreen after chip tap: {dbg}")
+
+        try:
+            # ---------- 准备自包含数据 ----------
+            music_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(64):
+                f = music_dir / f"touch093_track_{i:02d}.wav"
+                with wave.open(str(f), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(22050)
+                    freq = 190 + i * 41
+                    frames = bytearray()
+                    for n in range(8820):
+                        env = 0.4 + 0.6 * math.sin(2 * math.pi * 2.0 * n / 22050) ** 2
+                        v = int(9000 * env * math.sin(2 * math.pi * freq * n / 22050))
+                        frames += struct.pack("<h", v)
+                    wf.writeframes(bytes(frames))
+            for sub in added_off_dirs:
+                sub.mkdir(parents=True, exist_ok=True)
+                for j in range(3):
+                    f = sub / f"sub_track_{j}.wav"
+                    with wave.open(str(f), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(22050)
+                        frames = bytearray()
+                        for n in range(8820):
+                            v = int(8000 * math.sin(2 * math.pi * (230 + j * 110) * n / 22050))
+                            frames += struct.pack("<h", v)
+                        wf.writeframes(bytes(frames))
+            try:
+                for off in (cli.get("/api/preference/offline/status").json() or {}).get("tasks") or []:
+                    orig_off_ids.append(off.get("id"))
+            except Exception:
+                orig_off_ids = []
+            for sub in added_off_dirs:
+                cli.post("/api/preference/offline/add", json={"dir": str(sub), "includeSubdirs": False, "force": True})
+            cli.post("/api/library/config", json={"dirs": [str(music_dir)]})
+            cli.post("/api/library/scan", json={})
+            for _ in range(100):
+                ls = cli.get("/api/library/state").json()
+                if ls.get("scanning") is False and ls.get("count", 0) >= 60:
+                    break
+                time.sleep(0.3)
+
+            page.goto(self.base + "/?defaults=0", wait_until="load", timeout=20000)
+            page.evaluate("localStorage.clear(); localStorage.setItem('ac3_defaults_applied','1');")
+            page.reload(wait_until="load", timeout=20000)
+            page.wait_for_function("typeof App !== 'undefined' && typeof WinTiles !== 'undefined' && typeof Utils !== 'undefined'", timeout=15000)
+            page.wait_for_timeout(1100)
+            page.evaluate("""() => {
+              const sb = document.createElement('div');
+              sb.style.cssText = 'position:fixed;left:0;right:0;top:0;height:32px;z-index:2147483647;background:#111b29;pointer-events:auto;';
+              document.body.appendChild(sb);
+              const gb = document.createElement('div');
+              gb.id = 'fake-gesture-bar-093';
+              gb.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:20px;z-index:2147483647;background:#0b111c;pointer-events:auto;display:flex;align-items:center;justify-content:center;';
+              gb.innerHTML = '<div style="width:96px;height:4px;border-radius:2px;background:#64748b"></div>';
+              document.body.appendChild(gb);
+              document.documentElement.style.setProperty('--sat', '32px');
+              document.documentElement.style.setProperty('--sab', '20px');
+            }""")
+            page.wait_for_timeout(500)
+
+            def ck_bottom_safe_and_toast():
+                open_mod("browse")
+                d = page.evaluate("""() => {
+                  const dock = document.getElementById('phone-module-dock');
+                  const dr = dock.getBoundingClientRect();
+                  const chip = document.querySelector('.wt-chip[data-phone-mod="browse"]');
+                  const cr = chip.getBoundingClientRect();
+                  const xb = chip.querySelector('[data-wt-close]').getBoundingClientRect();
+                  const hChip = document.elementFromPoint((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+                  const hX = document.elementFromPoint((xb.left + xb.right) / 2, (xb.top + xb.bottom) / 2);
+                  return {dockBottom: Math.round(dr.bottom), dockTop: Math.round(dr.top), vh: innerHeight,
+                    chipHit: !!(hChip && (chip === hChip || chip.contains(hChip))),
+                    xHit: !!(hX && (chip.querySelector('[data-wt-close]') === hX || chip.querySelector('[data-wt-close]').contains(hX)))};
+                }""")
+                self.require(abs(d["vh"] - d["dockBottom"] - 20) <= 2 and d["chipHit"] and d["xHit"],
+                             f"dock not resting above 20px gesture bar or chip/x untouchable: {d}")
+                # Toast 真显示时必须浮在底坞上方，不被底坞盖住
+                page.evaluate("() => Utils.toast('测试Toast离线队列已加入')")
+                page.wait_for_timeout(160)
+                t = page.evaluate("""() => {
+                  const list = document.querySelectorAll('#toast-wrap .toast');
+                  const el = list[list.length - 1];
+                  const dr = document.getElementById('phone-module-dock').getBoundingClientRect();
+                  const r = el.getBoundingClientRect();
+                  return {text: el.textContent, top: Math.round(r.top), bottom: Math.round(r.bottom), dockTop: Math.round(dr.top), h: Math.round(r.height)};
+                }""")
+                self.require(t["bottom"] <= t["dockTop"] - 2 and t["top"] >= 32 and t["h"] >= 18 and "离线队列" in t["text"],
+                             f"toast hidden behind dock or statusbar: {t}")
+                # 模块抽屉不压底坞
+                tap("#wt-add")
+                page.wait_for_selector("#module-menu", state="visible", timeout=4000)
+                mm = page.evaluate("""() => {
+                  const m = document.getElementById('module-menu').getBoundingClientRect();
+                  const d = document.getElementById('phone-module-dock').getBoundingClientRect();
+                  return {mBottom: Math.round(m.bottom), mTop: Math.round(m.top), dockTop: Math.round(d.top)};
+                }""")
+                self.require(mm["mBottom"] <= mm["dockTop"] - 2 and mm["mTop"] >= 32, f"module menu overlaps dock/statusbar: {mm}")
+                page.evaluate("""() => {
+                  const m = document.getElementById('module-menu');
+                  const o = document.getElementById('menu-overlay');
+                  if (m) m.classList.add('hidden');
+                  if (o) o.classList.add('hidden');
+                }""")
+                page.wait_for_timeout(150)
+                # 设置弹窗真入口 #btn-player-cfg -> 滚动回顶 + 底部按钮避 --sab + 真点遮罩关闭
+                hit_ok("#btn-player-cfg", "顶栏设置按钮")
+                tap("#btn-player-cfg")
+                page.wait_for_selector("#sheet-overlay:not(.hidden)", state="visible", timeout=5000)
+                s0 = page.evaluate("() => { const r = document.getElementById('player-sheet').getBoundingClientRect(); return {top: Math.round(r.top), bottom: Math.round(r.bottom), vh: innerHeight}; }")
+                self.require(s0["top"] >= 32 and s0["bottom"] <= s0["vh"] - 20 + 1, f"settings sheet crosses --sat/--sab: {s0}")
+                res = touch_cycle("#player-sheet", "设置弹窗")
+                # 滚到底看底部可见按钮是否被手势区遮住
+                page.evaluate("() => { const e = document.getElementById('player-sheet'); e.scrollTop = e.scrollHeight; }")
+                page.wait_for_timeout(200)
+                bb = page.evaluate("""() => {
+                  const s = document.getElementById('player-sheet').getBoundingClientRect();
+                  const btns = [...document.querySelectorAll('#player-sheet button')].filter(b => {
+                    const r = b.getBoundingClientRect(); return r.width > 0 && r.top >= s.top && r.bottom <= s.bottom;
+                  });
+                  const last = btns.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
+                  if (!last) return null;
+                  const r = last.getBoundingClientRect();
+                  const h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                  return {id: last.id, bottom: Math.round(r.bottom), lim: innerHeight - 20, hitOk: !!h && (last === h || last.contains(h))};
+                }""")
+                self.require(bb is None or (bb["bottom"] <= bb["lim"] and bb["hitOk"]),
+                             f"bottom button inside settings sheet under gesture bar: {bb}")
+                # 回到顶部并真点遮罩空白处关闭
+                page.evaluate("() => { document.getElementById('player-sheet').scrollTop = 0; }")
+                page.wait_for_timeout(150)
+                pos = page.evaluate("""() => {
+                  const r = document.getElementById('player-sheet').getBoundingClientRect();
+                  const limB = innerHeight - 20;
+                  return {x: Math.max(2, Math.round(r.left / 2)), y: Math.round((r.top + Math.min(r.bottom, limB)) / 2),
+                    left: Math.round(r.left), top: Math.round(r.top)};
+                }""")
+                page.touchscreen.tap(pos["x"], pos["y"])
+                page.wait_for_timeout(300)
+                closed = page.evaluate("() => document.getElementById('sheet-overlay').classList.contains('hidden')")
+                self.require(closed, "tapping settings backdrop via touch did not close settings sheet")
+                return f"dock.bottom={d['dockBottom']} (vh-20), toastBottom={t['bottom']}<dockTop={t['dockTop']}, menuAboveDock={mm['mBottom']}, sheet[{res}, bottomBtn={bb and bb['id']}]"
+
+            ck("0.9.3触屏① --sab底部安全链：底坞/芯片真点、抽屉不压底坞、Toast浮在底坞上、设置弹窗避手势区且真点遮罩可关", ck_bottom_safe_and_toast)
+
+            def player_bar_shown():
+                return page.evaluate("() => { const b = document.getElementById('player-bar'); return !b.classList.contains('hidden') && getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().height > 10; }")
+
+            def expand_bar_to_window_real():
+                # 底部条模式真实用户切回窗口：点底部条上的「展开为窗口组件」#pb-expand
+                self.require(player_bar_shown(), "expected bottom player-bar shown before tapping #pb-expand")
+                hit_ok("#pb-expand", "#pb-expand 展开为窗口按钮")
+                tap("#pb-expand")
+                page.wait_for_timeout(500)
+                self.require(not player_bar_shown(), "#player-bar still shown after tapping #pb-expand")
+                focus_mod("play")
+
+            def ck_player_bar_sab_chain():
+                focus_mod("browse")
+                page.evaluate(f"() => App.browse('local:{music_dir}')")
+                page.wait_for_timeout(500)
+                tap("#browse-seg-files")
+                page.wait_for_selector("#view1 .item.file .name", state="visible", timeout=6000)
+                page.locator("#view1 .item.file .name").first.tap()
+                page.wait_for_timeout(1100)
+                if player_bar_shown():
+                    expand_bar_to_window_real()
+                else:
+                    focus_mod("play")
+                details = []
+                for view in ["bar-wave", "bar-title"]:
+                    if player_bar_shown():
+                        expand_bar_to_window_real()
+                    tap("#pf-view")
+                    page.wait_for_selector("#pf-view-menu:not(.hidden)", state="visible", timeout=4000)
+                    tap(f'[data-playview="{view}"]')
+                    page.wait_for_selector("#player-bar:not(.hidden)", state="visible", timeout=5000)
+                    page.wait_for_timeout(700)
+                    info = page.evaluate("""() => {
+                      const bar = document.getElementById('player-bar');
+                      const br = bar.getBoundingClientRect();
+                      const dr = document.getElementById('phone-module-dock').getBoundingClientRect();
+                      const tog = document.getElementById('pb-toggle').getBoundingClientRect();
+                      const seek = document.getElementById('pb-seek').getBoundingClientRect();
+                      const hTog = document.getElementById('pb-toggle');
+                      const hitTog = document.elementFromPoint((tog.left + tog.right) / 2, (tog.top + tog.bottom) / 2);
+                      const hitSeek = document.elementFromPoint(seek.left + seek.width / 2, seek.top + seek.height / 2);
+                      return {barBottom: Math.round(br.bottom), barTop: Math.round(br.top), dockBottom: Math.round(dr.bottom),
+                        togBottom: Math.round(tog.bottom), seekBottom: Math.round(seek.bottom), seekH: Math.round(seek.height),
+                        lim: innerHeight - 20,
+                        togOk: !!hitTog && hTog.contains(hitTog),
+                        seekOk: !!hitSeek && (hitSeek.id === 'pb-seek' || hitSeek.contains(document.getElementById('pb-seek')))};
+                    }""")
+                    self.require(abs(info["barBottom"] - info["lim"]) <= 2,
+                                 f"player-bar bottom not flush above gesture bar in {view}: {info}")
+                    self.require(info["togBottom"] <= info["lim"] and info["togOk"],
+                                 f"pb-toggle under gesture bar in {view}: {info}")
+                    if view == "bar-wave":
+                        self.require(info["seekH"] > 0 and info["seekBottom"] <= info["lim"] and info["seekOk"],
+                                     f"#pb-seek range input under gesture bar in bar-wave: {info}")
+                    self.require(abs(info["dockBottom"] - info["barTop"]) <= 2 and info["dockBottom"] <= info["barTop"] + 1,
+                                 f"dock not flush above player-bar in {view} (gap/overlap): {info}")
+                    details.append(f"{view}[barB={info['barBottom']},seekB={info['seekBottom']},dockB={info['dockBottom']},barT={info['barTop']}]")
+                expand_bar_to_window_real()
+                after = page.evaluate("""() => {
+                  const pbHidden = document.getElementById('player-bar').classList.contains('hidden');
+                  const d = document.getElementById('phone-module-dock').getBoundingClientRect();
+                  return {pbHidden, vh: innerHeight, dockBottom: Math.round(d.bottom), playOpen: !document.getElementById('play-float').classList.contains('hidden')};
+                }""")
+                self.require(after["pbHidden"] and after["playOpen"] and abs(after["vh"] - after["dockBottom"] - 20) <= 2,
+                             f"after #pb-expand returning to window mode dock did not settle back on --sab or play window not open: {after}")
+                return " + ".join(details) + f" -> #pb-expand back to window dockBottom={after['dockBottom']}"
+
+            ck("0.9.3触屏② 底部波形/标题播放条及进度条整体避开手势区、底坞零缝贴合、切回窗口模式自动回落至--sab", ck_player_bar_sab_chain)
+
+            def ck_vote_pop_and_pref():
+                focus_mod("browse")
+                # 确保已发布模型并分析 Touch093Music
+                pub = cli.get("/api/preference/models").json().get("publishedModels") or []
+                if not pub:
+                    for i in range(6):
+                        lp = str(music_dir / f"touch093_track_{i:02d}.wav")
+                        dp = str(music_dir / f"touch093_track_{i + 8:02d}.wav")
+                        cli.post("/api/preference/feedback", json={"path": lp, "action": "like", "rating": 5, "source": "touch093"})
+                        cli.post("/api/preference/feedback", json={"path": dp, "action": "dislike", "source": "touch093"})
+                    cli.post("/api/preference/train", json={"force": True})
+                    for _ in range(120):
+                        st_t = cli.get("/api/preference/train/state").json().get("training") or {}
+                        if not st_t.get("running"):
+                            break
+                        time.sleep(0.5)
+                    ms = cli.get("/api/preference/models").json().get("models") or []
+                    target = next((m for m in ms if m.get("kind") == "main" and m.get("hasWeights")), ms[0] if ms else None)
+                    if target:
+                        cli.post(f"/api/preference/models/{target['id']}/publish", json={"publish": True})
+                r_an = cli.post("/api/preference/analyze", json={"dir": "local:" + str(music_dir), "includeSubdirs": False})
+                self.require(r_an.status_code == 200, f"analyze http {r_an.status_code}: {r_an.text[:150]}")
+                job = str(r_an.json().get("job") or "")
+                for _ in range(120):
+                    st_r = cli.get("/api/preference/analysis_state", params={"dir": "local:" + str(music_dir), "job": job}).json()
+                    if not st_r.get("running"):
+                        break
+                    time.sleep(0.4)
+
+                page.evaluate(f"() => {{ App.browse('local:{music_dir}'); }}")
+                page.wait_for_timeout(400)
+                tap("#browse-seg-pref")
+                page.wait_for_function("document.querySelectorAll('#browse-pref-view .pref-result-row').length >= 55", timeout=15000)
+                page.evaluate("() => document.querySelectorAll('#browse-pref-view details').forEach(d => { d.open = true; })")
+                open_mod("browse")
+                focus_mod("browse")
+                page.wait_for_timeout(300)
+
+                # 把一个投票芯片定位到靠近底坞上方的位置（下方放不下浮窗），验证浮窗向上避让且不越底坞/手势区
+                pos_info = page.evaluate("""() => {
+                  const pv = document.getElementById('browse-pref-view');
+                  const dock = document.getElementById('phone-module-dock').getBoundingClientRect();
+                  const targetBottom = dock.top - 22;
+                  const chips = [...pv.querySelectorAll('.pref-vote-chip')];
+                  if (!chips.length) return {count: 0};
+                  // 二分粗找 scrollTop 使某个 chip 落在 targetBottom 附近
+                  const r0 = chips[20] || chips[0];
+                  pv.scrollTop = Math.max(0, pv.scrollTop + (r0.getBoundingClientRect().bottom - targetBottom));
+                  const pr = pv.getBoundingClientRect();
+                  let best = null, bestD = 1e9, bestIdx = 0;
+                  chips.forEach((c, i) => {
+                    const r = c.getBoundingClientRect();
+                    if (r.top < pr.top + 40 || r.bottom > pr.bottom - 8) return;
+                    const d = Math.abs(r.bottom - targetBottom);
+                    if (d < bestD) { bestD = d; best = c; bestIdx = i; }
+                  });
+                  if (!best) return {count: chips.length, noneInView: true};
+                  const br = best.getBoundingClientRect();
+                  return {count: chips.length, idx: bestIdx, chipBottom: Math.round(br.bottom), dockTop: Math.round(dock.top), chipTop: Math.round(br.top)};
+                }""")
+                self.require(pos_info.get("count", 0) >= 50 and pos_info.get("chipBottom") is not None,
+                             f"failed to position vote chip near bottom: {pos_info}")
+                page.locator("#browse-pref-view .pref-vote-chip").nth(pos_info["idx"]).tap()
+                page.wait_for_selector("#pref-vote-pop:not(.hidden)", state="visible", timeout=4000)
+                pop = page.evaluate("""() => {
+                  const p = document.getElementById('pref-vote-pop');
+                  const r = p.getBoundingClientRect();
+                  const d = document.getElementById('phone-module-dock').getBoundingClientRect();
+                  return {top: Math.round(r.top), bottom: Math.round(r.bottom), dockTop: Math.round(d.top),
+                    lim: Math.min(d.top, innerHeight - 20)};
+                }""")
+                self.require(pop["bottom"] <= pop["lim"] - 1 and pop["top"] >= 31,
+                             f"vote popover extends behind dock/gesture bar or statusbar: {pop}")
+                hit_ok("#pref-vote-pop .pref-vote-pop-x", "投票浮窗关闭×")
+                tap("#pref-vote-pop .pref-vote-pop-x")
+                self.require(page.evaluate("() => document.getElementById('pref-vote-pop').classList.contains('hidden')"),
+                             "vote popover did not close after real touch tap on ×")
+                # 回顶部真手指滑动回归（专注铺满态）
+                res1 = touch_cycle("#browse-pref-view", "铺满喜好分析64首")
+                return f"chipBottom={pos_info['chipBottom']} -> popTop={pop['top']},popBottom={pop['bottom']}<=lim{pop['lim']}, closeX OK; {res1}"
+
+            ck("0.9.3触屏③ 投票明细小浮窗贴底坞行点击不被底坞遮挡且×真点可关、64首喜好分析滑到底回顶部", ck_vote_pop_and_pref)
+
+            def ck_library_and_hint():
+                open_mod("library")
+                focus_mod("library")
+                page.wait_for_function("document.querySelectorAll('#lib-list .lib-row').length >= 55", timeout=8000)
+                res = touch_cycle("#lib-list", "曲库64首列表")
+                # 行内非按钮位置横滑 +45px（< 返回档阈值 ~68px，松手取消不触发返回）
+                pt = page.evaluate("""() => {
+                  const l = document.getElementById('lib-list');
+                  const lr = l.getBoundingClientRect();
+                  const row = [...l.querySelectorAll('.lib-row')].find(r => {
+                    const b = r.getBoundingClientRect(); return b.top >= lr.top + 5 && b.bottom <= lr.bottom - 10;
+                  });
+                  const tEl = row.querySelector('.lib-row-title') || row;
+                  const tr = tEl.getBoundingClientRect();
+                  return {x: Math.round(tr.left + tr.width * 0.5), y: Math.round(tr.top + tr.height * 0.5)};
+                }""")
+                tstate[0] += 1
+                tid = tstate[0]
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": pt["x"], "y": pt["y"], "id": tid}]})
+                for i in range(1, 10):
+                    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": pt["x"] + i * 5, "y": pt["y"], "id": tid}]})
+                    time.sleep(0.024)
+                page.wait_for_timeout(60)
+                hint = page.evaluate("""() => {
+                  const h = document.getElementById('ac2-swipe-hint');
+                  if (!h) return {found: false};
+                  const r = h.getBoundingClientRect();
+                  const cs = getComputedStyle(h);
+                  return {found: true, show: h.classList.contains('show'), top: Math.round(r.top), bottom: Math.round(r.bottom),
+                    opacity: parseFloat(cs.opacity), z: parseInt(cs.zIndex, 10), text: h.textContent.trim().slice(0, 24)};
+                }""")
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+                page.wait_for_timeout(350)
+                self.require(hint["found"] and hint["show"] and hint["top"] >= 31 and hint["opacity"] > 0.5,
+                             f"swipe-back hint capsule hidden or inside statusbar while swiping: {hint}")
+                self.require(hint["z"] >= 2147483000, f"swipe-back hint z-index below overlays/sheets: {hint}")
+                still = page.evaluate("""() => {
+                  const w = document.getElementById('fw-library');
+                  return {winShown: !!(w && !w.classList.contains('hidden')), rows: document.querySelectorAll('#lib-list .lib-row').length,
+                    tf: document.getElementById('lib-list').style.transform || ''};
+                }""")
+                self.require(still["winShown"] and still["rows"] >= 50, f"small horizontal swipe accidentally triggered back navigation: {still}")
+                return f"{res}; swipe hint top={hint['top']} (>=32), text='{hint['text']}', level0 release kept library ({still['rows']} rows)"
+
+            ck("0.9.3触屏④ 曲库64首滑到底回顶部 + 横滑右滑提示胶囊落在状态栏下方且高层级可见、小滑松手不误退", ck_library_and_hint)
+
+            def ck_task_center_and_chip_x():
+                # 先收起多余窗口只留 analysis 与 browse 形成分层，再测任务中心触屏滚动链与芯片 × 真点关闭
+                page.evaluate("() => { App.openModule('analysis'); WinTiles.setMode('auto'); }")
+                page.wait_for_selector("#pref-analysis:not(.hidden)", state="visible", timeout=5000)
+                # 关闭非 browse/analysis 的窗口让任务中心在半高分层中也有充足高度
+                page.evaluate("""() => {
+                  ['library', 'task'].forEach(m => { if (App.closeModule) App.closeModule(m); });
+                }""")
+                page.wait_for_timeout(400)
+                res = touch_cycle("#pref-analysis-body", "任务中心body（半高分层）", min_vis=40)
+                page.evaluate("() => { const e = document.getElementById('pref-analysis-body'); e.scrollTop = e.scrollHeight; }")
+                page.wait_for_timeout(200)
+                hit_ok("#pref-offline-check", "任务中心底部立即检查按钮")
+                page.evaluate("() => { document.getElementById('pref-analysis-body').scrollTop = 0; }")
+                page.wait_for_timeout(150)
+                hit_ok("#pref-analysis-refresh", "任务中心顶部刷新按钮")
+                # 用底坞芯片 × 真点关闭 analysis（检验芯片 × 不在手势热区被吞）
+                xloc = page.locator('.wt-chip[data-phone-mod="analysis"] [data-wt-close]').first
+                page.evaluate("""() => {
+                  const x = document.querySelector('.wt-chip[data-phone-mod="analysis"] [data-wt-close]');
+                  if (x) x.closest('.wt-chip').scrollIntoView({inline: 'center', block: 'nearest'});
+                }""")
+                page.wait_for_timeout(150)
+                xloc.tap()
+                page.wait_for_timeout(300)
+                closed = page.evaluate("() => document.getElementById('pref-analysis').classList.contains('hidden')")
+                self.require(closed, "analysis window did not close after real touch tap on dock chip ×")
+                return f"{res}; bottom bar & top refresh touchable; dock chip × closed analysis window"
+
+            ck("0.9.3触屏⑤ 任务中心分层滚动到底部操作条/回顶刷新可达、底坞芯片×真点关闭窗口", ck_task_center_and_chip_x)
+
+            def ck_menu_open_already_opened_while_focused():
+                # 单窗铺满 browse 时，从模块菜单打开已在后台开启（opacity:0）的 library：
+                # 按 0.9.1 多窗契约回到多窗总览，library 立即可见可点；同时后台程序化 openModule 不应抢走 focusMod。
+                focus_mod("play")
+                open_mod("pref")
+                focus_mod("library")
+                focus_mod("browse")
+                self.require(win_open("pref"), "pref should be open in background before programmatic openModule test")
+                lib_before = page.evaluate("() => ({open: !document.getElementById('fw-library').classList.contains('hidden'), op: getComputedStyle(document.getElementById('fw-library')).opacity})")
+                self.require(lib_before["open"] and float(lib_before["op"]) < 0.1,
+                             f"precondition failed: library should be open in background under browse focus: {lib_before}")
+                tap("#wt-add")
+                page.wait_for_selector('#module-menu [data-mod="library"]', state="visible", timeout=6000)
+                tap('#module-menu [data-mod="library"]')
+                page.wait_for_timeout(350)
+                after_menu = page.evaluate("""() => {
+                  const el = document.getElementById('fw-library');
+                  const r = el.getBoundingClientRect();
+                  const h = document.elementFromPoint(r.left + r.width * 0.5, r.top + r.height * 0.4);
+                  return {hidden: el.classList.contains('hidden'), op: parseFloat(getComputedStyle(el).opacity),
+                    rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+                    hitSelf: !!(h && (h === el || el.contains(h))), menuHidden: document.getElementById('module-menu').classList.contains('hidden')};
+                }""")
+                self.require((not after_menu["hidden"]) and after_menu["op"] > 0.5 and after_menu["hitSelf"] and after_menu["menuHidden"],
+                             f"open already-open background module from menu while another is focused still invisible: {after_menu}")
+                # 反向验证纯程序化 App.openModule（pref 已在后台开着）不劫持当前 browse 的 focusMod
+                focus_mod("browse")
+                page.evaluate("() => { App.openModule('pref'); }")
+                page.wait_for_timeout(350)
+                self.require(is_full("browse"), "programmatic App.openModule('pref') for already-open pref stole focusMod from browse")
+                return f"focused browse(op(library)={lib_before['op']}) -> menu tap library visible {after_menu['rect']} hitSelf=True; programmatic openModule keeps browse focus"
+
+            ck("0.9.3触屏⑥ 单窗铺满态下从模块菜单打开另一已开后台窗口回总览立即可见", ck_menu_open_already_opened_while_focused)
+
+            def ck_autonext_quiet_no_focus_steal():
+                # 真实自动切歌（App.autoplayNext，与 <audio> ended / 原生 hifi ended 定时器同一入口）：
+                # 歌曲必须真的切到下一首，但绝不能把已关闭的 play 播放管理窗弹出，也不能抢走用户正铺满的 browse 窗口。
+                open_mod("play")
+                focus_mod("browse")
+                page.evaluate(f"() => App.browse('local:{music_dir}')")
+                page.wait_for_timeout(500)
+                tap("#browse-seg-files")
+                page.wait_for_selector("#view1 .item.file .name", state="visible", timeout=6000)
+                page.locator("#view1 .item.file .name").first.tap(timeout=6000)
+                cur0 = ""
+                for _ in range(20):
+                    page.wait_for_timeout(300)
+                    cur0 = page.evaluate("() => (typeof Player !== 'undefined' ? Player.current : '')")
+                    if cur0:
+                        break
+                self.require(bool(cur0), "tap on file row did not start playback (Player.current still empty after 6s)")
+                focus_mod("browse")
+                # 用底坞芯片 × 真点关闭 play 播放管理窗口（底坞常驻可见，模拟用户听歌时关掉播放窗口）
+                page.evaluate("""() => {
+                  const x = document.querySelector('.wt-chip[data-phone-mod="play"] [data-wt-close]');
+                  if (x) x.closest('.wt-chip').scrollIntoView({inline: 'center', block: 'nearest'});
+                }""")
+                page.wait_for_timeout(150)
+                page.locator('.wt-chip[data-phone-mod="play"] [data-wt-close]').first.tap(timeout=6000)
+                page.wait_for_timeout(300)
+                play_closed = page.evaluate("() => document.getElementById('play-float').classList.contains('hidden')")
+                self.require(play_closed, "play window did not close via dock chip × before auto-next test")
+                focus_mod("browse")
+                # 连续触发 2 次生产环境 autoplayNext（模拟连续自动切下一首），验证切歌真实发生且不抢焦点
+                page.evaluate("() => App.autoplayNext()")
+                page.wait_for_timeout(600)
+                page.evaluate("() => App.autoplayNext()")
+                page.wait_for_timeout(1500)
+                st = page.evaluate("""() => ({
+                  cur: (typeof Player !== 'undefined' ? Player.current : ''),
+                  playHidden: document.getElementById('play-float').classList.contains('hidden'),
+                  wtMode: document.getElementById('wt-mode').textContent
+                })""")
+                self.require(st["cur"] and st["cur"] != cur0,
+                             f"autoplayNext did not actually advance to another track: cur0={cur0}, after={st}")
+                self.require(st["playHidden"] and is_full("browse") and st["wtMode"] == "多窗总览",
+                             f"auto-next stole focus / popped play window over user's focused browse: {st}")
+                return f"auto-next advanced track ({str(cur0)[-24:]} -> {str(st['cur'])[-24:]}), play window stayed hidden & browse stayed fullscreen"
+
+            ck("0.9.3触屏⑦ 自动切下一首只换歌不弹播放管理窗不抢用户铺满窗口", ck_autonext_quiet_no_focus_steal)
+        finally:
+            try:
+                cli.post("/api/library/config", json={"dirs": orig_lib_dirs})
+                if orig_lib_dirs:
+                    cli.post("/api/library/scan", json={})
+            except Exception:
+                pass
+            try:
+                now_off = (cli.get("/api/preference/offline/status").json() or {}).get("tasks") or []
+                for t in now_off:
+                    tid = t.get("id")
+                    if tid is not None and tid not in orig_off_ids and t.get("status") != "running":
+                        try:
+                            cli.post("/api/preference/offline/remove", json={"id": tid})
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                cli.close()
+            except Exception:
+                pass
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            try:
+                shutil.rmtree(music_dir, ignore_errors=True)
+                for sub in added_off_dirs:
+                    shutil.rmtree(sub, ignore_errors=True)
+            except Exception:
+                pass
+
     def test_mobile_layout(self):
         def run():
             mobile = self.browser.new_context(
@@ -4704,6 +5378,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_phone_091_regressions()
                 self.fresh_page()
                 self.test_touch_092_regressions()
+                self.fresh_page()
+                self.test_touch_093_regressions()
                 self.fresh_page()
                 self.test_mobile_layout()
                 self.fresh_page()

@@ -246,8 +246,8 @@
    三档（返回 / 关闭组件 / 退出），跨档震动，松手执行所在档。
    提示固定在顶部中间，只在手势期间出现，不参与布局。 */
 .ac2-swipe-hint{
-  position:fixed; left:50%; top:calc(10px + env(safe-area-inset-top));
-  transform:translate(-50%,-8px); z-index:9999; pointer-events:none;
+  position:fixed; left:50%; top:calc(var(--sat,0px) + 48px);
+  transform:translate(-50%,-8px); z-index:2147483500; pointer-events:none;
   display:flex; align-items:center; gap:7px;
   padding:6px 14px; border-radius:999px;
   background:var(--scrim-panel-90); color:var(--text-bright);

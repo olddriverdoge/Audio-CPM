@@ -1188,6 +1188,9 @@ function createLibraryPanel() {
     e.preventDefault(); e.stopPropagation();
     // 回到模型训练面板：编辑器里的「一键导入曲库已选歌曲」负责导入
     if (typeof App !== 'undefined') { try { App.openModule('pref'); } catch (_) {} }
+    if (typeof WinTiles !== 'undefined' && WinTiles.revealFromUserAction) {
+      try { WinTiles.revealFromUserAction('pref'); } catch (_) {}
+    }
   });
 
   if (scanBtn) scanBtn.addEventListener('click', () => startScan(false));

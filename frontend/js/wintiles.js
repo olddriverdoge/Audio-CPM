@@ -241,11 +241,15 @@ const WinTiles = (() => {
 
   function applyLayout() {
     if (!inited) return;
-    // 底部播放条实际高度同步给底坞抬升偏移，底坞永远贴在播放条上方或屏幕底部
+    // 底部偏移 --wt-pb-h 统一语义：底坞底边距屏幕物理底边的距离。
+    // 播放条可见时播放条已定位在 bottom:--sab，因此距底距离 = vh - pb.top（含 --sab），底坞恰好贴在其上方零缝隙；
+    // 播放条隐藏时底坞直接坐在底部手势导航区 --sab 上方，避免芯片下半截落入系统手势热区。
     const pb = document.getElementById('player-bar');
     const pbVisible = elVisible(pb);
-    const pbH = pbVisible ? Math.round(pb.getBoundingClientRect().height) : 0;
-    document.documentElement.style.setProperty('--wt-pb-h', pbH + 'px');
+    const wtBottomOffset = pbVisible
+      ? Math.max(0, Math.round(window.innerHeight - pb.getBoundingClientRect().top))
+      : Math.max(0, Math.round(cssVarPx('--sab')));
+    document.documentElement.style.setProperty('--wt-pb-h', wtBottomOffset + 'px');
     const isTile = tiledActive();
     document.body.classList.toggle('wt-dock-on', dockOn());
     document.body.classList.toggle('wt-tiled-active', isTile);
@@ -668,6 +672,16 @@ const WinTiles = (() => {
     if (inited) applyLayout();
   }
 
+  // 用户从模块菜单/跨模块「返回目标面板」按钮显式请求打开模块：
+  // 统一回到多窗总览（清 focusMod），确保目标窗即便此前已在后台以 opacity:0 收起也会立即可见可点，
+  // 同时保留「菜单开窗不铺满单窗、窗口按数量增多同屏展示」的 0.9.1 多窗契约（芯片铺满不受影响）。
+  function revealFromUserAction(mod) {
+    if (!mod || !WIN_ID[mod]) return;
+    focusMod = '';
+    activeMod = mod;
+    if (inited) applyLayout();
+  }
+
   return {
     init,
     isNarrow,
@@ -678,6 +692,7 @@ const WinTiles = (() => {
     layoutAll: applyLayout,
     scheduleLayout,
     noteModuleActivated,
+    revealFromUserAction,
     openMods,
     renderMenu,
     refreshMenu,
