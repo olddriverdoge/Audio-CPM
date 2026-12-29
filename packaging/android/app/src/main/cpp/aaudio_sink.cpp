@@ -157,6 +157,13 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeStart(JNIEnv *, jcl
     // 只有 AudioSink.play() 能启动硬件流。start/seek 恢复都走这里，
     // nativeWrite/nativeFlush 一律不自启，避免绕过 ExoPlayer 播放意图。
     s->paused.store(false);
+    // 幂等：已经在播放/正在启动的流直接返回。旧实现重复 requestStart 会拿到 INVALID_STATE，
+    // 把 playing 误置 false 并写错误，导致已起播的流被上层当成启动失败。
+    auto curState = AAudioStream_getState(s->stream);
+    if (curState == AAUDIO_STREAM_STATE_STARTED || curState == AAUDIO_STREAM_STATE_STARTING) {
+        s->playing.store(true);
+        return;
+    }
     for (int i = 0; i < 40; i++) {
         auto st = AAudioStream_getState(s->stream);
         if (st != AAUDIO_STREAM_STATE_PAUSING && st != AAUDIO_STREAM_STATE_STARTING) break;
@@ -382,6 +389,13 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
     // 立即返回已写入字节数，剩余数据由 Java 端保留在 pipeline/ByteBuffer 下轮再写。
     // 绝不再占着 AudioSink 锁阻塞数秒，从而保证 pause/flush 随时能抢进锁。
     const int maxChunkFrames = std::max(64, s->sampleRate / 50); // 20ms
+    // 流还没被 play() 拉起（OPEN / STOPPED / FLUSHING）：此时写 AAudio 可能直接报错或永不消费。
+    // 返回 0 让 Java 端保持“硬件满”背压，等 play() 把流启动后下一轮再写，绝不丢帧、绝不误报写失败。
+    auto wrState = AAudioStream_getState(s->stream);
+    if (wrState != AAUDIO_STREAM_STATE_STARTED && wrState != AAUDIO_STREAM_STATE_STARTING
+            && wrState != AAUDIO_STREAM_STATE_PAUSED && wrState != AAUDIO_STREAM_STATE_PAUSING) {
+        return 0;
+    }
     while (total < frames) {
         if (s->closed.load()) break;
         int want = (int)std::min<int64_t>(maxChunkFrames, frames - total);

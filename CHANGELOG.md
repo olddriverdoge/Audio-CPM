@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.10.3（versionCode 215）
+
+- 本版修复真机反馈「**歌单自动下一首后，状态栏位置反复停在 0–2s、像在重试播放**」的原生播放缺陷（0.9.0 去掉 nativeWrite 自动启动后潜伏、0.10.1 连播重构后暴露）。
+- **根因（`AaudioAudioSink.java` / `aaudio_sink.cpp`，与 ExoPlayer 播放核心 Media3 1.5.1 源码逐行核对 + 仿真复现）**：
+  - 歌单相邻曲目自动切换时渲染器保持 `STATE_STARTED`，`ExoPlayerImplInternal.maybeUpdatePlayingPeriod` 只在渲染器处于 `STATE_ENABLED` 时才调 `AudioSink.play()`——**切歌本身不会再调一次 `play()`**。
+  - 但新曲目 FLAC 流信息（采样率/声道/编码）与上一首不同，或解码器重建触发 `onOutputFormatChanged` → `MediaCodecAudioRenderer` 调 `audioSink.configure()`；另有合法时序是 `play()` 先于 `configure()` 到达（渲染器先 READY → `onStarted` → `play()`，随后才 `onOutputFormatChanged`）。
+  - 本仓库 `AaudioAudioSink` 旧实现没有保存 Media3 契约要求的「播放意图」（对应 `DefaultAudioSink.playing`）：`configure()` 直接 `nativeClose` 旧流 + `nativeOpen` 新流，新 AAudio 流停在 **OPEN** 未 `requestStart`；`setPreferredDevice()` 换输出设备重开新流同样不启动；`play()` 在 `nativeActive=false`/先于 configure 到达时意图直接丢失。硬件流不推进 → 表现就是 `playing=true / READY / positionMs=0 / meter 全 0`，`nativeWrite` 反复重试同一块导致 `meterFrames` 暴涨——与真机诊断快照完全吻合。
+  - 附带缺陷：C++ `nativeStart` 不幂等（对已 STARTED 的流再 `requestStart` 返回非 OK，会把 `playing` 误置 false 并写 error）；`nativeWrite` 未拦截 OPEN 等不可写状态。
+- **修复**：
+  - `AaudioAudioSink.java`：新增 `playing` 播放意图字段（`play()`→true，`pause()/reset()/release()`→false，`flush()/configure()` 不改，与 `DefaultAudioSink` 语义一致）；`play()` 走统一的 `startHardwareLocked()`（幂等启动 + `onPositionAdvancing` 仅发一次）；`configure()` 成功 `nativeOpen` 后若 `playing` 立即启动新流并重置 `positionAdvancingSent`；`configureFallback()` 把播放意图同步给回退 sink；`setPreferredDevice()` 切设备后若 `playing` 立即启动；`handleBuffer()` 在新段锚定首帧处按 `if (playing)` 兜底启动（等价 `DefaultAudioSink.handleBuffer` 的 `if (playing) play()`）；`handleDiscontinuity()` 按意图兜底启动；`pause()` 绝不自启（暂停态 `configure()` 保持安静）。
+  - `aaudio_sink.cpp`：`nativeStart` 幂等（STARTED/STARTING 直接返回并保持 `playing=true`）；`nativeWrite` 在流非 STARTED/STARTING/PAUSED/PAUSING（OPEN/STOPPED/FLUSHED 等）时返回 0 背压，不丢帧、不误报写失败。
+- **验证（红绿仿真对照）**：新建 `PlaylistTransitionSimTest`（4 用例：gapless+configure 无 play、play 先于 configure、暂停后 configure 不得自启且 play 后可续播、播放中切输出设备），用仓库真实 `AaudioAudioSink.java` + `aaudio_sink.cpp` 链接模拟 AAudio 运行。修复前用例 1 稳定复现 `FAIL: B1-body 起播后位置不前进 posUs=1000001000000 ptsStartUs=1000001000000 meterFrames=315883155`；修复后 4/4 通过（B1/B2 位置随 PTS 正常推进到曲末、C 暂停期间位置冻结且恢复后续播、D 切设备后继续推进），0.10.1 的 `AudioSinkSimTest` 6/6 回归通过。**验证边界**：云端 Linux 无 Android 真机，AAudio 为桩模拟；真机请升级后在歌单里让两首不同采样率/码率的 FLAC 自动连播复核。
+
 ## 0.10.2（versionCode 214）
 
 - 本版修复 0.10.1 真机依赖中心反馈：**YAMNet「音乐语义与音色引擎」已安装（18.6MB）却显示「运行异常 · 可修复」，运行自检报 `TfLiteTensorCopyToBuffer 失败：1`**，导致模型训练 / 喜好分析 / 子模型风格挑歌全部不可用。FFmpeg 与依赖下载/中转路径正常。
