@@ -897,11 +897,22 @@ const App = (() => {
     const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
     if (m === 'one') { if (Player.replay) Player.replay(); return true; }
     const list = currentContextList(cur);
-    if (!list.length) return false;
     if (m === 'shuffle') {
-      return playRandom({quiet: true, contextPaths: list});
+      // 随机模式由原生 ExoPlayer 的 shuffle + repeat-all 负责；若 JS 上下文仍在则
+      // 交由 playRandom 选择，避免 WebView 重建后因空列表直接停播。
+      if (list.length) return playRandom({quiet: true, contextPaths: list});
+      try {
+        const nq = (Player.queueList ? Player.queueList() : []).filter(Boolean);
+        if (nq.length > 1) {
+          let pick = Math.floor(Math.random() * nq.length);
+          const ci = nq.findIndex(p => sameTrackP(p, cur));
+          if (pick === ci) pick = (pick + 1) % nq.length;
+          return PlayMgr.play(nq[pick], 0, {quiet: true, contextPaths: nq});
+        }
+      } catch (_) {}
+      return false;
     }
-    const i = cur ? list.findIndex(p => sameTrackP(p, cur)) : -1;
+    const i = cur && list.length ? list.findIndex(p => sameTrackP(p, cur)) : -1;
     let next = i >= 0 ? list[i + 1] : null;
     if (!next && m === 'all' && list.length) next = list[0];
     if (next) {
