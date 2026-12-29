@@ -101,14 +101,14 @@ jobs:
           yes | "$SDKM" --licenses >/dev/null 2>&1 || true
           "$SDKM" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.0.12077973"
 
-      - name: Download ffmpeg binary
+      - name: Download ffmpeg for external deps package (not packaged into APK)
         uses: actions/download-artifact@v4
         with:
           name: ffmpeg-android-arm64
-          path: packaging/android/app/src/main/jniLibs/arm64-v8a
+          path: deps-input
 
-      - name: Show jniLibs
-        run: ls -l packaging/android/app/src/main/jniLibs/arm64-v8a/
+      - name: Show external ffmpeg payload
+        run: ls -l deps-input/
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -188,6 +188,30 @@ jobs:
           EXPECTED="com.github.olddriverdoge.audiocpm"
           echo "release package: $ACTUAL (expected $EXPECTED)"
           test "$ACTUAL" = "$EXPECTED"
+
+      - name: Verify release APK is lightweight (no external deps bundled)
+        if: ${{ github.ref_type == 'tag' || github.event.inputs.build_release == 'true' }}
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+          apk = 'packaging/android/app/build/outputs/apk/release/Audio-CPM-release.apk'
+          sz = os.path.getsize(apk)
+          print('APK size MB: %.2f' % (sz / 1048576.0))
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+          bad = [n for n in names if ('yamnet.tflite' in n or 'libffmpegbin.so' in n or 'libtensorflowlite_jni.so' in n)]
+          assert not bad, '外置依赖不应打包进 APK: %s' % bad
+          assert sz < 24 * 1048576, 'APK 体积超出轻量化上限 24MB: %d' % sz
+          print('LIGHTWEIGHT_APK_OK')
+          PY
+
+      - name: Publish external ffmpeg package to deps-latest bucket
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 packaging/deps/build_deps.py --ffmpeg-so deps-input/libffmpegbin.so --only-ffmpeg --upload --token "$GH_TOKEN"
 
       - uses: actions/upload-artifact@v4
         if: ${{ github.ref_type != 'tag' && github.event.inputs.build_release != 'true' }}

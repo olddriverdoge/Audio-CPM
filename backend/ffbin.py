@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """FFmpeg 定位、执行方式与能力自检。
 
-Android（Gradle/Chaquopy 新壳）下的三级策略：
-  1. 直接 exec ``nativeLibraryDir/libffmpegbin.so``
-     —— APK 以 ``extractNativeLibs=true`` 解压到 ``/data/app/<pkg>/lib/<abi>``（apk_data_file），
-        Android 10+ 只禁 exec 可写数据目录，这里是允许的；
-  2. 若文件没有 x 位，退化为 ``/system/bin/linker64 <bin>``（只需读权限）；
-  3. 都失败则标记 ``ffmpeg=False``，功能降级（前端按 /api/capabilities 隐藏转换入口）。
-Termux / PC 下仍使用 PATH 里的 ffmpeg（或 AC2_FFMPEG_BIN）。
+APK 极致轻量化后：FFmpeg 二进制外置到「依赖中心」包内（App 私有 filesDir/deps/ffmpeg/libffmpegbin.so）。
+Android 探测顺序与执行策略：
+  1. 依赖中心安装目录 ``deps/ffmpeg/libffmpegbin.so``；
+  2. 旧版升级遗留的 ``nativeLibraryDir/libffmpegbin.so`` 与 ``DATA_DIR/bin/ffmpeg``（向后兼容）；
+  3. 每个候选先试直接 exec，失败则退化为 ``/system/bin/linker64 <bin>``（子进程隔离，避免拖垮主进程）；
+  4. 全部失败标记 ``ffmpeg=False``，功能入口引导去依赖中心补全。
+依赖中心安装/卸载后会调用 ``refresh()`` 清掉一次性缓存并立即重探。
+Termux / PC 下仍使用 PATH 里的 ffmpeg（或 AC2_FFMPEG_BIN），保证开发与测试环境直接可用。
 """
 import os
 import subprocess
@@ -129,7 +130,15 @@ def prepare() -> str:
 
     native = _native_dir()
     legacy = os.path.join(DATA_DIR, 'bin', 'ffmpeg')
+    dep_bin = ''
+    try:
+        from . import deps
+        dep_bin = deps.installed_file('ffmpeg', 'libffmpegbin.so')
+    except Exception:
+        dep_bin = ''
     candidates = []
+    if dep_bin:
+        candidates.append((dep_bin, 'deps'))
     if native:
         candidates.append((os.path.join(native, 'libffmpegbin.so'), 'native'))
     if os.path.isfile(legacy):
@@ -138,11 +147,15 @@ def prepare() -> str:
     for path, mode in candidates:
         if not os.path.isfile(path):
             continue
+        try:
+            if not (os.stat(path).st_mode & 0o111):
+                os.chmod(path, 0o755)
+        except Exception:
+            pass
         err2 = None
         out2 = ''
         env = dict(os.environ)
-        if native:
-            env['LD_LIBRARY_PATH'] = native
+        env['LD_LIBRARY_PATH'] = os.path.dirname(path) + (':' + native if native else '')
         # 1) 直接执行
         ok, out, err = _run([path, '-version'], env=env)
         if ok:
@@ -151,24 +164,37 @@ def prepare() -> str:
             _probe_capabilities()
             _log('mode=%s path=%s version=%s' % (mode, path, STATE['version']))
             return FFMPEG
-        # 2) linker64 兜底（应对文件无 x 位）
-        if native:
-            linker = '/system/bin/linker64'
-            if os.path.isfile(linker):
-                ok2, out2, err2 = _run([linker, path, '-version'], env=env)
-                if ok2:
-                    FFMPEG, ENV, LAUNCHER = path, env, [linker]
-                    STATE.update(path=path, mode='linker64', ffmpeg=True, error='')
-                    _probe_capabilities()
-                    _log('mode=linker64 path=%s version=%s' % (path, STATE['version']))
-                    return FFMPEG
-        STATE['error'] = ('direct=%s linker=%s'
-                          % (_why(out, err), _why(out2, err2) if native else 'n/a'))
+        # 2) linker64 兜底（外置到 filesDir 的应用私有 ELF 在 Android 10+ SELinux 禁 exec 时走此路径）
+        linker = '/system/bin/linker64'
+        if os.path.isfile(linker):
+            ok2, out2, err2 = _run([linker, path, '-version'], env=env)
+            if ok2:
+                FFMPEG, ENV, LAUNCHER = path, env, [linker]
+                STATE.update(path=path, mode='linker64', ffmpeg=True, error='')
+                _probe_capabilities()
+                _log('mode=linker64 path=%s version=%s' % (path, STATE['version']))
+                return FFMPEG
+        else:
+            out2 = 'no linker64'
+        STATE['error'] = ('direct=%s linker=%s' % (_why(out, err), _why(out2, err2)))
         _log('exec failed for %s: %s' % (path, STATE['error']))
 
-    STATE.update(ffmpeg=False, mode='unavailable', error=STATE['error'] or 'ffmpeg not found')
+    STATE.update(ffmpeg=False, mode='unavailable', error=STATE['error'] or 'ffmpeg not found（请到依赖中心下载 FFmpeg 包）')
     _log('ffmpeg unavailable: %s' % STATE['error'])
     return FFMPEG
+
+
+def refresh() -> None:
+    """清空一次性探测缓存并立即重探（依赖安装/卸载后调用）。"""
+    global FFMPEG, ENV, LAUNCHER
+    FFMPEG = FFMPEG_BIN
+    ENV = None
+    LAUNCHER = []
+    STATE.update({
+        'ready': False, 'ffmpeg': False, 'path': FFMPEG_BIN, 'mode': 'system',
+        'version': '', 'error': '', 'decoders': [], 'encoders': [], 'ffprobe': False,
+    })
+    prepare()
 
 
 def _which(name: str):

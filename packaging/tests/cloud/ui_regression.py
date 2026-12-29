@@ -3807,6 +3807,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.evaluate("App.setPlayViewMode('bar-wave')")
             page.evaluate("() => PlayMgr.play(%s)" % json.dumps(fx["ui_track1"]))
             page.wait_for_function("() => Player.current && document.getElementById('pb-pref') && document.getElementById('player-bar').classList.contains('hidden') === false", timeout=12000)
+            # Track One.flac 只有 2 秒：0.10.0 已修复自然连播，不打暂停的话测试中曲会播完自动切走，
+            # 导致后续 dislike / 徽标检查作用到别的曲目。这里先暂停保持 Player.current 固定为目标曲目。
+            page.evaluate("() => Player.pause()")
             page.wait_for_timeout(450)
             page.click("#pb-pref")
             page.wait_for_function("() => !document.getElementById('pref-rate-overlay').classList.contains('hidden')", timeout=4000)
@@ -3831,7 +3834,12 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
         def play_manager_rating_and_row_badge():
             page.evaluate("App.openModule('play')")
             page.wait_for_function("() => !document.getElementById('play-float').classList.contains('hidden')", timeout=4000)
-            page.wait_for_timeout(500)
+            # 显式定位回 Track One.flac 并暂停：前序曲目可能在 2 秒音频结束后已自动连播切到别的歌，
+            # 不能假设 Player.current 仍停留在上一个测试开头的曲目。
+            page.evaluate("() => PlayMgr.play(%s, 0, {quiet: true})" % json.dumps(fx["ui_track1"]))
+            page.wait_for_function("() => Player.current && Player.current.indexOf('Track One.flac') >= 0", timeout=8000)
+            page.evaluate("() => Player.pause()")
+            page.wait_for_timeout(300)
             page.click('#pf-pref-stars [data-pref-star="4"]')
             page.wait_for_function("() => Number(PrefUI.labelOf(Player.current).rating) === 4", timeout=8000)
             self.require(page.inner_text("#pf-pref-dislike").strip() == "不喜欢",

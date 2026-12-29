@@ -45,7 +45,7 @@ function createAudioPanel() {
     if (!modeEl || !pkgEl || !actEl) return;
     function hint(msg) { if (hintEl) hintEl.textContent = msg || ''; }
     function paint() {
-      modeEl.value = (Store.get(K.playMode, 'web') === 'system') ? 'system' : 'web';
+      modeEl.value = Settings.playMode();
       const savedPkg = Store.get(K.playerPkg, null);
       pkgEl.value = (savedPkg === null || savedPkg === undefined) ? 'com.maxmpz.audioplayer' : String(savedPkg || '');
       actEl.value = String(Store.get(K.playerAct, '') || '');
@@ -57,7 +57,9 @@ function createAudioPanel() {
       const act = actEl.value.trim();
       if (pkg && !/^[A-Za-z0-9._]+$/.test(pkg)) { hint('包名只能包含字母、数字、点、下划线'); return; }
       if (act && !/^[A-Za-z0-9._]+\/[A-Za-z0-9._$]+$/.test(act)) { hint('Activity 格式应为：包名/Activity'); return; }
-      Store.set(K.playMode, mode);
+      Store.set(K.audioOutMode || 'ac3_audio_out_mode', mode);
+      // 清理历史共键时误写入播放顺序键 ac2_play_mode 的 web/system 残留，避免两种模式互相覆盖
+      if (Store.get(K.playMode, null) === 'web' || Store.get(K.playMode, null) === 'system') Store.remove(K.playMode);
       Store.set(K.playerPkg, pkg);
       Store.set(K.playerAct, act);
       hint(mode === 'system' ? ('已保存：系统播放器 ' + (act || pkg || '系统选择')) : '已保存：网页内播放');
@@ -206,7 +208,7 @@ function createAudioPanel() {
     const d = info.fx || {};
     const devRate = info.deviceSampleRate || 0;
     const src = info.sourceFormat || {};
-    const externalMode = Store.get(K.playMode, 'web') === 'system';
+    const externalMode = Settings.playMode() === 'system';
     const webMode = !externalMode && !!(typeof Player !== 'undefined' && Player.current && !Player.hifiActive());
     const playing = !!info.playing;
     const outputReady = !!f.sampleRate && f.configured !== false;
@@ -461,7 +463,7 @@ function createAudioPanel() {
   }
 
   async function enrichWebInfo(info) {
-    const external = Store.get(K.playMode, 'web') === 'system';
+    const external = Settings.playMode() === 'system';
     if (external) return;
     // Player 的实际播放状态优先：原生桥的 playing 可能滞后一帧，不能让它把正在播放判成“未播放”。
     try {

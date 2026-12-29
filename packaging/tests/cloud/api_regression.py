@@ -919,7 +919,7 @@ class ApiRegression:
             self.require(64 <= int(mm.get("model_in_dim") or 0) <= 200 and
                          16 <= int(mm.get("hidden_dim") or 0) <= 64,
                          f"adaptive model dims invalid: {mm}")
-            self.require(mm.get("semantic_version") == "yamnet-tflite-1" and
+            self.require(mm.get("semantic_version") == "yamnet-embed-tflite-2" and
                          int(mm.get("concept_dim") or 0) >= 15,
                          f"v4 semantic concept bottleneck missing: {mm}")
             self.require(int(mm.get("model_in_dim") or 0) ==
@@ -1988,6 +1988,32 @@ class ApiRegression:
             upd_keep = self.jpost("/api/preference/models/%d/tracks" % mid, {"tracks": [{"path": lib1}, {"path": lib2}], "folders": []})
             self.require(upd_keep.get("ok") is True and upd_keep["model"]["status"] == "published",
                          f"participating model updating tracks must stay published: {upd_keep.get('model', {}).get('status')}")
+
+            # v5 新增：依赖中心契约、子模型严格度免重训即时重算、风格挑歌排序接口
+            ds = self.jget("/api/deps/status")
+            self.require(ds.get("ok") is True, f"deps status failed: {ds}")
+            by_id = ds.get("byId") or {}
+            self.require(by_id.get("exoplayer", {}).get("builtin") is True and
+                         by_id.get("yamnet", {}).get("installed") is True and
+                         by_id.get("yamnet", {}).get("runtimeReady") is not False,
+                         f"deps catalog should include builtin exoplayer and ready yamnet: {by_id}")
+            str_st = self.jpost("/api/preference/models/%d/strictness" % mid, {"strictness": "strict"})
+            self.require(str_st.get("ok") is True and str_st.get("strictness") == "strict", f"strictness switch failed: {str_st}")
+            cc_s = self.jget("/api/preference/analysis_cache", params={"dir": vref, "includeSubdirs": "0"})
+            crows_s = ((cc_s.get("state") or {}).get("liked") or []) + ((cc_s.get("state") or {}).get("disliked") or []) + ((cc_s.get("state") or {}).get("uncertain") or [])
+            for r in crows_s:
+                for v in (r.get("voteDetail") or []):
+                    if v.get("kind") == "sub":
+                        self.require(v.get("vote") in ("liked", "uncertain") and "likeScore" in v and "styleMatch" in v,
+                                     f"sub vote entry must expose real styleMatch/likeScore: {v}")
+            sr = self.jpost("/api/preference/style_rank", {"modelId": mid, "dir": vref, "includeSubdirs": False, "limit": 50})
+            self.require(sr.get("ok") is True and len(sr.get("items") or []) == 4, f"style_rank failed: {str(sr)[:300]}")
+            sitems = sr["items"]
+            self.require(all(sitems[i].get("styleMatch", 0) >= sitems[i + 1].get("styleMatch", 0) - 1e-6 for i in range(len(sitems) - 1)) and
+                         all((r.get("voteDetail") or [{}])[0].get("kind") == "sub" and r.get("bucket") in ("liked", "uncertain") for r in sitems),
+                         f"style_rank must be sorted desc by styleMatch with sub voteDetail: {sitems[:1]}")
+            str_rst = self.jpost("/api/preference/models/%d/strictness" % mid, {"strictness": "standard"})
+            self.require(str_rst.get("ok") is True, f"strictness reset failed: {str_rst}")
 
             # 主模型删除不会删掉主模型位（收敛为唯一主模型保留）；子模型删除彻底移除
             dm_main = self.client.delete("/api/preference/models/%d" % int(main0["id"]))

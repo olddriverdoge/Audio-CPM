@@ -11,7 +11,14 @@ const Settings = (() => {
     return String(Store.get(K.playerAct, '') || '').trim();
   }
   function playMode() {
-    return Store.get(K.playMode, 'web') === 'system' ? 'system' : 'web';
+    // 播放通道（web=内置播放 / system=外部系统播放器）与播放顺序模式（order/all/one/shuffle）分键存储。
+    // 历史版本两者共用 ac2_play_mode 互相污染；此处优先读独立键，仅对历史遗留的 web/system 值做兼容。
+    let v = Store.get(K.audioOutMode || 'ac3_audio_out_mode', null);
+    if (v !== 'system' && v !== 'web') {
+      const legacy = Store.get(K.playMode, null);
+      v = (legacy === 'system' || legacy === 'web') ? legacy : 'web';
+    }
+    return v === 'system' ? 'system' : 'web';
   }
   function hint(msg) {
     const el = document.getElementById('cfg-hint');

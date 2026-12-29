@@ -83,18 +83,14 @@ public class AudioCpmBridge {
         }
     }
 
-    /** YAMNet 本地语义分析是否可用（模型随 assets 打包）。 */
-    public static boolean semanticAvailable() {
-        return AudioCpmSemantic.available();
-    }
-
-    /** 用本地 YAMNet TFLite 分析 16kHz WAV，scores 写到 outPath，返回状态 JSON。 */
-    public static String semanticAnalyze(String wavPath, String outPath) {
-        return AudioCpmSemantic.analyze(wavPath, outPath);
-    }
-
     /** 给 AudioFx 用的转义（保持错误信息可回传又不破坏 JSON） */
     public static String escPublic(String s) { return esc(s); }
+
+    /** 存储层 URI（local:/abs/path）转为 Java File 可用的真实文件系统路径（/abs/path） */
+    private static String localFsPath(String path) {
+        if (path != null && path.startsWith("local:")) return path.substring(6);
+        return path;
+    }
 
     /** 音频效果：op=eq/band/preset/bass/virt/loud/reset */
     public static String fx(final String op, final int a, final int b) {
@@ -443,7 +439,7 @@ public class AudioCpmBridge {
                 Log.w(TAG, "play: service unavailable");
                 return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
             }
-            final File f = new File(path);
+            final File f = new File(localFsPath(path));
             if (!f.isFile()) { Log.w(TAG, "play: not a file " + path); return "{\"ok\":false,\"error\":\"file not found\"}"; }
             sSampleRate = sampleRate;
             sBitDepth = bitDepth;
@@ -676,13 +672,19 @@ public class AudioCpmBridge {
             userPausedNative = false;
             if (!ensureService(ctx)) return "{\"ok\":false,\"error\":\"playback service unavailable\"}";
             final List<MediaItem> items = new ArrayList<>();
-            for (String path : paths) {
-                if (path == null) continue;
+            int validBefore = 0;
+            for (int i = 0; i < paths.length; i++) {
+                String path = localFsPath(paths[i]);
+                if (path == null || path.length() == 0) continue;
                 File f = new File(path);
-                if (f.isFile()) items.add(MediaItem.fromUri(Uri.fromFile(f)));
+                if (f.isFile()) {
+                    items.add(MediaItem.fromUri(Uri.fromFile(f)));
+                    if (i < startIndex) validBefore++;
+                }
             }
             if (items.isEmpty()) return "{\"ok\":false,\"error\":\"queue empty\"}";
-            final int idx = Math.max(0, Math.min(items.size() - 1, startIndex));
+            // 过滤掉已删除/不存在的文件后必须同步重算起始下标，否则后面的曲目整体错位
+            final int idx = Math.max(0, Math.min(items.size() - 1, validBefore));
             Boolean ok = onMain(() -> {
                 if (ep != intentEpoch.get() || userPausedNative) return false;
                 ExoPlayer p = PlaybackService.getPlayer();

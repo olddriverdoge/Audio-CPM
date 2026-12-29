@@ -9,7 +9,7 @@ const Adaptive = (() => {
   const WIN = {
     browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', library: 'fw-library', pref: 'fw-pref',
     space: 'fw-space', analysis: 'pref-analysis', play: 'play-float',
-    audio: 'audio-float', meta: 'meta-float', spectrum: 'spectrum-float', log: 'log-float'
+    audio: 'audio-float', meta: 'meta-float', spectrum: 'spectrum-float', log: 'log-float', deps: 'fw-deps'
   };
 
   function num(v, d) {

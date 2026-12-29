@@ -283,8 +283,8 @@ const Player = (() => {
           hifiPlaying = !!s.playing;
           hifiWantPlay = (typeof s.playWhenReady === 'boolean') ? s.playWhenReady : hifiPlaying;
         }
-        // ExoPlayer STATE_ENDED=4：顺序模式当前目录播完后，继续下一个兄弟目录。
-        // 原生 repeat=0 不会自己跨目录，所以这里只处理 order，避免和 all/one 的重复竞争。
+        // ExoPlayer STATE_ENDED=4：只有原生队列真正播到最后一首停止时才会进入（REPEAT_ALL/ONE 原生自行处理不进 ENDED）。
+        // 此时再交给 App.autoplayNext 处理跨兄弟目录续播（仅限浏览上下文）或正常收尾。
         const ended = Number(s.playbackState) === 4;
         if (ended && s.path) {
           const ref = 'local:' + s.path;
@@ -293,11 +293,12 @@ const Player = (() => {
             if (typeof App !== 'undefined' && App.playMode && App.playMode() === 'order'
                 && !userPaused) {
               setTimeout(() => {
-                try { if (!userPaused) App.autoplayNext(); } catch (_) {}
-              }, 80);
+                try { if (!userPaused && !hifiPlaying) App.autoplayNext(); } catch (_) {}
+              }, 120);
             }
           }
-        } else if (hifiPlaying) {
+        } else {
+          // 离开 ENDED（例如用户重播最后一首、seek、重新起播）立即复位，避免最后一首第二次播完不再触发跨目录
           hifiEndedPath = '';
         }
         // seek 后恢复由真实播放状态驱动（替代频谱模块里的定时盲试）
@@ -510,8 +511,10 @@ const Player = (() => {
     setCover('');
     paintButtons('');
   }
-  async function open(path, startRatio) {
+  async function open(path, startRatio, opts) {
     if (!path) throw new Error('空路径');
+    const ctxPaths = (opts && Array.isArray(opts.contextPaths)) ? opts.contextPaths : null;
+    try { if (typeof App !== 'undefined' && App.rememberSessionQueue) App.rememberSessionQueue(path, ctxPaths); } catch (_) {}
     const seq = ++openSeq;
     resumeSeq++;
     userPaused = false;
@@ -540,8 +543,8 @@ const Player = (() => {
         const durMs = (typeof Wave !== 'undefined' && Wave.durationMs) ? Wave.durationMs(path) : 0;
         const startMs = (durMs > 0 && ratio > 0) ? Math.round(ratio * durMs) : 0;
         pendingRatio = (startMs > 0 || ratio <= 0) ? 0 : ratio;
-        const q = (typeof App !== 'undefined' && App.hifiQueue) ? App.hifiQueue(path) : null;
-        const r = (q && q.paths && q.paths.length > 1)
+        const q = (typeof App !== 'undefined' && App.hifiQueue) ? App.hifiQueue(path, ctxPaths) : null;
+        const r = (q && q.paths && q.paths.length >= 1)
           ? await enqueueCtrl(() => (seq !== openSeq || userPaused) ? null : Api.playbackQueue(q.paths, q.index, startMs))
           : await enqueueCtrl(() => (seq !== openSeq || userPaused) ? null : Api.playbackOpen(path, startMs, 0, 0, 0));
         if (!r) {
@@ -843,6 +846,9 @@ const Player = (() => {
   audio.addEventListener('pause', () => {
     if (hifi) return;   // HiFi 模式下不由网页 audio 事件覆盖按钮状态
     setToggle(false); paintButtons(cur); syncMediaState(false);
+    // 浏览器自然播到末尾时会先派 pause（此时 audio.ended=true）再派 ended：
+    // 绝不能把这种自然结束 pause 当成外部主动暂停去置 userPaused=true，否则紧随的 ended 被拦截、列表永远不会连播下一首！
+    if (audio.ended) return;
     // 非代码主动停的 pause（蓝牙耳机断开、系统媒体键、浏览器后台策略暂停）同样记入 userPaused，
     // 否则回前台 visibilitychange 会看到 wasPlaying=true && !userPaused 把歌又放出来。
     if (Date.now() >= webPauseGuardUntil && !userPaused && audio.getAttribute('src')) {
@@ -851,9 +857,10 @@ const Player = (() => {
     }
   });
   audio.addEventListener('ended', () => {
+    if (hifi) return;   // HiFi 模式下由原生队列推进，网页残留 ended 不得重复触发跳曲
     setToggle(false); paintButtons(cur);
-    // 顺序自动播放：播完自动接列表下一首（开关在顶栏「⏭ 顺序」）
-    if (typeof App !== 'undefined' && App.autoplayNext) App.autoplayNext();
+    // 用户已暂停时绝不自动起下一首；正常自然播完走统一 autoplayNext（内部按 quiet 处理，不抢焦点）
+    if (!userPaused && typeof App !== 'undefined' && App.autoplayNext) App.autoplayNext();
   });
   audio.addEventListener('error', () => {
     if (!cur) return;
@@ -898,7 +905,7 @@ const Player = (() => {
       }).catch(() => {});
       startHifiPoll();
     }
-    if (!hifi && wasPlaying && !userPaused && cur && audio.paused && Settings.playMode() === 'web') {
+    if (!hifi && wasPlaying && !userPaused && cur && audio.paused && !audio.ended && Settings.playMode() === 'web') {
       audio.play().catch(() => {});
     }
     wasPlaying = false;

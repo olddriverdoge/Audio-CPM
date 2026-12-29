@@ -1,6 +1,34 @@
 # 更新日志
 
-# 更新日志
+## 0.10.0（versionCode 212）
+
+- 回归：官方全量回归 API **84/84**、UI **95/95** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 509.9s），另附 9/9 真实触屏 + 真实 WAV 音频自然连播端到端冒烟通过。
+- 本版围绕「模型真正听懂音色风格」「APK 极致轻量化与依赖可控」「列表自动连播下一首彻底修复」三大主线做整体架构升级，保留原全部 11 个功能模块与场景配置，并新增第 12 个模块「依赖中心」。
+
+- **外置依赖与「依赖中心」（APK 由 25.7MB 降至 24MB 以下）**：
+  - APK 不再内置 `yamnet.tflite`、`libtflite.so`/`libtensorflowlite_jni.so` 与 `libffmpegbin.so`（删除了旧的 Java TFLite 桥 `AudioCpmSemantic.java`），CI 构建时强断言三项文件零打包且 APK `<24MB`。
+  - GitHub Release 固定 tag `deps-latest`（`make_latest=false`，不抢占正式版 `releases/latest`）作为官方依赖存储桶，托管 `manifest.json` 与按 SHA-256/字节大小锁定的不可变依赖 zip；`--only-ffmpeg` 在 CI 发版时增量合并远端 manifest，保留已有 YAMNet 包条目。
+  - 音色引擎包（`yamnet`）：YAMNet 1024 维神经嵌入 + 521 类标签模型 `yamnet.tflite` + Android TFLite C 运行时 `libtflite.so`（取自官方 `tensorflow-lite:2.16.1` AAR，STL 静态链接仅依赖系统库，导出全部 `TfLite*` C API），Python 端通过 `backend/tflite_capi.py` 纯 `ctypes` C API 推理，APK Chaquopy 环境（仅 `starlette/uvicorn/httpx/mutagen`）无需 `numpy/torch`。
+  - FFmpeg 包（`ffmpeg`）：CI NDK 交叉编译的 arm64 音频专用 `libffmpegbin.so`，外置存放并由 `ffbin.py` 优先从依赖目录执行（直接 exec 失败自动退化 `/system/bin/linker64` 调用）。
+  - 第 12 个模块「依赖中心」（`deps` / `#fw-deps` / `frontend/js/deps.js` / `backend/deps.py`）：展示各包安装状态、版本、运行自检、SHA-256、下载进度与卸载/修复/深度校验；ExoPlayer（Media3）因静态被原生 MediaSession 引用保留内置，以「内置核心」说明卡展示。支持「一键补齐缺失」「刷新远端清单」「重新巡检」；窄屏平铺格位下卡片标题独占一行不被徽章挤成竖排。
+  - 训练/分析联动：训练面板内嵌 `#pref-deps-bar` 状态条；模型训练、目录续跑、任务中心续跑等遇到 `DEPENDENCY_MISSING`（HTTP 200 业务体或 HTTP 400 错误 JSON）不再只弹错误 toast，而是自动跳转依赖中心并高亮缺失包卡片（18 秒青蓝发光边框并滚动至可见），手动卸载正在使用的包也会弹确认提示。
+
+- **特征与主/子模型算法架构（`backend/pref_models.py` v5-neural）**：
+  - 统一音色特征向量 `cv`（1611 维）= YAMNet 1024 维神经音色嵌入 + YAMNet 521 维音色标签分布 + 66 维 16kHz 声学特征（无随机伪投影）；16kHz 重采样解码统一走 `backend/audiodecode.py`。
+  - 唯一主模型（`main_mlp_v5`，96 维输入 = 32 维声学投影 + 64 维语义概念投影）：使用用户**真实打星星级**回归 + 共享差评作为整体听感把控，全局**唯一投 👎** 的模型；目录「历史缓存保留但标 stale」语义完整保留（重训/发布不再后台洗掉全部历史缓存签名）。
+  - 子模型为**风格参考集度量模型**（`sub_style_metric_v1`）：多簇球面 K-means 子风格原型（自动拆簇上限保护、权重合并）+ top-k 加权 kNN 最近参考相似度 + 留一（LoO）与背景分布联合校准阈值，给出「契合度」而非二元武断判别。打分**只投 👍 或弃权（`—`），绝不投 👎**。
+  - **三档松紧免重训即时切换**：每张已训子模型卡内置「宽松 / 标准 / 严格」（`loose/standard/strict`，阈值偏移 `-0.03 / 0 / +0.03`）与参考曲数/子风格数展示；切换调用 `POST /api/preference/models/{id}/strictness`，模型 `version` 不变、无需重训，立即清投票上下文缓存并同步重算未过期缓存（历史已过期缓存原样保留 stale 状态）。
+  - 风格偏好展示态 `styleOnly`（标签「风格推荐」）：当主模型未投 👍 而子模型推荐该曲时，归入整体 `bucket` 规则不变的前提下额外显示绿色「风格推荐」标签并标注来源子模型（title），不新增第 4 种 `bucket` 值。
+  - **「风格挑歌」歌单排序视图（`#pref-style-overlay`）**：从子模型卡「风格挑歌」按钮打开，可填目录或用当前浏览目录，按该子模型 `styleMatch` 对目录全部曲目降序排列（支持「只看风格推荐」「包含子文件夹」「100/200/500 首上限」与松紧三档联动），每行展示封面缩略图、`styleMatch%`、最接近的其它参考曲与真实相似百分比，点任意一行把全部排序结果作为上下文队列顺序连播（行内 ★/× 打标不冒泡误播）。
+  - **投票小浮窗真实百分比**：`#pref-vote-pop` 仍保持 3 个分区（👍 / 👎 / —），每个模型一项 `.pref-vote-model` 显示名称与真实概率——主模型 `👍 X% · 👎 Y%`、子模型 `契合 X%`（弃权附「未投」及真实契合百分比），全窗不再出现「未达阈值」「喜欢」「不喜欢」字样；窗口 `max-height` 按底坞/手势安全区顶边动态夹紧并内部滚动，模型多也不越界。
+
+- **致命 bug「列表不会自动播放下一首」连根修复（三处独立根因全部拔除）**：
+  1. **网页 `<audio>` 自然播完先派 `pause` 再派 `ended` 的事件顺序陷阱**：`player.js` 原 `pause` 监听不区分 `audio.ended`，在自然结束瞬间把 `userPaused=true` 写入，紧接着 `ended` 的 `if (!userPaused)` 守卫直接把 `App.autoplayNext()` 拦截——真实 WAV 实测播完第 2 首永久停在原地。修复：`pause` 监听在更新完 UI 后先 `if (audio.ended) return;`（自然结束绝不视为用户暂停），`ended` 监听增加 `if (hifi) return;` 防 HiFi 模式下网页残留事件重复跳曲，回前台续播兜底同步加 `!audio.ended`。
+  2. **出厂默认配置把播放顺序预置成了随机播放**：打包的 `frontend/defaults.json` 中 `"ac2_play_mode": "shuffle"` 会在首次启动注入 `localStorage`，用户打开歌单顺序听变成随机乱跳。改为出厂 `"order"`；并加一次性升级迁移（标记 `ac3_order_default_migrated_v1`）：仅对从未手动切换过播放顺序模式（`ac3_play_mode_user_set` 为空）且当前为 `shuffle` 的用户归位为 `order`，用户手动选过的模式绝不强改。
+  3. **播放顺序模式与播放通道共用同一 localStorage 键 `ac2_play_mode` 互相覆盖**：`app.js` 用它存 `order/all/one/shuffle`，而「音频输出」`audiopanel.js` 与 `settings.js` 却用同一个键存 `web/system`（内置/系统播放器），任何一边修改都会污染另一边。现拆分为独立键 `K.audioOutMode`（`ac3_audio_out_mode`）存储 `web/system`（带旧值兼容读取与清理迁移），`ac2_play_mode` 专管顺序/循环/单曲/随机。
+  - **上下文队列从真实来源贯通传递**：文件浏览、曲库、喜好分析结果行（`resultRowHtml` 点击传入当前可见分组 `ctxPaths`）、播放管理队列 `.pf-q` 点击、「风格挑歌」点行均把完整列表交给 `App.setSessionQueue` / `PlayMgr.play(..., {contextPaths})`，`Player.open` 原生分支走 `App.hifiQueue`（纯字符串路径、剔除 AIFF/WebDAV 不支持项并换算下标）把多首队列一次性下发给 ExoPlayer `setMediaItems`，不再退化成单曲 `playbackOpen`。
+  - **原生 `setQueue` 路径清洗、`local:` URI 剥前缀与通知栏下一首/上一首修正**：原代码把 `contextPaths`（形如 `'local:/storage/...'` 的存储层 URI）原样传给 Java `setQueue`/`play`，Java 直接 `new File("local:/...").isFile()` 恒为 false，原生多首队列在真机必返回 `queue empty` 退回网页音频。现 `native_bridge.py`（`playback_open`/`playback_queue`/`_playback` 桥 lambda）与 `AudioCpmBridge.java`（`localFsPath`，用于 `play` 与 `setQueue`）双层剥除 `local:` 前缀（与 `storage/ref.py` `parse_ref` 同口径），保证真实文件路径直达 `Uri.fromFile`；`setQueue` 过滤不存在文件时累计原下标之前的有效文件数 `validBefore` 计算真实起始位置 `idx`（不再因前段坏链把起播下标错位）；`PlaybackService` 在 `MediaSession.Callback.onMediaButtonEvent` 直接处理 `KEYCODE_MEDIA_NEXT/PREVIOUS`（含末尾回卷与 `AUDIO_CPM_NEXT` 一致行为，匿名接口实现类内 `return false` 兼容 Media3 1.5.1 默认行为），通知 `playing` 图标在 `STATE_ENDED` 时正确复位为播放态。
+  - **测试同步加固**：`ui_regression.py` 的播放管理/底栏打星用例原先隐式依赖「播完不自动下一首」的旧 bug——fixture `Track One.flac` 仅 2 秒，连播修复后在后续点击中途自然切到下一曲，导致星级打到了切走的新歌上。现两处用例显式 `PlayMgr.play(ui_track1)` 后调用 `Player.pause()` 固定目标曲目再验证评价与行徽标同步（产品自动连播行为保持不变）。
 
 ## 0.9.3（versionCode 211）
 

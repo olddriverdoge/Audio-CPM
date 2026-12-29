@@ -19,7 +19,7 @@ const Defaults = (() => {
     'ac2_win_spectrum', 'ac2_fab_spectrum', 'ac2_fab_meta', 'ac2_fab_move', 'ac2_fab_log',
     'ac2_win_log', 'ac2_meta_pos', 'ac2_meta_size', 'ac2_move_pos', 'ac2_movebar_collapsed',
     'ac2_meta_collapsed', 'ac2_meta1_collapsed',
-    'ac3_audio_cfg', 'ac2_play_mode', 'ac2_autoplay'
+    'ac3_audio_cfg', 'ac2_play_mode', 'ac3_audio_out_mode', 'ac2_autoplay'
   ];
 
   function hasKey(key) {

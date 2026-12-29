@@ -7,9 +7,10 @@
 - `ac_web.py`：启动入口，只 `from backend.cli import main`。
 - `backend/`：Starlette 框架（不是 FastAPI）。
   - `backend/routers/`：HTTP 路由层（`Route` + `request.json()`）。**同步 IO（httpx / subprocess / 大文件 / 重计算）必须 `run_in_threadpool` 或放后台线程**，严禁阻塞事件循环卡死整个服务。
-  - `backend/preference.py`：个人喜好模型、池、投票与选曲来源（`model_sources`）的核心状态机；`backend/routers/preference_api.py` 是薄 HTTP 映射层。
+  - `backend/preference.py`：个人喜好模型、池、投票与选曲来源（`model_sources`）的核心状态机；`backend/routers/preference_api.py` 是薄 HTTP 映射层。特征与打分算法在 `backend/pref_models.py`（`MODEL_ARCH='v5-neural'`，`cv` 1611 维 = YAMNet 1024 嵌入 + 521 标签 + 66 声学）；YAMNet 推理走 `backend/semantic.py` + `backend/tflite_capi.py`（纯 ctypes 调外置 `libtflite.so` C API，16kHz 解码 `backend/audiodecode.py`）。
+  - 外置依赖中心：`backend/deps.py`（下载/SHA-256 校验/原子安装/自检/manifest 合并）+ `backend/routers/deps_api.py`（`/api/deps/*`），线上依赖桶为 GitHub Release 固定 tag `deps-latest`（`make_latest=false`）；打包工具 `packaging/deps/build_deps.py`，前端在 `frontend/js/deps.js`（`DepsCenter`）。
   - `backend/jobs_core.py` / `jobs`：转码、重命名、元数据、封面批处理任务；`backend/storage/`：本地 + WebDAV 存储源；`backend/meta.py`：mutagen 标签读写（AIFF 走纯 Python）；`backend/ffmpeg.py` / `ffbin.py`：ffmpeg 封装与定位；`backend/native_bridge.py`：网页 ↔ 安卓原生桥接（含控制串行锁与状态单飞）。
-- `frontend/`：`index.html` + `css/`（11 个样式表）+ `js/`（45 个经典脚本），按序加载、IIFE 命名空间、无前端构建步骤。
+- `frontend/`：`index.html` + `css/`（11 个样式表）+ `js/`（46 个经典脚本），按序加载、IIFE 命名空间、无前端构建步骤。
   - 模块注册与总入口在 `app.js`（`MODULE_REGISTRY` + `App.openModule` / `openModules`）；窗口布局与尺寸约束在 `winmgr.js`（`WinMgr.viewportBounds` 安全视口，在非浮窗窄屏委托 `WinTiles.safeArea()`）；手机/横屏自适应多窗与底部窗口坞在 `wintiles.js`（`WinTiles`；`phonework.js` 与 `phone-single` 已于 0.9.1 删除，严禁复活）；场景配置在 `scene_store.js` / `defaults.js`（场景恢复打开全部有效模块）。
   - 个人喜好 UI 在 `preference.js` / `preference.css`；播放条与原生桥在 `player.js`；播放管理面板与 VFx 切换在 `playpanel.js`；VFx 控件面板在 `vfxpanel.js`；动效参数状态在 `coverfx.js`。
 - 安卓原生层：`packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/`（`PlaybackService.java`、`AudioCpmBridge.java`、`AaudioAudioSink.java`、`FloatingPlayService.java`）与 C++ `packaging/android/app/src/main/cpp/aaudio_sink.cpp`（AAudio 输出）。
@@ -17,21 +18,28 @@
 ## 2. 产品与架构红线（违反视为返工）
 
 1. **单一数据源与唯一渲染器**：同一份业务数据只能有一个权威来源；同一类 UI（如投票芯片、文件行徽标、模型卡）只允许一套渲染逻辑，禁止在多个模块复制后各自改文案/配色导致界面之间口径打架。修改前必须 `grep` 全前端找齐同一概念的所有展示点一起对齐。
-2. **主/子模型职责铁律（详见 `docs/UI-DESIGN.md` 第 10 节）**：
-   - 主模型全局唯一（第 1 位、「主模型 · 唯一」、不可删除、训练集固定全选打星曲目 + 共享差评），只主模型有权投 👎。
-   - 子模型是文件夹歌单/风格推荐器：训练可带共享差评做负样本，打分只投 👍 或弃权 `—`、绝不投 👎；训练完自动参与打分，界面提供「暂停打分 / 恢复打分」（不留强制「手动发布」门槛）。
+2. **主/子模型职责铁律（详见 `docs/UI-DESIGN.md` 第 10、14 节）**：
+   - 主模型全局唯一（第 1 位、「主模型 · 唯一」、不可删除、训练集固定全选打星曲目 + 共享差评，真实星级回归 `main_mlp_v5`），只主模型有权投 👎。重训/发布/切换严格度**绝不后台洗白历史过期缓存**：旧 `analysis_cache` 靠 `votingSignature` 自然标 `stale=True`；严格度切换只同步重算签名未过期的缓存。
+   - 子模型是风格参考集度量模型（`sub_style_metric_v1`：多簇原型 + top-k kNN + 留一/背景校准）：打分只投 👍 或弃权 `—`、**绝不投 👎**；训练完自动参与打分，界面提供「暂停打分 / 恢复打分」（不留强制「手动发布」门槛）。支持「宽松/标准/严格」三档免重训切换（模型 `version` 不变、只调阈值偏移 `±0.03`）；子模型卡的「风格挑歌」打开 `#pref-style-overlay` 按 `styleMatch` 降序挑歌并带 `ctxPaths` 顺序连播。
    - 子模型选曲走全屏选曲页（文件夹绑定全选 + 单首排除记忆 + 下次加曲自动同步追加），严禁小浮窗置顶盖住曲库、严禁把训练模块顶死或无法操作。
 3. **UI 真控件原则**：没有真实回调/真实后端语义的控件绝不渲染成开关（如「高级」分组只有下拉参数，头行只给折叠箭头）；按钮文案必须与点击后的真实行为一致，改完必须用真实点击验证后端状态确实改变。
 4. **播放可靠性铁律（详见 `docs/UI-DESIGN.md` 第 11 节）**：
    - 用户「暂停」是最高优先级意图：任何慢回调、迟到网络响应、状态轮询快照、flush/写缓冲都不得撤销用户暂停或让原生播放器自行 `requestStart`。
    - 通知栏按钮 PendingIntent 遵循 Media3 `ACTION_MEDIA_BUTTON` + `ACTION_DOWN` `KeyEvent` 协议；服务不被 `START_STICKY` 重投播放；`MediaMetadataRetriever` 不在主线程同步读文件；AAudio 写缓冲限时限量让出锁。
-5. **保留全部 11 个功能模块与「场景配置」，窄屏默认多窗同屏而非单主窗（0.9.1 契约）**：窄屏（宽 ≤820px 或高 ≤520 且宽 ≤1100，非 `?float=1`）由 `WinTiles`（`body.wt-dock-on`）把全部已打开窗口自动平铺为分层/宫格（默认 `auto`：2 窗两行、4 窗四宫格，可切 `rows/grid/free`）。禁止再写 `phone-single` 强制只开一个窗、禁止删掉用户模块或场景能力；底部窗口坞芯片与当前真实打开的窗口严格一一对应（关窗即删芯片、带 `×` 关闭），每模块专属 `--mc` 颜色；**严禁自造第三块播放条**——底部播放条只有 `#player-bar`，由播放管理左上角「模式」（`#pf-view` → `bar-wave`/`bar-title`/`window`）控制，底坞在底条可见时自动贴到其上方（`--wt-pb-h`）；播放窗口方形与 `.pf-bg`/`contain` 封面完整不可破坏。
+5. **保留原全部 11 个功能模块 + 第 12 个「依赖中心」（`deps`）与「场景配置」，窄屏默认多窗同屏而非单主窗（0.9.1 契约，0.10.0 扩展）**：`deps` 已同步加入 `wintiles.js`（`WIN_ID/LABELS/SHORT/COLOR`）、`scene_store.js`（`LABEL/VALID_MODS/WIN`）、`adaptive.js`（`WIN`）与 `app.js` `MODULE_REGISTRY`；窄屏（宽 ≤820px 或高 ≤520 且宽 ≤1100，非 `?float=1`）由 `WinTiles`（`body.wt-dock-on`）把全部已打开窗口自动平铺为分层/宫格（默认 `auto`：2 窗两行、4 窗四宫格，可切 `rows/grid/free`）。禁止再写 `phone-single` 强制只开一个窗、禁止删掉用户模块或场景能力；底部窗口坞芯片与当前真实打开的窗口严格一一对应（关窗即删芯片、带 `×` 关闭），每模块专属 `--mc` 颜色；**严禁自造第三块播放条**——底部播放条只有 `#player-bar`，由播放管理左上角「模式」（`#pf-view` → `bar-wave`/`bar-title`/`window`）控制，底坞在底条可见时自动贴到其上方（`--wt-pb-h`）；播放窗口方形与 `.pf-bg`/`contain` 封面完整不可破坏。
 6. **原生安全区首帧生效与底部 `--sab` 链（0.9.3 红线）**：`MainActivity` 清零 WebView `env(safe-area-inset-*)` 并下发 `--sat`/`--sab`/`--sal`/`--sar`（下发后显式调 `WinTiles.scheduleLayout(0)`，`WinTiles` 另有根节点 `style` MutationObserver 兜底）；`.hdr` 必须在最后加载的 `workbench.css` 末尾以 `body .hdr` 保持 `height:auto; min-height:calc(37px + var(--sat,0px))`，严禁固定 `height:37px`；全屏页（如 `.ppk-screen`）、弹层（`.pref-overlay` / `.pref-model-sheet`）、右键菜单、投票浮窗一律避开 `--sat`/`--sab`/`--sal`/`--sar`。**底部严禁用 `env()` 代替 `var(--sab)`**：`#player-bar` `bottom:var(--sab,0px)`；`--wt-pb-h` 语义统一为「底坞底边距屏幕物理底边的距离」（播放条可见时 `vh - pb.top` 含 `--sab`，隐藏时为 `cssVarPx('--sab')`）；底坞坐在 `#player-bar` 上方（无播放条时坐在 `--sab` 上方），Toast（`body.wt-dock-on #toast-wrap` `bottom:calc(var(--wt-pb-h)+58px)`，`z-index:2147483550`）与模块抽屉依次在其上；`body .sheet-overlay` / `body .sheet` 同步避让 `--sab`。
 7. **触屏单一纵向滚动与平铺几何唯一归属（0.9.2–0.9.3 红线）**：
    - 文件浏览「喜好分析」`#browse-pref-view` 是**唯一纵向滚动容器**（`overflow-y:auto; overscroll-behavior:contain`），内部 `.pref-result-list`、任务中心 `.pref-tc-list` 一律 `overflow:visible; max-height:none`（禁止恢复 `350px` 内嵌滚动 + `overscroll-behavior:contain`——Chromium 触摸锁存会锁死在不可滚内层导致滑到底回不来顶）；`.bpv-tags` 横向单行横滑；重绘保持 `scrollTop`、滚动收起投票浮窗、触屏滑动 >10px 后 450ms 内抑制行点击防误播（鼠标点行播放/seek 不变）。
    - `WinTiles.tiledActive()` 为真时，窗口几何与层级**只能由 `WinTiles.layoutAll()` 写入**：`WinMgr` 的 `persist`/`apply`/`fit`/`place`/`raise`/`zoomAt`/`reclampAll`/拖窗/pinch/手柄缩放全部让位，`onRotate` 走 `WinTiles.layoutAll()`，`app.js` 全局画布 pinch/pan 让位；芯片临时铺满（`focusMod`）真铺满整个 `safeArea()`（含 `--sab` 避让），非排布窗口用 `opacity:0; pointer-events:none` 视觉收起而不改 `hidden`（保持芯片 1:1）。`WinTiles.noteModuleActivated` 只做 `activeMod` 同步不清 `focusMod`；用户显式菜单开窗 / `data-jump="prefview"` / 曲库「完成回模型面板」（`lib-pick-done`）在 `openModule` 后调 `WinTiles.revealFromUserAction` 回多窗总览使目标窗立即可见；横向溢出芯片条只改 `chipsEl.scrollLeft` 露出激活芯片。
    - **自动切歌永不抢焦点**：`App.autoplayNext()`（自然播完）与 `player.js` `adoptNative`（原生队列切歌同步）必须以 `{quiet: true}` 调 `PlayMgr.play` / `App.onPlayed`，严禁弹出 `openModule('play')` 覆盖或抢占用户正在专注的 `focusMod` 窗口。
-   - 投票小浮窗 `.pref-vote-pop` `z-index:2147483200`（高于工作台窗口、低于 `.pref-overlay`），底部 clamp 到 `min(vh - --sab, 可见底坞顶, 可见播放条顶) - pad`，下方放不下放芯片上方；`.ac2-swipe-hint` `top:calc(var(--sat,0px) + 48px)`、`z-index:2147483500`（详见 `docs/UI-DESIGN.md` 第 13 节）。
+   - 投票小浮窗 `.pref-vote-pop` `z-index:2147483200`（高于工作台窗口、低于 `.pref-overlay`），底部 clamp 到 `min(vh - --sab, 可见底坞顶, 可见播放条顶) - pad` 且 `max-height` 同步夹紧内部滚动，下方放不下放芯片上方；保持**恰 3 个** `.pref-vote-pop-sec`、每个模型恰好 1 个 `.pref-vote-model` 且 `<b>` 内纯模型名，`textContent` 严禁出现「喜欢」「不喜欢」「未达阈值」，子模型行不得含「排斥」；显示真实百分比（主 `👍 X% · 👎 Y%`，子 `契合 X%`）；`.ac2-swipe-hint` `top:calc(var(--sat,0px) + 48px)`、`z-index:2147483500`（详见 `docs/UI-DESIGN.md` 第 13、14 节）。
+8. **外置依赖轻量化与连播/键值分离铁律（0.10.0 新增）**：
+   - APK 严禁内置 `yamnet.tflite`、`libtflite.so`/`libtensorflowlite_jni.so`、`libffmpegbin.so`（CI 强断言且体积 `<24MB`）；ExoPlayer 静态内置并在依赖中心显示为「内置核心」卡。遇 `DEPENDENCY_MISSING` 必须跳转 `deps` 模块并高亮缺失包，不能只弹报错。依赖包 zip 旧版本永不删，只原子更新 `manifest.json`。
+   - APK Chaquopy Python 3.14 只装 `starlette/uvicorn/httpx/mutagen`：`backend/` 产品代码严禁顶层 import `numpy/torch/pydantic/PIL` 等未打包三方库（推理走 `tflite_capi.py` ctypes C API）。
+   - `<audio>` 自然播完时浏览器先派 `pause`（此时 `audio.ended===true`）再派 `ended`：`pause` 监听在 `audio.ended` 时**必须直接 return**，绝不可置 `userPaused=true`，否则 `ended` 连播被永久拦截；`ended` 监听与回前台续播兜底都须防 `hifi`/已结束重入。
+   - 播放顺序模式（`ac2_play_mode`：`order/all/one/shuffle`，出厂默认 `order`）与音频输出通道（`ac3_audio_out_mode`：`web/system`）**严格分键**，严禁共用同一 localStorage 键互相覆盖；`contextPaths` 传入 `contextPaths` 一律为路径字符串数组（文件对象先 `.map(f => f.path)`）。
+   - 传给原生 Java `play`/`setQueue` 的路径必须是真实文件系统路径而非 `local:` 存储 URI：`native_bridge.py` 与 `AudioCpmBridge.localFsPath` 双层剥除 `local:` 前缀，任何新增原生播放桥调用都必须复用 `_local_fs_path`。
+   - 测试短音频（fixture `Track One.flac` 2s）会自然播完并触发真实连播：凡是断言「手动评价固定曲目」的用例，必须先 `Player.pause()` 固定 `Player.current`，严禁假设 `Player.current` 停留在前一个测试的曲目。
 
 ## 3. 改动定位与编辑纪律
 
@@ -50,7 +58,7 @@
    - 要求 `API` 与 `UI` 全 PASS、`page_errors == 0`、`console_errors` 无新增异常。新增/修改功能必须同步新增或更新官方断言（主不变量写进 `api_regression.py`，用户可见交互写进 `ui_regression.py`）。
 3. **亲手真点全功能巡检（禁止冒充点击）**：
    - 用 Playwright `page.locator(...).click()` / `fill` / 键盘真实操作，**禁止 `force=True`、禁止在 `page.evaluate` 里直接 `.click()` 或调用内部业务函数冒充用户点击**。
-   - 至少在 `390×844`（手机竖屏，验证 WinTiles 多窗平铺与底坞联动）、`1280×900`（桌面自由多窗）、`844×390`（横屏多窗）三视口逐个点开**全部 11 个模块 + 场景配置**，执行核心交互；并在注入顶部 32px 带 `pointer-events:auto` 的真实状态栏遮罩下真点验证顶部按钮、设置弹窗、全屏选曲按钮不被挡住。
+   - 至少在 `390×844`（手机竖屏，验证 WinTiles 多窗平铺与底坞联动）、`1280×900`（桌面自由多窗）、`844×390`（横屏多窗）三视口逐个点开**全部 12 个模块（含依赖中心） + 场景配置**，执行核心交互；并在注入顶部 32px 带 `pointer-events:auto` 的真实状态栏遮罩下真点验证顶部按钮、设置弹窗、全屏选曲按钮不被挡住。
    - 每一步断言：工作窗/弹窗矩形在视口安全边界内、`document.elementFromPoint` 命中目标本身（不被浮层/置顶模块挡住）、操作后状态与数据真实改变、全程零 `pageerror`。
    - **截图后用看图工具亲自查看**文字是否挤压/截断、徽标颜色区分度、按钮是否重叠、用户是否能一眼看懂当前哪个是主模型、当前播放状态是什么。
 4. **诚实标注验证层级**：云端 Linux VM 无 Android 模拟器/真机时，通知栏实体按键、AAudio 实机出声与功耗只能做到源码/协议/编译层验证 + Web 端桥接与状态逻辑验证，交付说明里必须明确列出「需用户在 Android 真机复核的项」，绝不声称已在 Android 真机点过。

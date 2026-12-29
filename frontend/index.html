@@ -700,6 +700,7 @@
     <button type="button" class="sf-btn" id="fw-pref-min" title="收起">—</button>
   </div>
   <div class="fw-body pref-body" id="fw-pref-body">
+    <div class="pref-deps-bar" id="pref-deps-bar"></div>
     <div class="pref-card">
       <div class="pref-section-title">喜好数据池</div>
       <div class="pref-counts" id="pref-counts">正在读取本地数据…</div>
@@ -739,6 +740,15 @@
     </div>
   </div>
   <b class="fw-resize" id="fw-pref-resize" title="拖动调整大小"></b>
+</div>
+<div class="fw-win deps-win hidden" id="fw-deps">
+  <div class="mf-head" id="fw-deps-head" title="拖动可移动">
+    <span class="mf-title">依赖中心</span>
+    <span class="mf-track" id="deps-head-state">统一管理外置依赖包</span>
+    <button type="button" class="sf-btn" id="fw-deps-min" title="收起">—</button>
+  </div>
+  <div class="fw-body deps-body" id="fw-deps-body"></div>
+  <b class="fw-resize" id="fw-deps-resize" title="拖动调整大小"></b>
 </div>
 <div class="meta-float hidden" id="meta-float">
   <div class="mf-head" id="mf-head" title="拖动可移动">
@@ -1087,6 +1097,7 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
 <script src="/js/background.js"></script>
 <script src="/js/floatmode.js"></script>
 <script src="/js/wintiles.js"></script>
+<script src="/js/deps.js"></script>
 <script src="/js/app.js"></script>
 
 </body>

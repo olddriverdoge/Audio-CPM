@@ -275,6 +275,46 @@ public class PlaybackService extends MediaSessionService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         session = new MediaSession.Builder(this, player)
                 .setSessionActivity(pi)
+                .setCallback(new MediaSession.Callback() {
+                    @Override
+                    public boolean onMediaButtonEvent(MediaSession ms, MediaSession.ControllerInfo ctrl, Intent intent) {
+                        int keyCode = 0;
+                        try {
+                            android.view.KeyEvent ke = null;
+                            if (intent != null) {
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    ke = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, android.view.KeyEvent.class);
+                                } else {
+                                    ke = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                                }
+                            }
+                            if (ke != null) keyCode = ke.getKeyCode();
+                        } catch (Throwable ignored) {}
+                        if (keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT
+                                || keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                            final int kc = keyCode;
+                            mainHandler.post(() -> {
+                                try {
+                                    if (player == null || player.getMediaItemCount() == 0) return;
+                                    if (kc == android.view.KeyEvent.KEYCODE_MEDIA_NEXT) {
+                                        if (player.hasNextMediaItem()) player.seekToNextMediaItem();
+                                        else { player.seekTo(0); player.play(); }
+                                    } else {
+                                        if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem();
+                                        else player.seekTo(0);
+                                    }
+                                    refreshNotification();
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "media button skip failed", t);
+                                }
+                            });
+                            return true;
+                        }
+                        // Media3 1.5.1 MediaSession.Callback.onMediaButtonEvent 默认实现即 return false;
+                        // Java 匿名类父类为 Object 不能 super. 调接口默认方法，此处直接返回 false 交回 MediaSession 标准分发
+                        return false;
+                    }
+                })
                 .build();
         // 关键：把 session 注册进 MediaSessionService。
         // 不 addSession 时，service 不会给 session 挂 MediaSessionListener，
@@ -442,9 +482,9 @@ public class PlaybackService extends MediaSessionService {
             }
         } catch (Throwable ignored) {
         }
-        // 用 playWhenReady 表示播放意图：缓冲期按钮仍显示「暂停」，点了只执行 pause，
-        // 不再用 toggle（旧 toggle 在缓冲时 isPlaying()=false 会把「暂停」执行成 play()）。
-        boolean playing = p.getPlayWhenReady();
+        // 用 playWhenReady 且未播完表示播放意图：缓冲期按钮仍显示「暂停」，点了只执行 pause；
+        // STATE_ENDED（顺序播到末尾已停）必须显示 ▶ 播放图标，否则图标显示暂停但音乐早已不响，点一下才变成播放。
+        boolean playing = p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
         Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -536,7 +576,11 @@ public class PlaybackService extends MediaSessionService {
                 return START_NOT_STICKY;
             }
             if ("AUDIO_CPM_NEXT".equals(action)) {
-                if (player.hasNextMediaItem()) player.seekToNextMediaItem();
+                if (player.getMediaItemCount() > 0) {
+                    if (player.hasNextMediaItem()) player.seekToNextMediaItem();
+                    else { player.seekTo(0); player.play(); }
+                }
+                refreshNotification();
                 return START_NOT_STICKY;
             }
             if ("AUDIO_CPM_PREV".equals(action)) {

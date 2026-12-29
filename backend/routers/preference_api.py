@@ -16,6 +16,14 @@ def _json(d, status=200):
     return JSONResponse(d, status_code=status)
 
 
+def _biz_json(d, err_status=400):
+    # 依赖不完整是「引导补全」场景，不是服务器错误：统一 HTTP 200 + code=DEPENDENCY_MISSING，
+    # 确保前端 jfetch 直接拿到 missingDeps / depsAction，精准弹出「去依赖中心补全」按钮。
+    if not d.get("ok") and d.get("code") == "DEPENDENCY_MISSING":
+        return _json(d, 200)
+    return _json(d, 200 if d.get("ok") else err_status)
+
+
 async def pref_state(request: Request):
     # 状态接口只读：不探测电池、不触发自动训练（统一由 5 分钟离线调度判断）。
     out = await run_in_threadpool(preference.state)
@@ -47,9 +55,7 @@ async def pref_train(request: Request):
         preference.start_training, bool(data.get("force", True)),
         str(data.get("source") or "manual"),
     )
-    if not out.get("ok"):
-        return _json(out, 400)
-    return _json(out)
+    return _biz_json(out, 400)
 
 
 async def pref_rollback(request: Request):
@@ -150,9 +156,30 @@ async def pref_pick_preview(request: Request):
 
 async def pref_model_train(request: Request):
     out = await run_in_threadpool(preference.start_model_training, _mid(request))
-    if not out.get("ok"):
-        return _json(out, 400)
-    return _json(out)
+    return _biz_json(out, 400)
+
+
+async def pref_model_strictness(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.set_model_strictness, _mid(request), data.get("strictness") or "")
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_style_rank(request: Request):
+    data = await body(request)
+    mid = data.get("modelId") or data.get("model_id") or 0
+    try:
+        lim = int(data.get("limit") or 400)
+    except Exception:
+        lim = 400
+    inc = data.get("includeSubdirs")
+    include = True if inc is None else bool(inc)
+    out = await run_in_threadpool(
+        preference.style_rank, mid, data.get("dir") or data.get("path") or "",
+        data.get("paths"), lim, include,
+        bool(data.get("onlyRecommended") or data.get("only_recommended")),
+    )
+    return _json(out, 200 if out.get("ok") else 400)
 
 
 async def pref_model_publish(request: Request):
@@ -181,9 +208,7 @@ async def pref_analyze(request: Request):
     out = await run_in_threadpool(
         preference.start_folder_analysis, data.get("dir") or data.get("path") or "", bool(include)
     )
-    if not out.get("ok"):
-        return _json(out, 400)
-    return _json(out)
+    return _biz_json(out, 400)
 
 
 async def pref_analysis_state(request: Request):
@@ -222,7 +247,7 @@ async def pref_analysis_resume(request: Request):
         data.get("dir") or data.get("path") or "",
         bool(inc),
     )
-    return _json(out, 200 if out.get("ok") else 400)
+    return _biz_json(out, 400)
 
 
 async def pref_semantic_debug(request: Request):
@@ -325,6 +350,8 @@ routes = [
     Route('/api/preference/models/{model_id}/rename', pref_model_rename, methods=['POST']),
     Route('/api/preference/models/{model_id}/tracks', pref_model_tracks, methods=['POST']),
     Route('/api/preference/models/{model_id}/train', pref_model_train, methods=['POST']),
+    Route('/api/preference/models/{model_id}/strictness', pref_model_strictness, methods=['POST']),
+    Route('/api/preference/style_rank', pref_style_rank, methods=['POST']),
     Route('/api/preference/models/{model_id}/sync', pref_model_sync, methods=['POST']),
     Route('/api/preference/pick_folders', pref_pick_folders, methods=['GET']),
     Route('/api/preference/pick_preview', pref_pick_preview, methods=['POST']),

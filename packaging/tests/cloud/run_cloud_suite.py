@@ -142,10 +142,27 @@ def main() -> int:
 
     feed_server, feed_base = start_update_feed()
 
+    # v0.10.0 起 APK 极致轻量化不再内置 YAMNet/TFLite 运行时；测试环境在启动后端前预装到共享缓存目录
+    deps_cache = Path(os.environ.get("AC2_TEST_DEPS_CACHE") or (Path.home() / ".cache" / "audio-cpm-test-deps"))
+    deps_cache.mkdir(parents=True, exist_ok=True)
+    os.environ["AC2_DEPS_DIR"] = str(deps_cache)
+    try:
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from backend import deps as deps_lib_test  # noqa: E402
+        vy = deps_lib_test.verify_package("yamnet", do_hash=False)
+        if not (vy.get("installed") and vy.get("runtimeReady", True)):
+            print("Pre-installing yamnet dependency package into", deps_cache)
+            res_y = deps_lib_test.install_sync("yamnet")
+            print("Pre-install yamnet:", res_y.get("ok"), res_y.get("runtimeReady"), res_y.get("error") or res_y.get("note"))
+    except Exception as exc:
+        print(f"WARN yamnet pre-install failed: {type(exc).__name__}: {exc}")
+
     env = os.environ.copy()
     env.update({
         "AC2_ROOT": str(root),
         "AC2_DATA_DIR": str(data),
+        "AC2_DEPS_DIR": str(deps_cache),
         "AC2_FFMPEG_BIN": ffmpeg,
         "AC2_PORT": str(port),
         "AC2_HOST": "127.0.0.1",

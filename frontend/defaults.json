@@ -218,7 +218,8 @@
       "treble": 0,
       "virt": 0
     },
-    "ac2_play_mode": "shuffle",
+    "ac2_play_mode": "order",
+    "ac3_audio_out_mode": "web",
     "ac2_autoplay": false
   },
   "viewport": {

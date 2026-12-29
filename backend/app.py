@@ -8,7 +8,7 @@ from starlette.staticfiles import StaticFiles
 
 from .config import FRONTEND_DIR
 from .coverfx import FX_DIR
-from .routers import (audio_api, browse_api, caps_api, coverfx_api, fs_api, library_api, media_api,
+from .routers import (audio_api, browse_api, caps_api, coverfx_api, deps_api, fs_api, library_api, media_api,
                       playback_api, preference_api, storage_api, tags_api, tasks_api, ui_api, update_api)
 
 
@@ -26,7 +26,7 @@ def create_app() -> Starlette:
     routes = []
     for mod in (browse_api, tags_api, tasks_api, media_api, fs_api,
                 storage_api, playback_api, caps_api, audio_api, library_api, preference_api, ui_api,
-                update_api, coverfx_api):
+                update_api, coverfx_api, deps_api):
         routes.extend(mod.routes)
     # 封面动效资产（/coverfx/<hash前2位>/<hash>/subject.jpg）
     routes.append(Mount("/coverfx", app=StaticFiles(directory=FX_DIR), name="coverfx"))

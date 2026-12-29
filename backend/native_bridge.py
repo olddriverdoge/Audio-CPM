@@ -64,12 +64,10 @@ def register() -> bool:
         _has_all = lambda: bool(Bridge.hasAllFiles())
     except Exception:
         _has_all = None
-    try:
-        _semantic_available = bool(Bridge.semanticAvailable())
-        _semantic = lambda wav, out: json.loads(Bridge.semanticAnalyze(str(wav), str(out)))
-    except Exception:
-        _semantic = None
-        _semantic_available = False
+    # 语义/神经音色推理已迁移到依赖中心外置 TFLite C 运行时 + Python 引擎（semantic.py），
+    # Java 桥不再打包 TFLite 依赖，也不再绑定 semanticAvailable/semanticAnalyze。
+    _semantic = None
+    _semantic_available = False
     try:
         if hasattr(Bridge, "batteryStatus"):
             _battery = lambda: json.loads(Bridge.batteryStatus())
@@ -79,14 +77,14 @@ def register() -> bool:
         def _call(method, *args):
             return json.loads(getattr(Bridge, method)(*args))
         _playback = {
-            'play': lambda p, s, sr, bd, ch: _call('play', str(p), int(s or 0), int(sr or 0), int(bd or 0), int(ch or 0)),
+            'play': lambda p, s, sr, bd, ch: _call('play', _local_fs_path(p), int(s or 0), int(sr or 0), int(bd or 0), int(ch or 0)),
             'pause': lambda: _call('pause'),
             'resume': lambda: _call('resume'),
             'seek': lambda ms: _call('seek', int(ms or 0)),
             'stop': lambda: _call('stop'),
             'state': lambda: _call('state'),
             'spectrum': lambda: _call('spectrum'),
-            'queue': lambda paths, idx, ms: _call('setQueue', list(paths), int(idx or 0), int(ms or 0)),
+            'queue': lambda paths, idx, ms: _call('setQueue', [_local_fs_path(x) for x in (paths or [])], int(idx or 0), int(ms or 0)),
             'queue_list': lambda: _call('queueList'),
             'queue_play': lambda idx: _call('queuePlay', int(idx or 0)),
             'spectrum_enabled': lambda b: Bridge.setSpectrumEnabled(bool(b)),
@@ -143,16 +141,29 @@ def has_all_files():
 
 
 def semantic_available() -> bool:
-    return bool(_semantic_available and _semantic is not None)
+    from . import semantic
+    return semantic.available()
 
 
 def semantic_analyze_wav(wav_path, out_path):
-    if _semantic is None:
-        return {'ok': False, 'error': 'semantic_not_supported'}
+    # 兼容旧调用签名：直接走外置 YAMNet 引擎分析 WAV 并把 JSON 写入 out_path
     try:
-        return _semantic(wav_path, out_path)
+        import json as _json
+        from . import semantic, audiodecode
+        samples_list, _w, mode = audiodecode.decode_sample_windows(wav_path, sample_rate=16000)
+        prof = semantic.analyze_windows(samples_list, mode=mode)
+        data = {'ok': True, 'scores': prof['scores'], 'max_scores': prof['max_scores']}
+        with open(out_path, 'w', encoding='utf-8') as f:
+            _json.dump(data, f)
+        return data
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
+
+
+def _local_fs_path(p) -> str:
+    """原生 Java 桥只认真实文件系统路径；把存储层 local:/abs/path 剥成 /abs/path（裸路径原样保留）。"""
+    s = str(p or '')
+    return s[6:] if s.startswith('local:') else s
 
 
 def playback_open(path, start_ms=0, sample_rate=0, bit_depth=0, channels=0):
@@ -160,7 +171,7 @@ def playback_open(path, start_ms=0, sample_rate=0, bit_depth=0, channels=0):
         return {'ok': False, 'error': 'not_supported'}
     try:
         with _ctrl_lock:
-            return _playback['play'](path, start_ms, sample_rate, bit_depth, channels)
+            return _playback['play'](_local_fs_path(path), start_ms, sample_rate, bit_depth, channels)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
@@ -170,7 +181,8 @@ def playback_queue(paths, index=0, start_ms=0):
         return {'ok': False, 'error': 'not_supported'}
     try:
         with _ctrl_lock:
-            return _playback['queue'](paths, index, start_ms)
+            clean = [_local_fs_path(x) for x in (paths or [])]
+            return _playback['queue'](clean, index, start_ms)
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 

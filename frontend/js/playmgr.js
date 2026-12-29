@@ -43,10 +43,15 @@ const PlayMgr = (() => {
   async function play(path, startRatio, opts) {
     if (!path) return;
     if (Settings.playMode() === 'system') return playExternal(path);
+    opts = opts || {};
+    if (Array.isArray(opts.contextPaths) && opts.contextPaths.length && typeof App !== 'undefined' && App.setSessionQueue) {
+      App.setSessionQueue(opts.contextPaths);
+    }
     const same = Player.current && (Player.samePath ? Player.samePath(Player.current, path) : Player.current === path);
-    if (same && !startRatio) { Player.toggle(); return; }  // 同一首：播放 / 暂停
+    // quiet 静默模式（自动切下一首 / 风格挑歌连播）绝不把同曲自动重播变成暂停
+    if (same && !startRatio && !opts.quiet) { Player.toggle(); return; }
     try {
-      await Player.open(path, startRatio);
+      await Player.open(path, startRatio, opts);
       markPlayed(path);
       App.onPlayed(path, opts);
     } catch (e) {

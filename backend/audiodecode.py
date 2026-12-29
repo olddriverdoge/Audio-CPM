@@ -1,0 +1,123 @@
+# -*- coding: utf-8 -*-
+"""16kHz 单声道逐窗口 PCM 解码（声学特征与 YAMNet 神经推理共用一次解码）。
+
+设计要点：
+- 返回「按窗口分开」的采样序列列表 List[array('h')]，绝不跨窗硬拼 WAV/PCM，杜绝跨窗接缝假瞬态；
+- 优先用 Python wave 直接读 16kHz 单声道 WAV；非 16kHz/单声道 WAV 或其它编码格式走 FFmpeg
+  一次性解码为 16kHz s16le 管道输出（无多线程 numpy 依赖，纯 Python array + wave + subprocess）；
+- 长音频按窗口均匀抽样，短视频/短音频从头截段；每个窗口记录真实 (startSec, endSec) 时间范围。
+"""
+import math
+import os
+import subprocess
+import wave
+from array import array
+from typing import List, Tuple
+
+from . import ffbin
+
+
+def _make_windows(duration: float, sample_secs: float, max_windows: int, dense_max_sec: float) -> List[Tuple[float, float]]:
+    if duration <= 0:
+        return [(0.0, max(0.1, min(sample_secs, duration or sample_secs)))]
+    seg = min(sample_secs, max(0.2, duration))
+    if duration <= dense_max_sec:
+        n = max(1, min(int(math.ceil(duration / max(0.5, seg))) or 1, 48))
+        step = duration / n if n > 1 else 0.0
+        out = []
+        for i in range(n):
+            st = i * step if duration > seg else 0.0
+            if duration > seg:
+                st = min(st, max(0.0, duration - seg))
+            en = min(duration, st + seg)
+            out.append((round(st, 4), round(max(st + 0.05, en), 4)))
+        return out
+    m = max(1, min(max_windows, 32))
+    margin = min(2.0, duration * 0.05)
+    usable = max(1.0, duration - 2 * margin - seg)
+    if m == 1:
+        starts = [(margin + duration * 0.35 - margin) * 0.5 + margin]
+    else:
+        starts = [margin + usable * (i / (m - 1.0)) for i in range(m)]
+    return [(round(st, 4), round(min(duration, st + seg), 4)) for st in starts]
+
+
+def decode_pcm_mono_16k(path: str, sample_rate: int = 16000) -> array:
+    """整文件解码为 16kHz 单声道 16-bit array('h')；失败抛异常。"""
+    ext = os.path.splitext(path)[1].lower()
+    sr = int(sample_rate or 16000)
+    if ext == '.wav':
+        try:
+            with wave.open(path, 'rb') as w:
+                ch = w.getnchannels()
+                wsr = w.getframerate()
+                sw = w.getsampwidth()
+                n = w.getnframes()
+                raw = w.readframes(n)
+            if ch == 1 and wsr == sr and sw == 2:
+                a = array('h')
+                a.frombytes(raw)
+                return a
+            if sw == 2:
+                a = array('h')
+                a.frombytes(raw)
+                # 多声道取均值混单声道
+                if ch > 1:
+                    mono = array('h', [0]) * (len(a) // ch)
+                    for i in range(len(mono)):
+                        mono[i] = int(sum(a[i * ch:(i + 1) * ch]) / ch)
+                    a = mono
+                if wsr and wsr != sr:
+                    # 线性插值重采样到目标采样率（纯 Python）
+                    ratio = sr / float(wsr)
+                    out_len = max(1, int(len(a) * ratio))
+                    out = array('h', [0]) * out_len
+                    for i in range(out_len):
+                        pos = i / ratio
+                        i0 = int(pos)
+                        frac = pos - i0
+                        i1 = min(len(a) - 1, i0 + 1)
+                        if i0 < len(a):
+                            out[i] = int(a[i0] * (1.0 - frac) + a[i1] * frac)
+                    a = out
+                return a
+        except Exception:
+            pass
+    if not ffbin.available():
+        raise RuntimeError('缺少 FFmpeg 解码依赖，无法解码非 WAV 音频；请到「依赖中心」下载 FFmpeg')
+    cmd = ffbin.cmd('-v', 'error', '-i', path, '-ac', '1', '-ar', str(sr), '-f', 's16le', '-')
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    if r.returncode != 0 or not r.stdout:
+        err = (r.stderr or b'').decode('utf-8', 'ignore')[:160]
+        raise RuntimeError('音频解码失败: %s' % (err or r.returncode))
+    a = array('h')
+    a.frombytes(r.stdout)
+    return a
+
+
+def decode_sample_windows(path: str, sample_rate: int = 16000, sample_secs: float = 4.0,
+                          max_windows: int = 12, dense_max_sec: float = 45.0) -> Tuple[List[array], List[Tuple[float, float]], str]:
+    """解码整曲并切出互不重叠拼接的窗口列表；返回 (windows_samples, windows_times, mode)。"""
+    sr = int(sample_rate or 16000)
+    pcm = decode_pcm_mono_16k(path, sr)
+    n = len(pcm)
+    dur = (n / float(sr)) if sr > 0 else 0.0
+    wins = _make_windows(dur, sample_secs, max_windows, dense_max_sec)
+    out: List[array] = []
+    times: List[Tuple[float, float]] = []
+    for st, en in wins:
+        i0 = max(0, min(n, int(st * sr)))
+        i1 = max(i0, min(n, int(en * sr)))
+        seg = pcm[i0:i1]
+        if len(seg) < int(0.15 * sr):
+            continue
+        out.append(seg)
+        times.append((i0 / float(sr), i1 / float(sr)))
+    if not out and n > 0:
+        cut = min(n, int(sample_secs * sr))
+        out.append(pcm[:cut])
+        times.append((0.0, cut / float(sr)))
+    if not out:
+        raise RuntimeError('音频长度不足，无法提取特征')
+    mode = 'dense' if dur <= dense_max_sec else 'sampled'
+    return out, times, mode

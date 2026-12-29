@@ -1013,14 +1013,17 @@ function createLibraryPanel() {
     syncSelectionUI();
     try { if (navigator.vibrate) navigator.vibrate(25); } catch (_) {}
   }
-  function playFromLib(path, ratio) {
-    // 同步文件浏览上下文，底部播放条预计算下一首/上一首时能按所在目录拿到列表
+  function libContextPaths() {
     try {
-      const plain = stripLocal(path);
-      const dir = Utils.dirname(plain);
-      if (dir && typeof App !== 'undefined' && App.browse) App.browse(dir).catch(() => {});
-    } catch (_) {}
-    PlayMgr.play(path, Number(ratio) || 0, {quiet: true}).catch(() => {});
+      return Array.prototype.map.call(listEl.querySelectorAll('.lib-row[data-path]'),
+        r => r.dataset.path || '').filter(Boolean);
+    } catch (_) { return []; }
+  }
+  function playFromLib(path, ratio) {
+    // 直接把当前曲库可见列表作为上下文队列传给原生/网页播放器：
+    // 即使文件夹搜索过滤后只剩几首，也按用户眼前这个列表连播，不依赖异步 App.browse。
+    const ctx = libContextPaths();
+    PlayMgr.play(path, Number(ratio) || 0, {quiet: true, contextPaths: ctx}).catch(() => {});
   }
 
   function addDir(raw) {

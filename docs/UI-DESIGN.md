@@ -44,9 +44,10 @@
 | 元数据 | `meta-float`（模块菜单 `meta`） | 单曲元数据查看/编辑 | 不做批处理（在任务面板） |
 | 日志 | `log-float`（模块菜单 `log`） | 运行日志查看与排查 | 不承载业务配置 |
 | 喜好分析任务中心 | `pref-analysis`（模块菜单 `analysis`） | 全局分析任务视图：离线队列 + 立即分析 + 已分析文件夹 + 调度状态；停止/继续/查看/移除 | 不直接展示曲目结果（跳文件浏览内嵌视图） |
+| 依赖中心（0.10.0 新增第 12 模块） | `fw-deps`（模块菜单 `deps`，专属色 `#4ade80`） | 管理外置音色引擎（YAMNet+TFLite C 运行时）与 FFmpeg 解码包的下载/进度/校验/修复/卸载/深度巡检；ExoPlayer 以「内置核心」说明卡展示 | 不承载模型训练与音频特征计算本体 |
 
 **WinTiles 多窗口工作台（0.9.1 起，取代已删除的 0.9.0 `PhoneWork` / `phone-single`）**：
-- 保留全部 **11 个功能模块**与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存）。`scene_store.js` 切场景时关闭旧场景窗口并打开**该场景的全部有效模块**（不再只开第一个模块）。
+- 保留原全部 **11 个功能模块**，0.10.0 新增第 12 个「依赖中心」（`deps`），与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存）共同构成完整工作台。`scene_store.js` 切场景时关闭旧场景窗口并打开**该场景的全部有效模块**（不再只开第一个模块）。
 - 启用条件 `WinTiles.dockOn()`：宽 `<= 820` 或（高 `<= 520` 且宽 `<= 1100`），且非 `?float=1` / `float-mode` / `float-handoff` / `__AC2_FLOAT_MODE`；命中时 `body` 带 `wt-dock-on` 且**不带 `phone-single`**。
 - 四档布局（`localStorage ac2_win_tile_mode`）：`auto`（默认自适应：竖屏 1 窗满铺[play 方形]、2 窗上下两行、3 窗三行、4 窗 2×2 四宫格、>=5 窗两列网格；横屏最多 `min(4,n)` 列并排）、`rows`（竖屏 N 行全宽/横屏 N 列）、`grid`（>=2 窗恒 2 列宫格）、`free`（自由浮窗叠放，底坞仍可用）。
 - 所有平铺窗口位于 `WinTiles.safeArea()`（顶：场景栏底；底：`#player-bar` 可见顶边与底坞顶边中的更高者，并纳入 `--sab`；左右含 `--sal`/`--sar`）内且互不重叠；`WinMgr.viewportBounds()` 在 `wt-dock-on` 下委托给 `WinTiles.safeArea()`；平铺分支覆盖窗口 inline `minWidth/minHeight='0'`、`maxWidth/maxHeight='none'` 防 220px 最小宽度撑破四宫格。
@@ -225,7 +226,7 @@
   - 适用位置：分析结果行投票芯片 `.pref-vote-chip`、文件列表第一列分析徽标 `.pref-row-badge[data-vote-badge="1"]`、投票明细小浮窗 `#pref-vote-pop`、分析分组标题图标。
   - 结果行投票芯片按票数展示 `👍 L`（`.pv-liked` / `.pv-l`）与 `👎 D`（`.pv-d`，有票时展示）或弃权 `—`，高对比绿 `#4ade80`（`--acp-like-fg`）与珊瑚红 `#f87171`（`--acp-dislike-fg`）；窄屏同样显示。
   - 文件列表徽标宽度固定在第一列槽位内（避免 `👍 L 👎 D` 双组撑爆 46px 槽位）：`bucket='disliked'` 显示 `👎 D`，`bucket='liked'` 显示 `👍 L`，弃权显示 `—`；未分析但有手动差评显示 `👎`、手动打星显示 `★N`；分析过的徽标一律带 `voteable` 与 `data-vote-badge="1"`，手动评价在 `title`（含「我的差评」「我的打星 N★」）备注，不覆盖模型票显示。点击徽标弹投票浮窗、不触发播放。
-  - 小浮窗 `#pref-vote-pop` 固定在视口内（宽 `min(348px, calc(100vw - 16px))`、自适应贴边），分 `.pref-vote-pop-sec` 三组：`👍`、`👎`、`—`（弃权/未达阈值），每个 `.pref-vote-model` 行显示模型名、`i.k-main`（主）/ `i.k-sub`（子）徽标和 `em` 匹配/排斥度（`👍 匹配 X%` / `👎 排斥 X%` / `— 未达阈值`），绝不出现中文「喜欢 / 不喜欢」。已暂停打分模型的票在浮窗与缓存中立即消失（`_reconcile_votes_payload`）。
+  - 小浮窗 `#pref-vote-pop` 固定在视口内（宽 `min(348px, calc(100vw - 16px))`、自适应贴边、避开状态栏与底坞/播放条/手势区，`max-height` 同步夹紧 + 内部滚动），分 `.pref-vote-pop-sec` 三组：`👍`、`👎`、`—`（弃权），每个投票模型在可见 `.pref-vote-model` 中**恰好出现一次**（`<b>` 内纯模型名 + `i.k-main`/`i.k-sub` 徽标 + `em` 真实分数）：主模型显示 `👍 X% · 👎 Y%`（同时给出推荐与排斥两个真实概率），子模型显示 `👍 契合 X%` 或 `— 契合 X%（未投）`；**全窗绝不出现中文「喜欢 / 不喜欢 / 未达阈值」，子模型行也不得含「排斥」字样**，最接近参考曲与相似度只放在行 `title` 属性中。已暂停打分模型的票在浮窗与缓存中立即消失（`_reconcile_votes_payload`）。
   - 手动评价入口（用户给歌打标）保留：分析行右侧 `★`（打星浮窗）与 `×`（一键差评）按钮、播放管理内 `#pf-pref-dislike` 等属于**输入侧**按钮，与模型输出的评分标签严格区分。
 
 ## 11. 播放暂停可靠性、通知栏控制与播放管理 VFx 面板（0.9.0 加固）
@@ -280,4 +281,32 @@
   - `WinTiles.noteModuleActivated(mod)` 只做 `activeMod` 同步与重排，**不清 `focusMod`**（它会被程序化 `App.openModule` 调用，不能劫持用户当前铺满窗）。
   - 用户显式从「模块菜单」点选模块（`[data-mod]`）或点菜单「喜好分析」快捷跳转（`data-jump="prefview"`）、在曲库选曲页点「完成回模型训练面板」（`lib-pick-done`）时，先 `App.openModule(mod)` 再调 **`WinTiles.revealFromUserAction(mod)`**：清空 `focusMod` 回到多窗总览（保持「菜单开窗回总览、窗口按数量增多同屏」的 0.9.1 契约），让目标窗即便已在后台 `opacity:0` 也立即可见可点。
   - **自动切歌永不抢 UI 焦点**：自然播完自动切歌入口 `App.autoplayNext()`（`playNext`/`playRandom` 传 `{quiet: true}`）与原生队列切歌同步 `player.js` `adoptNative`（`App.onPlayed(p, {quiet: true})`）一律走 quiet，绝不调用 `openModule('play')` 弹出播放管理窗口或改变 `focusMod`；只有用户显式点歌（非 quiet）且当前处于窗口播放模式时才按原契约自动拉起播放管理。
+
+## 14. 模型度量与风格挑歌、依赖中心、连播与键分离契约（0.10.0）
+
+- **音色特征与模型结构（v5-neural，后端 `backend/pref_models.py`）**：
+  - 统一特征向量 `cv`（1611 维）= YAMNet 1024 维神经音色嵌入 + 521 维音色标签分布 + 66 维 16kHz 声学特征。所有推理使用外置 YAMNet 模型与 TFLite C 运行时（`tflite_capi.py` ctypes C API），16kHz 波形解码由 `backend/audiodecode.py` 提供，无随机伪投影。
+  - 主模型（`main_mlp_v5`）使用用户**真实打星星级**训练（1–5 星映射连续喜欢/排斥目标）并融合共享差评做整体听感把控，96 维输入（32 维声学 + 64 维语义概念）；全局唯一且唯一投 👎。
+  - 子模型（`sub_style_metric_v1`）以参考集相似度衡量「像不像这个风格」：多簇球面 K-means 子风格原型 + top-k 加权 kNN 相似度 + 留一/背景联合校准阈值（`threshold`）与温度（`temp`）缩放成 `styleMatch`（0–100%）与推荐概率 `p_match`；`p_match >= 0.5` 投 👍，否则弃权 `—`，永不投 👎。
+  - 权重对象只保存参考曲元数据与原型/校准参数（不内嵌全部原始大向量副本）；推理参考向量从 `cv_by_fp` 特征库映射恢复。修复过多簇分支 `_spherical_kmeans` 返回值二元组误按三元组解包导致的训练报错。
+  - 历史缓存一致性：重训模型或发布模型后**不后台改写** `analysis_cache` 的 `votingSignature`，旧分析缓存因签名不同自然显示「历史缓存/可重算」（`stale=True`）；手动调整严格度时才同步重算签名匹配的未过期缓存。
+
+- **模型卡严格度与「风格挑歌」视图**：
+  - 已训练且为 `v5-neural` 的子模型卡片在投票说明下显示一行 `.pref-strict-row`：「风格松紧」+ 三个按钮 `data-strict-act="loose|standard|strict"`（当前档 `.on` 高亮绿，训练中禁用）+ 右侧参考数/子风格数/滤冲突数小字。切换调 `POST /api/preference/models/{id}/strictness` 后即时更新本地 `modelsData` 并重绘卡片，模型 `version` 不变。
+  - 子模型卡动作行新增「风格挑歌」按钮（`data-model-act="stylepick"`，训练中或未就绪禁用），打开独立全屏弹层 `#pref-style-overlay`（`z-index` 与其它 `.pref-overlay` 同层）：
+    - 顶部输入框 `#pref-style-dir`（可手填路径或点「用当前浏览目录」）+ 「开始挑歌」；松紧快捷三档 `[data-style-strict]`（与模型卡同源联动刷新）；筛选行 `只看风格推荐`、`包含子文件夹`（默认勾选）、上限 100/200/500 首（默认 200）。
+    - 列表 `#pref-style-list`（`max-height:min(56vh,540px)` 内部滚动，保留头部输入工具可见）按 `styleMatch` 降序渲染，每行包含懒加载封面缩略图（`ThumbMgr.attach` + 目录封面回退）、序号与标题、「风格推荐」绿标（仅当该曲 `bucket==='liked'`）、`styleMatch%`、最接近的**非自身**参考曲（优先从 `refTop` 挑非同名项，自身则在参考集中时标注「参考曲：」）与相似百分比（后端 `refTop[].sim` 本身已是 0–100 数值，前端**严禁再乘 100**）。右侧 ★/× 打标按钮走全局打标处理器且不触发播放。
+    - 点列表任意行（`[data-style-idx]`）把当前结果全部路径 `ctxPaths` 传入 `App.setSessionQueue` 并以 `{quiet:true, contextPaths:ctxPaths}` 调 `PlayMgr.play` 从点中曲开始顺序连播；关闭支持 ✕、点背景遮罩与 Esc。
+
+- **依赖中心（第 12 模块 `deps`）与依赖缺失引导**：
+  - 入口：场景栏 `+` 模块菜单「依赖」、底部快捷坞 `依赖` 芯片（色 `#4ade80`）、训练面板顶部 `#pref-deps-bar` 的「依赖中心 / 去下载音色引擎」按钮、任何训练/续跑入口遇到 `DEPENDENCY_MISSING` 时的自动跳转。
+  - 卡片 DOM 契约：`#deps-card-<id>` / `[data-deps-card]`，按钮 `data-deps-act="install|uninstall|verify"`。头部 `.deps-card-title` `flex:1 1 100%` **独占整行**，状态徽章与版本号放在第二行，保证四宫格窄窗（~185px 宽）也不会把标题挤成竖排单字。
+  - ExoPlayer 卡片带 `builtin` 徽章「内置核心」与文案「随 APK 内置提供 · 无需下载」，不提供下载/卸载；YAMNet / FFmpeg 支持下载安装（轮询进度条 800ms）、修复重装、卸载（二次确认）、深度校验。顶部工具栏有「一键补齐缺失（N）」「刷新远端清单」「重新巡检」，存在缺失时以高亮描边按钮突出。
+  - `DepsCenter.openHighlight(ids)` 调 `App.openModule('deps')` + `WinTiles.revealFromUserAction('deps')` 回到多窗总览确保目标窗可见，再给对应卡片加 `.hl`（18 秒青蓝发光边框）并 `scrollIntoView` 到第一张高亮卡。
+  - 后端依赖包约束：包 zip 大小与 SHA-256 必须与远端 `manifest.json` 完全一致才允许安装；解压防路径穿越与符号链接，所有 `.so` 强制 `chmod 0o755`；卸载只删依赖安装目录并调 `ffbin.refresh()` / `semantic` 缓存清理，不动用户音频与训练数据库。
+
+- **列表自动播放下一首与播放上下文契约（0.10.0）**：
+  - `<audio>` 的 `pause` 事件在**自然播完**时会先于 `ended` 触发且此刻 `audio.ended === true`：监听器必须先更新暂停图标/媒体会话，然后 `if (audio.ended) return;`，绝不能把它当成用户或蓝牙/系统的主动暂停去置 `userPaused=true`。`ended` 监听器开头 `if (hifi) return;`，随后仅在 `!userPaused` 时调 `App.autoplayNext()`。
+  - 播放模式 `App.playMode()` 四态：`order`（顺序，播完当前列表末尾后若当前曲属于文件浏览目录则跨兄弟目录 `playNextFolder` 继续，否则自然停止）、`all`（列表循环，到末尾回到第 1 首）、`one`（单曲循环 `Player.replay()`）、`shuffle`（随机 `playRandom`，不连续重复同一首）。自然切歌一律 `{quiet:true}` 不弹播放窗、不抢 `focusMod`。
+  - 上下文队列来源：凡从列表起播（文件浏览、曲库、喜好分析结果行、播放管理队列、风格挑歌、搜索列表）均把当前可见/排序后的路径数组传给 `contextPaths`；`App.setSessionQueue` 经 `cleanQueuePaths` 去重、去 `dav:`、仅保留音频扩展名并支持元素为路径字符串或 `{path}` 对象；原生起播经 `App.hifiQueue` 过滤掉 ExoPlayer 不支持的 AIFF 格式并计算当前曲下标，通过 `Api.playbackQueue(paths, index, startMs)` 下发给原生 ExoPlayer 多首队列。
 

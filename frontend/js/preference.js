@@ -62,6 +62,7 @@ const PrefUI = (() => {
     try {
       const st = await Api.prefState();
       applyState(st);
+      try { refreshPrefDepsBar(false); } catch (_) {}
       if (st && st.training && st.training.running) startTrainingPoll();
       return st;
     } catch (e) {
@@ -235,11 +236,13 @@ const PrefUI = (() => {
               title: '模型投票 👎 ' + dv + '（主模型判不喜欢；点击查看各模型明细）' + manualNote + src + stale};
     }
     if (info.bucket === 'liked') {
+      const sNames = info.styleOnly && Array.isArray(info.styleRecommenders)
+        ? info.styleRecommenders.map(r => r.name).filter(Boolean).join('、') : '';
       return {cls: 'like voteable', text: '👍 ' + lv, vote: true,
-              title: '模型投票 👍 ' + lv + '（点击查看各模型明细）' + manualNote + src + stale};
+              title: '模型投票 👍 ' + lv + (info.styleOnly ? '（风格推荐：' + (sNames || '风格子模型') + '）' : '（点击查看各模型明细）') + manualNote + src + stale};
     }
     return {cls: 'uncertain voteable', text: '—', vote: true,
-            title: '模型弃权（未达阈值；点击查看各模型明细）' + manualNote + src + stale};
+            title: '模型弃权（点击查看各模型真实分数）' + manualNote + src + stale};
   }
 
   function paintBadges() {
@@ -292,6 +295,7 @@ const PrefUI = (() => {
               dislikedVotes: Number(items[p].dislikedVotes || 0),
               modelCount: Number(items[p].modelCount || items[p].voteDetail.length || 1)
             };
+            vo.styleOnly = !!items[p].styleOnly;
             voteRowMap.set(p, vo);
             voteRowMap.set(plain(p), vo);
           }
@@ -487,10 +491,12 @@ const PrefUI = (() => {
     if (status) status.textContent = '正在准备训练…';
     try {
       const r = await Api.prefTrain(true);
+      if (isDepMissing(r)) { openDepsMissing(r); return; }
       if (r && r.state) applyState(r.state);
       else await refresh();
       startTrainingPoll();
     } catch (e) {
+      if (isDepMissing(e)) { if (status) { status.textContent = '缺少外置依赖包，请到依赖中心补全'; status.classList.add('err'); } openDepsMissing(e); return; }
       if (status) { status.textContent = '无法训练：' + (e.message || e); status.classList.add('err'); }
       Utils.toast('无法训练: ' + (e.message || e), 'err');
     }
@@ -554,6 +560,127 @@ const PrefUI = (() => {
 
   let pendingDelConfirm = {id: 0, until: 0};
 
+  /* ---------- v5：依赖状态条 / 严格度免重训切换 / 风格挑歌 ---------- */
+  let prefDepsLast = 0;
+  function ensurePrefV5Style() {
+    if (document.getElementById('pref-v5-style')) return;
+    const s = document.createElement('style');
+    s.id = 'pref-v5-style';
+    s.textContent = `
+      #pref-deps-bar { flex-shrink: 0; margin: 8px 10px 0; padding: 7px 10px; border-radius: 9px; background: rgba(30,41,59,.75); border: 1px solid rgba(148,163,184,.22); font-size: 12px; color: #cbd5e1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+      #pref-deps-bar .pdb-ok { color: #4ade80; font-weight: 600; }
+      #pref-deps-bar .pdb-miss { color: #f87171; font-weight: 600; }
+      #pref-deps-bar button { border: 1px solid rgba(56,189,248,.45); background: rgba(2,132,199,.22); color: #bae6fd; border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer; }
+      .pref-strict-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding: 7px 8px; background: rgba(30,41,59,.55); border-radius: 8px; font-size: 12px; color: #cbd5e1; }
+      .pref-strict-label { color: #94a3b8; font-size: 11.5px; }
+      .pref-strict-btn { border: 1px solid rgba(148,163,184,.3) !important; background: rgba(51,65,85,.7) !important; color: #cbd5e1 !important; border-radius: 6px; padding: 4px 10px !important; font-size: 12px !important; }
+      .pref-strict-btn.on { background: rgba(20,184,166,.3) !important; border-color: #2dd4bf !important; color: #5eead4 !important; font-weight: 700; }
+      .pref-strict-ref { margin-left: auto; font-size: 11px; color: #94a3b8; }
+      .pref-upgrade-note { margin-top: 6px; font-size: 11.5px; color: #fbbf24; background: rgba(217,119,6,.15); border-radius: 6px; padding: 5px 8px; }
+      .pref-style-tag { display: inline-block; font-size: 11px; color: #5eead4; background: rgba(13,148,136,.2); border: 1px solid rgba(45,212,191,.38); border-radius: 999px; padding: 1px 8px; margin-right: 5px; margin-bottom: 3px; }
+      .pref-vote-model small { font-weight: 400; font-size: 11px; color: inherit; opacity: .95; }
+      .pref-style-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+      .pref-style-dir-row { display: flex; gap: 6px; margin-bottom: 8px; }
+      .pref-style-dir-row input { flex: 1; min-width: 0; }
+      #pref-style-list { max-height: min(56vh, 540px); overflow-y: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; }
+      .pref-style-score { font-size: 13px; font-weight: 700; color: #5eead4; }
+      .pref-style-rec-tag { font-size: 10.5px; color: #4ade80; border: 1px solid rgba(74,222,128,.4); border-radius: 5px; padding: 0 4px; margin-left: 5px; }
+      .pref-style-ref-line { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    `;
+    document.head.appendChild(s);
+  }
+
+  function isDepMissing(x) {
+    return !!((x && x.code === 'DEPENDENCY_MISSING') || (x && x.data && x.data.code === 'DEPENDENCY_MISSING'));
+  }
+
+  function openDepsMissing(x) {
+    let ids = [];
+    if (x && Array.isArray(x.missingDeps)) ids = x.missingDeps;
+    if (!ids.length && x && x.data && Array.isArray(x.data.missingDeps)) ids = x.data.missingDeps;
+    if (!ids.length && x && x.depsAction && Array.isArray(x.depsAction.highlightIds)) ids = x.depsAction.highlightIds;
+    ids = ids.map(String).filter(Boolean);
+    if (!ids.length) ids = ['yamnet'];
+    Utils.toast('缺少外置依赖包，已打开「依赖中心」定位缺失项', 'warn');
+    if (typeof DepsCenter !== 'undefined' && DepsCenter.openHighlight) {
+      DepsCenter.openHighlight(ids);
+    } else if (typeof App !== 'undefined' && App.openModule) {
+      App.openModule('deps');
+    }
+    prefDepsLast = 0;
+    refreshPrefDepsBar(true);
+    return true;
+  }
+
+  async function refreshPrefDepsBar(force) {
+    const bar = document.getElementById('pref-deps-bar');
+    if (!bar || typeof Api === 'undefined' || !Api.depsStatus) return;
+    const now = Date.now();
+    if (!force && now - prefDepsLast < 5000 && bar.innerHTML) return;
+    prefDepsLast = now;
+    try {
+      const st = await Api.depsStatus(false);
+      const items = (st && st.items) || [];
+      const yam = items.find(x => x.id === 'yamnet');
+      const ffm = items.find(x => x.id === 'ffmpeg');
+      const yamOk = !!(yam && yam.installed && yam.runtimeReady !== false);
+      bar.innerHTML =
+        '<span>音色引擎：' + (yamOk ? '<span class="pdb-ok">已就绪</span>' : '<span class="pdb-miss">未安装</span>') + '</span>' +
+        '<span>FFmpeg：' + (ffm && ffm.installed ? '<span class="pdb-ok">已安装</span>' : '<span style="color:#fbbf24">未下载</span>') + '</span>' +
+        (yamOk
+          ? '<button type="button" data-pref-deps-open="1">依赖中心</button>'
+          : '<button type="button" data-pref-deps-go="yamnet">去下载音色引擎</button>');
+    } catch (_) {}
+  }
+
+  function bindPrefDepsBar() {
+    if (document.documentElement.dataset.prefDepsBound) return;
+    document.documentElement.dataset.prefDepsBound = '1';
+    document.addEventListener('click', e => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const go = t.closest('[data-pref-deps-go]');
+      if (go) {
+        e.preventDefault(); e.stopPropagation();
+        openDepsMissing({code: 'DEPENDENCY_MISSING', missingDeps: [go.getAttribute('data-pref-deps-go')]});
+        return;
+      }
+      const op = t.closest('[data-pref-deps-open]');
+      if (op) {
+        e.preventDefault(); e.stopPropagation();
+        if (typeof DepsCenter !== 'undefined' && DepsCenter.openHighlight) DepsCenter.openHighlight([]);
+        else if (typeof App !== 'undefined' && App.openModule) App.openModule('deps');
+      }
+    });
+  }
+
+  const STRICT_LABELS = {loose: '宽松', standard: '标准', strict: '严格'};
+  async function applyModelStrictness(mid, stVal) {
+    if (!mid || ['loose', 'standard', 'strict'].indexOf(stVal) < 0) return false;
+    try {
+      const r = await Api.prefModelStrictness(mid, stVal);
+      if (!r || !r.ok) throw new Error((r && r.error) || '切换失败');
+      const m = findModelById(mid);
+      if (m) m.strictness = stVal;
+      if (modelsData && Array.isArray(modelsData.models)) {
+        const mm = modelsData.models.find(x => Number(x.id) === Number(mid));
+        if (mm) mm.strictness = stVal;
+      }
+      renderModels();
+      Utils.toast('已切换为「' + (STRICT_LABELS[stVal] || stVal) + '」档，无需重训即时生效');
+      try { if (bprefActive) bprefLoad(); } catch (_) {}
+      if (stylePick.modelId === mid) {
+        stylePick.strictness = stVal;
+        renderStyleToolbar();
+        loadStyleRank();
+      }
+      return true;
+    } catch (e) {
+      Utils.toast('切换严格度失败：' + (e.message || e), 'err');
+      return false;
+    }
+  }
+
   function renderModels() {
     const el = document.getElementById('pref-models-list');
     if (!el) return;
@@ -616,7 +743,23 @@ const PrefUI = (() => {
       const trainBtn = act('train', m.hasWeights ? '重新训练' : '开始训练', (!isPub || !m.hasWeights) ? 'primary' : '',
         isMain ? '全选全部打星喜欢 + 共享差评重新训练' : '自动同步绑定文件夹新曲后重新训练');
       const pubBtn = act('publish', isPub && m.hasWeights ? '暂停打分' : (m.hasWeights ? '恢复打分' : '训练并打分'), '', '切换该模型是否参与打分投票');
+      const strictRow = (!isMain && m.isV5 && m.hasWeights)
+        ? ('<div class="pref-strict-row"><span class="pref-strict-label">风格松紧</span>' +
+            [['loose', '宽松'], ['standard', '标准'], ['strict', '严格']].map(([k, lab]) =>
+              '<button type="button" class="pref-strict-btn' + ((m.strictness || 'standard') === k ? ' on' : '') +
+              '" data-strict-act="' + k + '" data-id="' + Number(m.id) + '">' + lab + '</button>').join('') +
+            '<span class="pref-strict-ref">参考 ' + (Number(m.refCount) || nTracks) + ' 首' +
+              (Number(m.clusterCount) ? (' · ' + m.clusterCount + ' 子风格') : '') +
+              (Number(m.conflictCount) ? (' · 滤冲突 ' + m.conflictCount) : '') + '</span></div>')
+        : '';
+      const upgradeNote = m.needsUpgrade
+        ? '<div class="pref-upgrade-note">旧版模型 · 后台自动升级中（或点「重新训练」立即升级为神经音色模型）</div>'
+        : '';
       const actions = [trainBtn, pubBtn, act('tracks', isMain ? '查看曲目' : '选曲/歌单', isMain ? '' : 'primary')];
+      if (!isMain) {
+        actions.push('<button type="button" class="small" data-model-act="stylepick" data-id="' + Number(m.id) + '" title="用该子模型的风格参考集给文件夹曲目挑歌排序"' +
+          ((busy || !m.hasWeights) ? ' disabled' : '') + '>风格挑歌</button>');
+      }
       if (!isMain && folders.length) actions.push(act('sync', '同步新曲', '', '把绑定文件夹里新增的歌曲追加进来并自动重训'));
       actions.push(act('rename', '改名'));
       if (!isMain) {
@@ -629,7 +772,7 @@ const PrefUI = (() => {
         '" data-model-id="' + Number(m.id) + '" data-model-kind="' + (isMain ? 'main' : 'sub') + '" data-model-name="' + esc(m.name || '') + '">' +
         '<div class="pref-model-head"><b>' + esc(modelDisplayName(m)) + '</b>' + kindChip + statusChip +
         '<span class="pref-model-date">' + esc(fmtWhen(m.updatedAt)) + '</span></div>' +
-        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + folderNames + voteLine +
+        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + folderNames + voteLine + strictRow + upgradeNote +
         prog +
         '<div class="pref-model-actions">' + actions.join('') + '</div></div>';
     }).join('') + (modelKindFilter === 'all' && !kw && subsAll.length === 0
@@ -1244,11 +1387,13 @@ const PrefUI = (() => {
   async function startModelTrain(id) {
     try {
       const r = await Api.prefModelTrain(Number(id));
+      if (isDepMissing(r)) { openDepsMissing(r); return false; }
       if (!r || !r.ok) throw new Error((r && r.error) || '训练启动失败');
       stopTrainingPoll();
       startModelPoll();
       return true;
     } catch (e) {
+      if (isDepMissing(e)) { openDepsMissing(e); return false; }
       Utils.toast('训练失败: ' + (e.message || e), 'err');
       refreshModels();
       return false;
@@ -1380,6 +1525,13 @@ const PrefUI = (() => {
     if (se) se.addEventListener('input', () => { modelSearch = se.value || ''; renderModels(); });
     const list = document.getElementById('pref-models-list');
     if (list) list.addEventListener('click', e => {
+      const sb = e.target.closest ? e.target.closest('[data-strict-act]') : null;
+      if (sb && !sb.disabled) {
+        e.preventDefault();
+        e.stopPropagation();
+        applyModelStrictness(Number(sb.dataset.id || 0), sb.dataset.strictAct);
+        return;
+      }
       const b = e.target.closest ? e.target.closest('[data-model-act]') : null;
       if (!b || b.disabled) return;
       e.preventDefault();
@@ -1422,6 +1574,8 @@ const PrefUI = (() => {
         })();
       } else if (act === 'tracks') {
         openModelEditor('edit', findModelById(id));
+      } else if (act === 'stylepick') {
+        openStyleRank(id);
       }
     });
 
@@ -1557,9 +1711,9 @@ const PrefUI = (() => {
       '<img class="lib-thumb" data-thumb="' + esc(Api.thumbUrl(p, 96)) + '"' +
       (folderCover ? ' data-fbcover="' + esc(folderCover) + '"' : '') +
       ' alt="" loading="lazy" onerror="ThumbMgr.onCoverError(this)"></span>';
-    const tagsHtml = tags.length
+    const tagsHtml = ((styleOnlyTagOf(t, isPending)) + (tags.length
       ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
-      : '';
+      : ''));
     // 快捷评价：★ 打星（喜欢）、× 不喜欢，放在右侧独立操作区；已评状态高亮给即时确认
     const _lab = labelOf(p) || {};
     const _rated = !_lab.disliked && Number(_lab.rating || 0) > 0 ? Number(_lab.rating) : 0;
@@ -1583,12 +1737,12 @@ const PrefUI = (() => {
       voteHtml = '<span class="pref-vote-chip pv-' + (bucket || 'uncertain') + '" data-vote-path="' + esc(p) +
         '" title="点击查看每个模型的投票明细" role="button" aria-label="查看模型投票明细">' +
         pills.join('') + '</span>';
-      voteRowMap.set(p, {title: title, artist: artist, detail: vd,
-                         likedVotes: lv, dislikedVotes: dv,
-                         modelCount: vd.length});
-      voteRowMap.set(plain(p), {title: title, artist: artist, detail: vd,
-                         likedVotes: lv, dislikedVotes: dv,
-                         modelCount: vd.length});
+      const vrExtra = {title: title, artist: artist, detail: vd,
+                       likedVotes: lv, dislikedVotes: dv,
+                       modelCount: vd.length,
+                       styleOnly: !!t.styleOnly};
+      voteRowMap.set(p, vrExtra);
+      voteRowMap.set(plain(p), vrExtra);
     }
     const sideHtml = (voteHtml || rateHtml)
       ? '<span class="pref-row-side">' + voteHtml + rateHtml + '</span>'
@@ -1632,17 +1786,30 @@ const PrefUI = (() => {
     });
     return arr.map(v => {
       const icon = v.vote === 'liked' ? '👍' : (v.vote === 'disliked' ? '👎' : '—');
-      const sc = v.vote === 'liked' ? ('匹配 ' + Math.round(Number(v.likeScore) || 0) + '%')
-               : (v.vote === 'disliked' ? ('排斥 ' + Math.round(Number(v.dislikeScore) || 0) + '%') : '未达阈值');
       const nm = modelName(v);
       const isSub = (v.kind || 'main') === 'sub';
+      const likeP = Math.round(Number(v.likeScore) || 0);
+      const disP = Math.round(Number(v.dislikeScore) || 0);
+      const sm = Math.round(Number(v.styleMatch != null ? v.styleMatch : v.likeScore) || 0);
+      let scHtml, tip;
+      if (isSub) {
+        // 子模型：展示真实风格匹配百分比，弃权也说明具体差多少，绝不写「未达阈值」；永不出现排斥字样
+        scHtml = icon + ' <small>契合 ' + sm + '%' + (v.vote === 'liked' ? '' : '（未投）') + '</small>';
+        const ref0 = Array.isArray(v.refTop) && v.refTop[0] ? v.refTop[0] : null;
+        tip = nm + '（风格子模型）· 风格契合 ' + sm + '%' +
+          (ref0 ? (' · 最接近参考曲《' + (ref0.title || '') + '》，相似度 ' + Math.round(Number(ref0.sim || 0)) + '%') : '');
+      } else {
+        // 主模型：同时展示投推荐与投排斥两个真实百分比，一眼看懂离阈值多远
+        scHtml = '<small>👍 ' + likeP + '% · 👎 ' + disP + '%</small>';
+        tip = nm + '（唯一主模型）· 整体听感打分：推荐倾向 ' + likeP + '%，排斥倾向 ' + disP + '%（当前结论 ' + icon + '）';
+      }
       const tagHtml = isSub
         ? (!/子模型|口味/.test(nm) ? '<i class="k-sub">子模型</i>' : '')
         : (nm !== '主模型' ? '<i class="k-main">主模型</i>' : '');
-      return '<span class="pref-vote-model">' +
+      return '<span class="pref-vote-model" title="' + esc(tip) + '">' +
         '<b>' + esc(nm) + '</b>' + tagHtml +
-        '<em class="' + (iconCls || '') + '">' + icon + ' <small>' + esc(sc) + '</small></em></span>';
-    }).join('') || '<span class="pref-vote-none">无模型投这一票</span>';
+        '<em class="' + (iconCls || '') + '">' + scHtml + '</em></span>';
+    }).join('') || '<span class="pref-vote-none">无模型在这一组</span>';
   }
 
   function ensureVotePop() {
@@ -1663,7 +1830,7 @@ const PrefUI = (() => {
       '<div class="pref-vote-pop-sec">' +
       '<div class="pref-vote-pop-cap abstain"><b>—</b><span class="pref-vote-pop-n"></span><span class="pref-vote-cap-sub">票</span></div>' +
       '<div class="pref-vote-pop-names"></div></div>' +
-      '<div class="pref-vote-pop-legend">👍 风格/整体推荐票 · 👎 主模型差评票 · — 未达阈值/弃权</div>';
+      '<div class="pref-vote-pop-legend">👍 推荐票（整体/风格） · 👎 排斥票（仅主模型） · — 弃权（已标出真实分数）</div>';
     document.body.appendChild(pop);
   }
 
@@ -1706,7 +1873,7 @@ const PrefUI = (() => {
     pop.style.top = '0px';
     pop.style.visibility = 'hidden';
     const w = pop.offsetWidth || 300;
-    const h = pop.offsetHeight || 220;
+    let h = pop.offsetHeight || 220;
     let x = r.left, y = r.bottom + 8;
     if (ev && ev.clientX && (ev.type === 'click' || ev.clientY)) {
       x = ev.clientX - 20;
@@ -1725,6 +1892,10 @@ const PrefUI = (() => {
       }
     });
     if (botLim < padTop + 60) botLim = window.innerHeight - sabBot - pad;
+    pop.style.boxSizing = 'border-box';
+    pop.style.maxHeight = Math.max(150, botLim - padTop - 2) + 'px';
+    pop.style.overflowY = 'auto';
+    h = pop.offsetHeight || h;
     if (y + h <= botLim) {
       // 下方空间充足时保持芯片下方/触点下方，不遮挡所点芯片
     } else if (r.top - h - 8 >= padTop) {
@@ -2141,12 +2312,22 @@ const PrefUI = (() => {
     try {
       const r = await Api.prefAnalyze(bprefDir, bprefInclude);
       if (seq !== bprefSeq) return;
+      if (isDepMissing(r)) {
+        bprefSetStatus('缺少外置依赖包，已跳转「依赖中心」补全', 'err');
+        openDepsMissing(r);
+        return;
+      }
       if (!r || !r.ok) throw new Error((r && r.error) || '无法开始分析');
       bprefJob = r.job;
       bprefJobDir = bprefDir;
       bprefJobInclude = bprefInclude;
       bprefPoll(seq);
     } catch (e) {
+      if (isDepMissing(e)) {
+        if (seq === bprefSeq) bprefSetStatus('缺少外置依赖包，已跳转「依赖中心」补全', 'err');
+        openDepsMissing(e);
+        return;
+      }
       if (seq === bprefSeq) {
         bprefSetStatus('无法开始分析：' + (e.message || e), 'err');
         Utils.toast((e.message || String(e)), 'err');
@@ -2269,6 +2450,7 @@ const PrefUI = (() => {
     if (btn) btn.disabled = true;
     try {
       const r = await Api.prefAnalysisResume({dir: bprefDir, includeSubdirs: bprefJobInclude});
+      if (isDepMissing(r)) { openDepsMissing(r); return; }
       if (!r || !r.ok) throw new Error((r && r.error) || '继续失败');
       const seq = ++bprefSeq;
       bprefStopPoll();
@@ -2276,6 +2458,7 @@ const PrefUI = (() => {
       bprefSetStatus('已从上次停止的位置继续分析…');
       if (bprefJob) bprefPoll(seq); else bprefLoad();
     } catch (e) {
+      if (isDepMissing(e)) { openDepsMissing(e); return; }
       Utils.toast('继续失败：' + (e.message || String(e)), 'err');
       bprefLoad();
     } finally {
@@ -2359,10 +2542,12 @@ const PrefUI = (() => {
       const curPath = (typeof Player !== 'undefined') ? Player.current : '';
       const same = (typeof Player !== 'undefined' && Player.samePath)
         ? Player.samePath(path, curPath) : (!!curPath && path === curPath);
+      const ctxPaths = Array.prototype.map.call(pv.querySelectorAll('[data-pref-result-path]'),
+        r => r.dataset.prefResultPath || r.dataset.path || '').filter(Boolean);
       // 点击封面图标：正在播放则从头重播，其它曲目从 0 起播（与曲库一致）
       if (e.target.closest('.lib-row-ico')) {
         if (same) { try { if (Player.replay) Player.replay(); } catch (_) {} }
-        else { try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, 0); } catch (_) {} }
+        else { try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, 0, {quiet: true, contextPaths: ctxPaths}); } catch (_) {} }
         return;
       }
       // 其余区域与文件管理/曲库一致：按横向点击位置一键 seek（正在播放也支持；行内铺有波形时按波形区域换算）
@@ -2374,7 +2559,7 @@ const PrefUI = (() => {
         try { if (Player.seekRatio) Player.seekRatio(ratio); } catch (_) {}
         return;
       }
-      try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, ratio); } catch (_) {}
+      try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, ratio, {quiet: true, contextPaths: ctxPaths}); } catch (_) {}
       });
     }
     document.addEventListener('ac2:browse-changed', e => {
@@ -2576,10 +2761,12 @@ const PrefUI = (() => {
   async function resumeJobTask(jobId) {
     try {
       const r = await Api.prefAnalysisResume({job: jobId});
+      if (isDepMissing(r)) { openDepsMissing(r); return; }
       if (!r || !r.ok) throw new Error((r && r.error) || '继续失败');
       Utils.toast(r.message || '已从上次停止的位置继续分析');
       loadTaskCenter();
     } catch (e) {
+      if (isDepMissing(e)) { openDepsMissing(e); return; }
       Utils.toast('继续分析任务失败：' + (e.message || String(e)), 'err');
     }
   }
@@ -2842,7 +3029,254 @@ const PrefUI = (() => {
     });
   }
 
+  function styleOnlyTagOf(t, isPending) {
+    if (isPending || !t || !t.styleOnly || t.bucket === 'disliked') return '';
+    const names = Array.isArray(t.styleRecommenders)
+      ? t.styleRecommenders.map(r => r.name).filter(Boolean)
+      : (t.bestSub && t.bestSub.name ? [t.bestSub.name] : []);
+    const tip = names.length ? ('风格推荐 · 来自子模型：' + names.join('、') + '（主模型未强推，子模型认为契合）')
+                             : '风格推荐 · 由风格子模型推荐';
+    return '<span class="pref-style-tag" title="' + esc(tip) + '">风格推荐</span>';
+  }
+
+  /* ---------- 「用子模型挑歌」专属歌单视图 ---------- */
+  const stylePick = {
+    modelId: 0, modelName: '', dir: '', items: [], strictness: 'standard',
+    onlyRec: false, includeSubdirs: true, limit: 200, loading: false, seq: 0,
+    summary: '', error: ''
+  };
+
+  function closeStyleRank() {
+    stylePick.seq++;
+    const ov = document.getElementById('pref-style-overlay');
+    if (ov) ov.classList.add('hidden');
+  }
+
+  function renderStyleToolbar() {
+    const bar = document.getElementById('pref-style-strict-btns');
+    if (bar) {
+      bar.innerHTML = [['loose', '宽松'], ['standard', '标准'], ['strict', '严格']].map(([k, lab]) =>
+        '<button type="button" class="pref-strict-btn' + (stylePick.strictness === k ? ' on' : '') + '" data-style-strict="' + k + '">' + lab + '</button>').join('');
+    }
+    const title = document.getElementById('pref-style-title');
+    if (title) title.textContent = '用「' + (stylePick.modelName || '子模型') + '」风格挑歌';
+  }
+
+  function renderStyleList() {
+    const sum = document.getElementById('pref-style-summary');
+    const list = document.getElementById('pref-style-list');
+    if (!list) return;
+    if (stylePick.loading) {
+      if (sum) sum.textContent = '正在按风格参考集给曲目排序（首次会补算少量未缓存曲目）…';
+      return;
+    }
+    if (sum) sum.textContent = stylePick.error || stylePick.summary || '';
+    if (stylePick.error) {
+      list.innerHTML = '<div class="pref-models-empty">' + esc(stylePick.error) + '</div>';
+      return;
+    }
+    if (!stylePick.items.length) {
+      list.innerHTML = '<div class="pref-models-empty">暂无排序曲目。可先选好文件夹并点「开始挑歌」，或先在喜好分析里分析该目录以缓存全部特征。</div>';
+      return;
+    }
+    list.innerHTML = stylePick.items.map((t, idx) => {
+      const p = plain(t.path || '');
+      const title = t.title || Utils.basename(p);
+      const artist = t.artist || '';
+      const match = Number(t.styleMatch != null ? t.styleMatch : (t.likeScore || 0)).toFixed(1);
+      const isRec = t.bucket === 'liked';
+      const refArr = Array.isArray(t.refTop) ? t.refTop : [];
+      const baseNoExt = s => String(s || '').replace(/\.[a-z0-9]+$/i, '');
+      // 优先展示最接近的「其它」参考曲（避免每一行都说“最像它自己”，对用户没有解释力）
+      const selfBase = baseNoExt(title), selfFile = baseNoExt(Utils.basename(p));
+      const otherRef = refArr.find(r => {
+        const rb = baseNoExt(r && r.title), rf = baseNoExt(Utils.basename(r && r.title || ''));
+        return rb !== selfBase && rb !== selfFile && rf !== selfBase && rf !== selfFile;
+      });
+      const ref0 = otherRef || refArr[0] || null;
+      const sim = ref0 && ref0.sim != null ? Math.round(Number(ref0.sim)) : null;
+      const dirRef = p.indexOf('local:') === 0
+        ? ('local:' + (p.slice(6).replace(/\/[^/]*$/, '') || '/'))
+        : '';
+      const folderCover = dirRef ? Api.folderCoverUrl(dirRef) : '';
+      return '<div class="lib-row pref-result-row pv-bucket-' + (isRec ? 'liked' : 'uncertain') + '" data-style-idx="' + idx + '" data-path="' + esc(p) + '">' +
+        '<span class="lib-row-ico thumb"><span class="lib-ico-fb">♪</span>' +
+        '<img class="lib-thumb" data-thumb="' + esc(Api.thumbUrl(p, 96)) + '"' +
+        (folderCover ? ' data-fbcover="' + esc(folderCover) + '"' : '') + ' alt="" loading="lazy" onerror="ThumbMgr.onCoverError(this)"></span>' +
+        '<span class="lib-row-main">' +
+          '<span class="lib-row-title">' + (idx + 1) + '. ' + esc(title) + (isRec ? '<span class="pref-style-rec-tag">风格推荐</span>' : '') + '</span>' +
+          (artist ? '<span class="lib-row-meta"><span class="lib-row-artist">' + esc(artist) + '</span></span>' : '') +
+          '<div class="pref-style-ref-line">' + (ref0 ? ((otherRef ? '最接近参考曲《' : '参考曲：') + esc(ref0.title || '') + (otherRef ? '》' : '') + (sim != null ? (' · 相似 ' + sim + '%') : '')) : '按风格参考集排序') + '</div>' +
+        '</span>' +
+        '<span class="pref-row-side"><span class="pref-style-score">' + match + '%</span>' +
+        '<span class="pref-row-rate"><button type="button" class="small pref-row-like" data-rate-path="' + esc(p) + '" title="给这首歌打星">★</button>' +
+        '<button type="button" class="small pref-row-dislike" data-rate-path="' + esc(p) + '" title="标记不喜欢">×</button></span></span>' +
+        '</div>';
+    }).join('');
+    // 使用全局 ThumbMgr 懒加载封面（自带目录封面兜底）
+    try { ThumbMgr.attach(list, 96); } catch (_) {}
+  }
+
+  async function loadStyleRank() {
+    if (!stylePick.modelId) return;
+    const inp = document.getElementById('pref-style-dir');
+    stylePick.dir = inp ? plain(inp.value || '') : stylePick.dir;
+    if (!stylePick.dir) {
+      stylePick.error = '请先填写或选择要挑歌的文件夹路径';
+      stylePick.items = [];
+      renderStyleList();
+      return;
+    }
+    const seq = ++stylePick.seq;
+    stylePick.loading = true;
+    stylePick.error = '';
+    renderStyleList();
+    try {
+      const r = await Api.prefStyleRank({
+        modelId: stylePick.modelId, dir: stylePick.dir,
+        limit: stylePick.limit, includeSubdirs: stylePick.includeSubdirs,
+        onlyRecommended: stylePick.onlyRec
+      });
+      if (seq !== stylePick.seq) return;
+      stylePick.loading = false;
+      if (r && r.code === 'DEPENDENCY_MISSING') { openDepsMissing(r); return; }
+      if (!r || !r.ok) throw new Error((r && r.error) || '挑歌失败');
+      stylePick.items = Array.isArray(r.items) ? r.items : [];
+      stylePick.strictness = r.strictness || stylePick.strictness;
+      stylePick.summary = '目录共 ' + (r.total || 0) + ' 首 · 已参与排序 ' + (r.scored || 0) + ' 首 · 命中推荐 ' + (r.recommendedCount || 0) + ' 首' +
+        (r.hint ? ('　' + r.hint) : '');
+      renderStyleToolbar();
+      renderStyleList();
+    } catch (e) {
+      if (seq !== stylePick.seq) return;
+      stylePick.loading = false;
+      if (isDepMissing(e)) { openDepsMissing(e); return; }
+      stylePick.error = (e && e.message) || String(e);
+      stylePick.items = [];
+      renderStyleList();
+    }
+  }
+
+  function ensureStyleOverlay() {
+    if (document.getElementById('pref-style-overlay')) return;
+    ensurePrefV5Style();
+    const ov = document.createElement('div');
+    ov.className = 'pref-overlay hidden';
+    ov.id = 'pref-style-overlay';
+    ov.setAttribute('role', 'dialog');
+    ov.setAttribute('aria-modal', 'true');
+    ov.innerHTML =
+      '<div class="pref-sheet pref-model-sheet">' +
+        '<div class="pref-sheet-head"><b id="pref-style-title">用子模型风格挑歌</b>' +
+        '<button type="button" class="small" id="pref-style-close" title="关闭">✕</button></div>' +
+        '<div class="pref-model-body">' +
+          '<div class="pref-style-dir-row">' +
+            '<input type="text" id="pref-style-dir" placeholder="输入要挑歌的本地文件夹路径">' +
+            '<button type="button" class="small primary" id="pref-style-load">开始挑歌</button>' +
+          '</div>' +
+          '<div class="pref-style-toolbar">' +
+            '<button type="button" class="small" id="pref-style-use-cur" title="填入文件浏览当前所在文件夹">用当前浏览目录</button>' +
+            '<span class="pref-strict-label">松紧：</span><span id="pref-style-strict-btns" style="display:inline-flex;gap:5px"></span>' +
+          '</div>' +
+          '<div class="pref-style-toolbar">' +
+            '<label style="font-size:12px;color:#cbd5e1"><input type="checkbox" id="pref-style-only-rec"> 只看风格推荐</label>' +
+            '<label style="font-size:12px;color:#cbd5e1;margin-left:8px"><input type="checkbox" id="pref-style-inc-sub" checked> 包含子文件夹</label>' +
+            '<select id="pref-style-limit" class="small" style="margin-left:auto">' +
+              '<option value="100">最多 100 首</option><option value="200" selected>最多 200 首</option><option value="500">最多 500 首</option>' +
+            '</select>' +
+          '</div>' +
+          '<div class="pref-style-ref-line" id="pref-style-summary">点「开始挑歌」按风格契合度排序；点任意曲目即从该首开始顺序播放整个结果列表。</div>' +
+          '<div id="pref-style-list" class="pref-result-list"></div>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(ov);
+
+    ov.addEventListener('click', e => {
+      const t = e.target;
+      if (t === ov) { closeStyleRank(); return; }
+      if (t.closest && t.closest('#pref-style-close')) { closeStyleRank(); return; }
+      if (t.closest && t.closest('#pref-style-load')) { loadStyleRank(); return; }
+      if (t.closest && t.closest('#pref-style-use-cur')) {
+        let cur = '';
+        try { cur = plain((typeof App !== 'undefined' && App.path) ? App.path : ''); } catch (_) {}
+        if (!cur) { Utils.toast('当前还没有可取的浏览目录', 'warn'); return; }
+        const inp = document.getElementById('pref-style-dir');
+        if (inp) inp.value = cur;
+        loadStyleRank();
+        return;
+      }
+      const sb = t.closest ? t.closest('[data-style-strict]') : null;
+      if (sb) {
+        applyModelStrictness(stylePick.modelId, sb.getAttribute('data-style-strict'));
+        return;
+      }
+      // 评价按钮冒泡给 bindVotePop 的全局处理（不打断当前行点击播放逻辑）
+      if (t.closest && t.closest('.pref-row-rate')) return;
+      const row = t.closest ? t.closest('#pref-style-list [data-style-idx]') : null;
+      if (row) {
+        const idx = Number(row.getAttribute('data-style-idx') || 0);
+        const items = stylePick.items || [];
+        const chosen = items[idx];
+        if (!chosen) return;
+        const ctxPaths = items.map(x => plain(x.path || '')).filter(Boolean);
+        const p = plain(chosen.path || '');
+        try { if (typeof App !== 'undefined' && App.setSessionQueue) App.setSessionQueue(ctxPaths); } catch (_) {}
+        if (typeof PlayMgr !== 'undefined' && PlayMgr.play) {
+          PlayMgr.play(p, 0, {quiet: true, contextPaths: ctxPaths});
+        } else if (typeof Player !== 'undefined' && Player.open) {
+          Player.open(p, 0, {quiet: true, contextPaths: ctxPaths});
+        }
+      }
+    });
+    ov.addEventListener('change', e => {
+      const id = e.target && e.target.id;
+      if (id === 'pref-style-only-rec') { stylePick.onlyRec = !!e.target.checked; loadStyleRank(); }
+      else if (id === 'pref-style-inc-sub') { stylePick.includeSubdirs = !!e.target.checked; if (stylePick.dir) loadStyleRank(); }
+      else if (id === 'pref-style-limit') { stylePick.limit = Number(e.target.value) || 200; if (stylePick.dir) loadStyleRank(); }
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      if (!ov.classList.contains('hidden')) { e.preventDefault(); closeStyleRank(); }
+    }, true);
+  }
+
+  function openStyleRank(modelId, presetDir) {
+    ensureStyleOverlay();
+    const m = findModelById(Number(modelId));
+    if (!m || m.kind === 'main') { Utils.toast('「风格挑歌」请选择一个风格子模型', 'warn'); return; }
+    if (m.needsUpgrade || !m.hasWeights) {
+      Utils.toast('该子模型需先完成新版模型训练后才能挑歌', 'warn');
+      return;
+    }
+    closeVotePop();
+    stylePick.modelId = Number(modelId);
+    stylePick.modelName = m.name || modelDisplayName(m) || ('子模型#' + modelId);
+    stylePick.strictness = m.strictness || 'standard';
+    stylePick.items = [];
+    stylePick.error = '';
+    stylePick.summary = '';
+    let dir = plain(presetDir || '');
+    if (!dir) {
+      try {
+        if (bprefActive && bprefDir) dir = plain(bprefDir);
+        else if (typeof App !== 'undefined' && App.path) dir = plain(App.path);
+      } catch (_) {}
+    }
+    stylePick.dir = dir;
+    const inp = document.getElementById('pref-style-dir');
+    if (inp) inp.value = dir;
+    const ov = document.getElementById('pref-style-overlay');
+    ov.classList.remove('hidden');
+    renderStyleToolbar();
+    renderStyleList();
+    if (dir) loadStyleRank();
+  }
+
   function init() {
+    ensurePrefV5Style();
+    bindPrefDepsBar();
+    ensureStyleOverlay();
+    refreshPrefDepsBar(true);
     bindPlayer();
     bindRatingOverlay();
     bindBatchOverlay();
@@ -2861,10 +3295,10 @@ const PrefUI = (() => {
   }
 
   return {
-    init, refresh, applyState, openBatch, openRateSheet, openFolderAnalysis,
+    init, refresh, refreshModels, applyState, openBatch, openRateSheet, openFolderAnalysis,
     closeAnalysis, initAnalysisWindow, analysisFloat: () => fwAnalysis,
     toggleBrowsePrefView, enterBrowsePref: bprefEnter, exitBrowsePref: bprefExit,
-    addFolderToOfflineQueue, refreshBrowsePref: bprefLoad,
+    addFolderToOfflineQueue, refreshBrowsePref: bprefLoad, openStyleRank,
     browsePrefActive: () => bprefActive, browsePrefDir: () => bprefDir,
     badgeHtml, paintBadges, labelOf, loadSemanticDebug, refreshDirBadges, refreshFileBadges,
     get state() { return state; }

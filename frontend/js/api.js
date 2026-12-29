@@ -8,9 +8,20 @@ const Api = (() => {
     if (!r.ok) {
       let text = '';
       try { text = await r.text(); } catch (_) {}
-      let msg = text;
-      try { const j = JSON.parse(text); msg = j.error || j.detail || j.message || text; } catch (_) {}
-      throw new Error(I18n.tr((msg || ('HTTP ' + r.status)).slice(0, 300)));
+      let msg = text, code = '', missingDeps = [], parsed = null;
+      try {
+        const j = JSON.parse(text);
+        parsed = j;
+        msg = j.error || j.detail || j.message || text;
+        code = j.code || '';
+        missingDeps = Array.isArray(j.missingDeps) ? j.missingDeps : [];
+      } catch (_) {}
+      const err = new Error(I18n.tr((msg || ('HTTP ' + r.status)).slice(0, 300)));
+      err.code = code;
+      err.missingDeps = missingDeps;
+      err.data = parsed;
+      err.status = r.status;
+      throw err;
     }
     try { return await r.json(); }
     catch (e) { throw new Error(I18n.tr('响应解析失败')); }
@@ -149,6 +160,14 @@ const Api = (() => {
       const timer = setTimeout(() => ctrl.abort(), 6000);
       return jfetch('/api/app_update' + (force ? '?force=1' : ''), {signal: ctrl.signal})
         .finally(() => clearTimeout(timer));
-    }
+    },
+    prefModelStrictness: (id, strictness) => jpost('/api/preference/models/' + enc(id) + '/strictness', {strictness: String(strictness || '')}),
+    prefStyleRank: payload => jpost('/api/preference/style_rank', payload || {}),
+    depsStatus: refresh => jfetch('/api/deps/status' + (refresh ? '?refresh=1' : '')),
+    depsRefreshManifest: () => jpost('/api/deps/refresh_manifest', {}),
+    depsInstall: id => jpost('/api/deps/install', {id: String(id || '')}),
+    depsInstallMissing: () => jpost('/api/deps/install_missing', {}),
+    depsUninstall: id => jpost('/api/deps/uninstall', {id: String(id || '')}),
+    depsVerify: id => jpost('/api/deps/verify', id ? {id: String(id)} : {})
   };
 })();

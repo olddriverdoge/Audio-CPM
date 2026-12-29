@@ -36,20 +36,21 @@ from .config import DATA_DIR, DEFAULT_ROOT, MEDIA_EXTS, PUBLIC_PREFIXES
 from .storage import local_uri, parse_ref
 from . import ffbin
 from . import semantic as semantic_lib
+from . import deps as deps_lib
+from . import audiodecode
+from . import pref_models
 
 PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
-# 声学 embedding 编码器版本：v3 已在用户设备上缓存，v4 复用而不强制重算声学向量。
-ENCODER_VERSION = "local-music-v3"
-# 偏好模型特征/网络版本：v4 = 声学 v3 + YAMNet 概念瓶颈。旧 v3 模型不兼容，
-# 但仅作废偏好模型与文件夹分析缓存，不删除 acoustic embeddings / 评价 / 封存记录。
-MODEL_VERSION = "local-music-v4.2-yamnet"
+# v5：16kHz 声学编码（保留 >4kHz 音色）+ YAMNet 1024 维神经音色嵌入 + 锐化标签分布。
+ENCODER_VERSION = pref_models.ACOUSTIC_ENCODER_VERSION
+MODEL_VERSION = pref_models.MAIN_MODEL_VERSION
 # 理解报告文本口径版本：口径升级后旧模型首次读取会按新口径重算报告文字（不重训模型）
-SUMMARY_REPORT_VERSION = 2
+SUMMARY_REPORT_VERSION = 3
 EMB_DIM_MAX = 128
-EMB_DIM = EMB_DIM_MAX          # 固定存储向量上限；训练时可按样本量自适应截取
-HIDDEN_DIM = 16                # 最小隐藏层宽度；实际宽度随样本量自适应
+EMB_DIM = EMB_DIM_MAX          # 存储向量长度（128 维真实声学特征）
+HIDDEN_DIM = pref_models.MAIN_HIDDEN   # 24
 HIDDEN_DIM_MAX = 64
-ENCODER_IN_DIM = 75
+ENCODER_IN_DIM = 128
 # 全曲高密度间隔抽样：<=180s 尽量铺满全曲，最长不超过约 96s 音频预算；
 # 更长的曲目仍按 24 段均匀覆盖全曲，既看到主歌/副歌内核，也控制纯 Python 计算量。
 SAMPLE_BUDGET_SEC = 96.0
@@ -195,6 +196,14 @@ def _init_db() -> None:
             ):
                 if col not in cols:
                     c.execute("ALTER TABLE models ADD COLUMN %s %s" % (col, ddl))
+            # v5 迁移：
+            # 1) semantic_embeddings 增 emb BLOB 列存 YAMNet 1024 维神经嵌入（float32 数组）；
+            # 2) models.encoder 全部归并到当前 MODEL_VERSION——确保用户原有主/子模型升级后仍完整出现在
+            #    「我的模型」列表里（旧权重用 modelArch/algo 区分并后台自动无损重训升级，绝不因版本字符串过滤而“丢模型”）。
+            scols = {r["name"] for r in c.execute("PRAGMA table_info(semantic_embeddings)").fetchall()}
+            if "emb" not in scols:
+                c.execute("ALTER TABLE semantic_embeddings ADD COLUMN emb BLOB")
+            c.execute("UPDATE models SET encoder=? WHERE encoder<>?", (MODEL_VERSION, MODEL_VERSION))
     except Exception as e:
         _log("init db failed: %s" % e)
 
@@ -726,8 +735,9 @@ _MEL_FB_CACHE: Optional[List[List[float]]] = None
 
 def _mel_fb(n_mels: int = 24, n_fft: int = 512, sr: int = 8000) -> List[List[float]]:
     global _MEL_FB_CACHE
-    if _MEL_FB_CACHE is not None and len(_MEL_FB_CACHE) == n_mels:
-        return _MEL_FB_CACHE
+    key = (n_mels, n_fft, sr)
+    if isinstance(_MEL_FB_CACHE, dict) and key in _MEL_FB_CACHE:
+        return _MEL_FB_CACHE[key]
     def hz2mel(f):
         return 2595.0 * math.log10(1.0 + f / 700.0)
     def mel2hz(m):
@@ -747,7 +757,9 @@ def _mel_fb(n_mels: int = 24, n_fft: int = 512, sr: int = 8000) -> List[List[flo
             else:
                 f[k] = (right - k) / float(max(1, right - center))
         fb.append(f)
-    _MEL_FB_CACHE = fb
+    if not isinstance(_MEL_FB_CACHE, dict):
+        _MEL_FB_CACHE = {}
+    _MEL_FB_CACHE[key] = fb
     return fb
 
 
@@ -818,267 +830,398 @@ def _fallback_embedding(path: str) -> Optional[Tuple[List[float], Dict[str, Any]
         "energy_std": 0.0, "brightness_std": 0.0, "flux_std": 0.0,
         "flatness_std": 0.0, "zcr_std": 0.0, "chroma_entropy": 1.0,
         "chroma_peak": 1.0 / 12.0, "onset_std": 0.0,
-        "mfcc": [0.0] * 13, "mel": [0.5] * 24, "chroma": [1.0 / 12.0] * 12,
-        "decode_mode": "peaks",
+        "mfcc": [0.0] * 13, "mel": [0.5] * 24, "mel_mean": [0.5] * 24,
+        "mel_std": [0.0] * 24, "chroma": [1.0 / 12.0] * 12,
+        "octave": [1.0 / 9.0] * 9, "decode_mode": "peaks", "sampleRate": 16000,
     }
-    return _encode_vector(_features_to_input(profile)), profile
+    return _features_to_input(profile), profile
 
 
 def _features_to_input(p: Dict[str, Any]) -> List[float]:
+    """128 维真实声学特征向量（零随机投影）：MFCC(13) + mel(24) + mel_std(24) +
+    chroma(12) + 18 标量 + 8 时序波动 + 9 倍频程能量比 + 20 动态补充 = 128。"""
     def pad_list(key, n, default=0.0):
         arr = list(p.get(key) or [])
         arr = [float(x) for x in arr[:n]]
         while len(arr) < n:
             arr.append(default)
         return arr
-    scalars = [
-        float(p.get("energy", 0)), float(p.get("brightness", 0)),
-        float(p.get("bass", 0)), float(p.get("mids", 0)), float(p.get("highs", 0)),
-        float(p.get("dynamics", 0)), float(p.get("rhythm", 0)), float(p.get("flux", 0)),
-        float(p.get("zcr", 0)), float(p.get("flatness", 0.5)),
-        float(p.get("harmonicity", 0.5)), float(p.get("percussive", 0)),
-        float(p.get("speech_mod", 0)), float(p.get("tempo_norm", 0.35)),
-        float(p.get("beat", 0)), float(p.get("key_strength", 0)),
-        float(p.get("mode_major", 0.5)), float(p.get("contrast", 0.5)),
-    ]
-    temporal = [
-        float(p.get("energy_std", 0)), float(p.get("brightness_std", 0)),
-        float(p.get("flux_std", 0)), float(p.get("flatness_std", 0)),
-        float(p.get("zcr_std", 0)), float(p.get("chroma_entropy", 1.0)),
-        float(p.get("chroma_peak", 1.0 / 12.0)), float(p.get("onset_std", 0)),
-    ]
-    vec = (pad_list("mfcc", 13, 0.0) + pad_list("mel", 24, 0.5) +
-           pad_list("chroma", 12, 1.0 / 12.0) + scalars + temporal)
-    # 固定长度 75，保证 encoder 版本内向量空间一致。
-    while len(vec) < ENCODER_IN_DIM:
+
+    def b01(v):
+        return max(0.0, min(1.0, float(v or 0.0))) * 2.0 - 1.0
+
+    mfcc = [max(-1.0, min(1.0, float(x))) for x in pad_list("mfcc", 13, 0.0)]
+    mel = [b01(x) for x in pad_list("mel", 24, 0.5)]
+    mel_std = [b01(min(1.0, float(x) * 3.0)) for x in pad_list("mel_std", 24, 0.0)]
+    chroma = [max(-1.0, min(1.0, float(x) * 12.0 - 1.0)) for x in pad_list("chroma", 12, 1.0 / 12.0)]
+    scalars = [b01(p.get(k, 0.0)) for k in (
+        "energy", "brightness", "bass", "mids", "highs", "dynamics", "rhythm", "flux",
+        "zcr", "flatness", "harmonicity", "percussive", "speech_mod", "tempo_norm",
+        "beat", "key_strength", "mode_major", "contrast",
+    )]
+    temporal = [b01(p.get(k, 0.0)) for k in (
+        "energy_std", "brightness_std", "flux_std", "flatness_std",
+        "zcr_std", "chroma_entropy", "chroma_peak", "onset_std",
+    )]
+    octave = [max(-1.0, min(1.0, float(x) * 6.0 - 1.0)) for x in pad_list("octave", 9, 1.0 / 9.0)]
+    extra = [b01(p.get(k, 0.0)) for k in (
+        "dyn_flux_p90", "dyn_cent_p10", "dyn_cent_p90", "dyn_rms_p95",
+        "dyn_cent_std_hi", "dyn_onset_spread", "dyn_active_ratio", "dyn_tonal_ratio",
+        "dyn_bass_std", "dyn_high_std",
+    )] + [b01(min(1.0, float(x) * 3.0)) for x in pad_list("mel_std", 24, 0.0)[:10]]
+    vec = mfcc + mel + mel_std + chroma + scalars + temporal + octave + extra
+    vec = vec[:128]
+    while len(vec) < 128:
         vec.append(0.0)
-    return vec[:ENCODER_IN_DIM]
-
-
-_ENC_W: Optional[List[List[float]]] = None
-
-
-def _enc_weights() -> List[List[float]]:
-    global _ENC_W
-    if _ENC_W is None:
-        rng = random.Random(20261228)
-        _ENC_W = [[rng.uniform(-0.12, 0.12) for _ in range(ENCODER_IN_DIM)] for _ in range(EMB_DIM_MAX)]
-    return _ENC_W
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
 
 
 def _encode_vector(x: List[float]) -> List[float]:
-    out = []
-    for wi in _enc_weights():
-        s = 0.0
-        for a, b in zip(wi, x):
-            s += a * b
-        out.append(math.tanh(s))
-    norm = math.sqrt(sum(v * v for v in out)) or 1.0
-    return [v / norm for v in out]
+    norm = math.sqrt(sum(float(v) * float(v) for v in x)) or 1.0
+    out = [float(v) / norm for v in x[:EMB_DIM_MAX]]
+    while len(out) < EMB_DIM_MAX:
+        out.append(0.0)
+    return out
+
+
+_MEL_FB_SPARSE_CACHE: Dict[Tuple[int, int, int], List[List[Tuple[int, float]]]] = {}
+_FFT_PLAN_CACHE: Dict[int, Tuple[List[int], List[List[Tuple[int, int, float, float]]]]] = {}
+
+
+def _mel_fb_sparse(n_mels: int, n_fft: int, sr: int) -> List[List[Tuple[int, float]]]:
+    key = (n_mels, n_fft, sr)
+    if key not in _MEL_FB_SPARSE_CACHE:
+        fb = _mel_fb(n_mels, n_fft, sr)
+        _MEL_FB_SPARSE_CACHE[key] = [
+            [(k, w) for k, w in enumerate(filt) if w > 1e-6] for filt in fb
+        ]
+    return _MEL_FB_SPARSE_CACHE[key]
+
+
+def _fft_plan(n_fft: int):
+    """预计算位逆序索引与各蝶形级 (i, k, cos, sin)，消除每帧重复三角函数计算。"""
+    if n_fft in _FFT_PLAN_CACHE:
+        return _FFT_PLAN_CACHE[n_fft]
+    bits = int(math.log2(n_fft))
+    bitrev = [0] * n_fft
+    for i in range(n_fft):
+        x, r = i, 0
+        for _ in range(bits):
+            r = (r << 1) | (x & 1)
+            x >>= 1
+        bitrev[i] = r
+    stages = []
+    length = 2
+    while length <= n_fft:
+        half = length >> 1
+        step = n_fft // length
+        tw = []
+        for j in range(half):
+            ang = -2.0 * math.pi * j / length
+            tw.append((math.cos(ang), math.sin(ang)))
+        blk = []
+        for i in range(0, n_fft, length):
+            for j in range(half):
+                wr, wi = tw[j]
+                blk.append((i + j, i + j + half, wr, wi))
+        stages.append(blk)
+        length <<= 1
+    _FFT_PLAN_CACHE[n_fft] = (bitrev, stages)
+    return bitrev, stages
+
+
+def _fft_fast(seg_f: List[float], n_fft: int) -> Tuple[List[float], List[float]]:
+    bitrev, stages = _fft_plan(n_fft)
+    re = [seg_f[bitrev[i]] if bitrev[i] < len(seg_f) else 0.0 for i in range(n_fft)]
+    im = [0.0] * n_fft
+    for blk in stages:
+        for a, b, wr, wi in blk:
+            xr, xi = re[b], im[b]
+            tr = xr * wr - xi * wi
+            ti = xr * wi + xi * wr
+            ur, ui = re[a], im[a]
+            re[a] = ur + tr
+            im[a] = ui + ti
+            re[b] = ur - tr
+            im[b] = ui - ti
+    half = n_fft // 2
+    power = [0.0] * (half + 1)
+    mag = [0.0] * (half + 1)
+    for k in range(half + 1):
+        pw = re[k] * re[k] + im[k] * im[k]
+        power[k] = pw
+        mag[k] = math.sqrt(pw)
+    return power, mag
 
 
 def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
-    pcm, mode = _decode_pcm(path)
-    if not pcm:
+    """16kHz 多窗口独立声学特征提取：每个窗口内部独立做 FFT/MFCC/节拍/调性，再聚合，
+    绝不把离散抽样窗口首尾硬拼成连续音频（消除跨窗接缝产生的假瞬态与假节拍）。"""
+    sr = 16000
+    try:
+        wins, _winfo, mode = audiodecode.decode_sample_windows(
+            path, sample_rate=sr, sample_secs=4.0, max_windows=14, dense_max_sec=48.0)
+    except Exception as e:
+        wins, mode = [], "decode_error:%s" % str(e)[:40]
+    valid_wins = [w for w in wins if len(w) >= 2048]
+    if not valid_wins:
         fb = _fallback_embedding(path)
         if fb is not None:
             return fb
-        raise RuntimeError("无法读取音频内容")
-    sr = 8000.0
-    frame = 512
-    hop = 512
+        raise RuntimeError("音频时长过短或解码失败（非 WAV 格式请确认 FFmpeg 解码依赖可用）")
+
+    frame = 1024          # 64ms @16kHz：兼顾频率分辨率与瞬态定位
+    hop = 512             # 32ms hop（31.25 帧/秒）
     w = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / (frame - 1)) for i in range(frame)]
-    mel_fb = _mel_fb(24, frame, 8000)
-    rms_list: List[float] = []
-    centroid_list: List[float] = []
-    zcr_list: List[float] = []
-    flux_list: List[float] = []
-    flat_list: List[float] = []
-    contrast_list: List[float] = []
-    onset_env: List[float] = []
-    mel_acc = [0.0] * 24
-    chroma_acc = [0.0] * 12
+    mel_sp = _mel_fb_sparse(24, frame, sr)
+    nbins = frame // 2 + 1
+    inv_bin_hz = sr / float(frame)
+    # 频率区间桶索引（16kHz 采样奈奎斯特为 8kHz，9 段覆盖 40Hz–8kHz）
+    oct_edges = (40, 80, 160, 320, 640, 1280, 2400, 3600, 5200, 8000)
+    oct_bins: List[List[int]] = []
+    for oi in range(9):
+        lo_b = min(nbins - 1, max(1, int(math.ceil(oct_edges[oi] / inv_bin_hz))))
+        hi_b = min(nbins - 1, max(lo_b, int(oct_edges[oi + 1] / inv_bin_hz)))
+        oct_bins.append(list(range(lo_b, hi_b + 1)))
+    pitch_bins = [k for k in range(1, nbins)
+                  if 55.0 <= k * inv_bin_hz <= 4200.0]
+    pitch_midi = [int(round(69.0 + 12.0 * math.log2((k * inv_bin_hz) / 440.0))) % 12
+                  for k in pitch_bins]
+
+    win_summaries = []   # 每窗口汇总标量
+    agg_rms, agg_cent, agg_flux, agg_flat, agg_zcr, agg_onset = ([] for _ in range(6))
+    agg_contrast = []
+    mel_rows_all: List[List[float]] = []
+    chroma_acc_all = [0.0] * 12
+    oct_acc_all = [0.0] * 9
     band_low = band_mid = band_high = 0.0
-    prev_mag = [0.0] * (frame // 2 + 1)
-    prev_energy = 0.0
-    onsets = 0
-    frames = 0
-    inv_bin_hz = sr / frame
-    for start in range(0, max(0, len(pcm) - frame), hop):
-        seg = pcm[start:start + frame]
-        if len(seg) < frame:
-            break
-        re = [0.0] * frame
-        im = [0.0] * frame
-        e = 0.0
-        zc = 0
-        prev_s = seg[0]
-        for i, sv in enumerate(seg):
-            v = sv / 32768.0
-            re[i] = v * w[i]
-            e += v * v
-            if (sv >= 0) != (prev_s >= 0):
-                zc += 1
-            prev_s = sv
-        rms = math.sqrt(e / frame)
-        if frames and rms > prev_energy * 1.25 + 0.006:
-            onsets += 1
-        prev_energy = rms
-        _fft(re, im)
-        power = [0.0] * (frame // 2 + 1)
-        mag = [0.0] * (frame // 2 + 1)
-        for k in range(frame // 2 + 1):
-            pw = re[k] * re[k] + im[k] * im[k]
-            power[k] = pw
-            mag[k] = math.sqrt(pw)
-        sum_mag = sum(mag[1:]) + 1e-9
-        centroid = sum(k * mag[k] for k in range(1, frame // 2 + 1)) / sum_mag * inv_bin_hz
-        flux_pos = 0.0
-        flux_all = 0.0
-        for k in range(1, frame // 2 + 1):
-            d = mag[k] - prev_mag[k]
-            flux_all += abs(d)
-            if d > 0:
-                flux_pos += d
-            freq = k * inv_bin_hz
-            if 55.0 <= freq <= 3000.0:
-                midi = 69.0 + 12.0 * math.log2(freq / 440.0)
+
+    for samples in valid_wins:
+        n_s = len(samples)
+        rms_w, cent_w, flux_w, flat_w, zcr_w, onset_w, contrast_w = ([] for _ in range(7))
+        mel_acc = [0.0] * 24
+        chroma_acc = [0.0] * 12
+        oct_acc = [0.0] * 9
+        prev_mag = [0.0] * nbins
+        prev_energy = 0.0
+        onsets = 0
+        frames = 0
+        win_low = win_mid = win_high = 0.0
+        step_total = 0
+        for start in range(0, max(0, n_s - frame + 1), hop):
+            seg = samples[start:start + frame]
+            re_f = [seg[i] * (1.0 / 32768.0) * w[i] for i in range(frame)]
+            e = 0.0
+            zc = 0
+            prev_s = seg[0]
+            for i in range(frame):
+                v = seg[i]
+                e += (v * v)
+                if (v >= 0) != (prev_s >= 0):
+                    zc += 1
+                prev_s = v
+            rms = math.sqrt(e / frame) / 32768.0
+            if frames and rms > prev_energy * 1.25 + 0.006:
+                onsets += 1
+            prev_energy = rms
+            power, mag = _fft_fast(re_f, frame)
+            sum_mag = sum(mag[1:]) + 1e-9
+            centroid = sum(k * mag[k] for k in range(1, nbins)) / sum_mag * inv_bin_hz
+            flux_pos = 0.0
+            flux_all = 0.0
+            for k in range(1, nbins):
+                d = mag[k] - prev_mag[k]
+                flux_all += abs(d)
+                if d > 0:
+                    flux_pos += d
+            for k in pitch_bins:
+                midi = 69.0 + 12.0 * math.log2((k * inv_bin_hz) / 440.0)
                 chroma_acc[int(round(midi)) % 12] += power[k]
-            if freq < 200.0:
-                band_low += power[k]
-            elif freq < 2500.0:
-                band_mid += power[k]
-            else:
-                band_high += power[k]
-        prev_mag = mag
-        # 24 维对数梅尔频带能量
-        for mi, filt in enumerate(mel_fb):
-            me = 0.0
-            for k in range(1, frame // 2 + 1):
-                if filt[k]:
-                    me += power[k] * filt[k]
-            mel_acc[mi] += math.log(me + 1e-10)
-        # 谱平坦度 / 音调集中度
-        p_slice = power[1:]
-        am = sum(p_slice) / max(1, len(p_slice))
-        gm = math.exp(sum(math.log(x + 1e-12) for x in p_slice) / max(1, len(p_slice)))
-        flat = gm / (am + 1e-12)
-        top = sum(sorted(p_slice, reverse=True)[:8])
-        contrast = top / (sum(p_slice) + 1e-12)
-        rms_list.append(rms)
-        centroid_list.append(centroid)
-        zcr_list.append(zc / frame)
-        flux_list.append(flux_all / sum_mag)
-        flat_list.append(flat)
-        contrast_list.append(contrast)
-        onset_env.append(flux_pos / sum_mag)
-        if frames:
-            pass
-        frames += 1
-    if frames == 0:
+            for oi in range(9):
+                oct_acc[oi] += sum(power[k] for k in oct_bins[oi])
+            win_low += sum(power[1:max(2, int(200.0 / inv_bin_hz))])
+            win_mid += sum(power[max(2, int(200.0 / inv_bin_hz)):max(3, int(2500.0 / inv_bin_hz))])
+            win_high += sum(power[max(3, int(2500.0 / inv_bin_hz)):nbins])
+            mrow = []
+            for mi, filt in enumerate(mel_sp):
+                me = 0.0
+                for k, fw in filt:
+                    me += power[k] * fw
+                lv = math.log(me + 1e-10)
+                mrow.append(lv)
+                mel_acc[mi] += lv
+            mel_rows_all.append(mrow)
+            p_slice = power[1:]
+            am = sum(p_slice) / max(1, len(p_slice))
+            gm = math.exp(sum(math.log(x + 1e-12) for x in p_slice) / max(1, len(p_slice)))
+            flat = min(1.0, (gm / (am + 1e-12)) * 4.0)
+            top8 = sorted(p_slice, reverse=True)[:8]
+            contrast = sum(top8) / (sum(p_slice) + 1e-12)
+            rms_w.append(rms)
+            cent_w.append(centroid)
+            zcr_w.append(zc / float(frame))
+            flux_w.append(flux_all / sum_mag)
+            flat_w.append(flat)
+            contrast_w.append(contrast)
+            onset_w.append(flux_pos / sum_mag)
+            frames += 1
+            prev_mag = mag
+        if frames == 0:
+            continue
+        # 窗口内节拍估计（独立自相关，不跨窗口拼接 onset 包络）
+        tempo_w, beat_w = 0.0, 0.0
+        if len(onset_w) >= 24:
+            mu = sum(onset_w) / len(onset_w)
+            oe = [max(0.0, v - mu) for v in onset_w]
+            norm0 = sum(v * v for v in oe) + 1e-12
+            best_corr, best_lag = 0.0, 0
+            for lag in range(10, 38):   # 31.25fps 下 lag 10..38 ≈ 50–187 BPM
+                if lag >= len(oe) - 4:
+                    break
+                corr = sum(oe[i] * oe[i + lag] for i in range(len(oe) - lag)) / norm0
+                if corr > best_corr:
+                    best_corr, best_lag = corr, lag
+            beat_w = max(0.0, min(1.0, best_corr))
+            if best_lag:
+                tempo_w = 60.0 * (sr / float(hop)) / best_lag
+        # 窗口内 3-8Hz 语音/说唱包络调制
+        speech_w = 0.0
+        if len(rms_w) >= 16:
+            mu = sum(rms_w) / len(rms_w)
+            env = [v - mu for v in rms_w]
+            env_rms = math.sqrt(sum(v * v for v in env) / len(env))
+            cvv = env_rms / (abs(mu) + 1e-9)
+            if cvv >= 0.045:
+                total_pow = sum(v * v for v in env) * len(env) / 2.0 + 1e-12
+                mod_pow = 0.0
+                fr_env = sr / float(hop)
+                for fq in (2.0, 3.0, 4.0, 5.0, 6.0, 8.0):
+                    rs = sum(env[i] * math.cos(2.0 * math.pi * fq * i / fr_env) for i in range(len(env)))
+                    is_ = sum(env[i] * math.sin(2.0 * math.pi * fq * i / fr_env) for i in range(len(env)))
+                    mod_pow += rs * rs + is_ * is_
+                speech_w = max(0.0, min(1.0, mod_pow / total_pow * 1.6 * min(1.0, cvv * 4.0)))
+        mean_mels_w = [x / frames for x in mel_acc]
+        mbar = sum(mean_mels_w) / len(mean_mels_w)
+        win_summaries.append({
+            "rms": sum(rms_w) / frames, "cent": sum(cent_w) / frames,
+            "flux": sum(flux_w) / frames, "flat": sum(flat_w) / frames,
+            "onset": sum(onset_w) / frames, "rhythm": min(1.0, onsets / max(1.0, frames * 0.55)),
+            "tempo": tempo_w, "beat": beat_w, "speech": speech_w,
+            "bass": win_low / (win_low + win_mid + win_high + 1e-12),
+            "mid": win_mid / (win_low + win_mid + win_high + 1e-12),
+            "high": win_high / (win_low + win_mid + win_high + 1e-12),
+            "onset_cnt": onsets, "frames": frames,
+            "contrast": sum(contrast_w) / frames, "mbar": mbar,
+        })
+        agg_rms.extend(rms_w)
+        agg_cent.extend(cent_w)
+        agg_zcr.extend(zcr_w)
+        agg_flux.extend(flux_w)
+        agg_flat.extend(flat_w)
+        agg_onset.extend(onset_w)
+        agg_contrast.extend(contrast_w)
+        for i in range(12):
+            chroma_acc_all[i] += chroma_acc[i]
+        for i in range(9):
+            oct_acc_all[i] += oct_acc[i]
+        band_low += win_low
+        band_mid += win_mid
+        band_high += win_high
+
+    if not win_summaries:
         fb = _fallback_embedding(path)
         if fb is not None:
             return fb
-        raise RuntimeError("音频时长过短")
+        raise RuntimeError("音频有效帧不足")
 
     def mean(xs):
         return sum(xs) / len(xs) if xs else 0.0
 
-    def std(xs, fallback=0.0):
+    def std(xs):
         if not xs:
-            return fallback
+            return 0.0
         mu = mean(xs)
         return math.sqrt(sum((x - mu) * (x - mu) for x in xs) / len(xs))
 
-    mean_rms = mean(rms_list)
-    ordered = sorted(rms_list)
-    p20 = ordered[int(len(ordered) * 0.2)]
-    p90 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.9))]
-    energy = max(0.0, min(1.0, mean_rms / 0.24))
-    dynamics = max(0.0, min(1.0, (p90 - p20) / 0.22))
-    brightness = max(0.0, min(1.0, mean(centroid_list) / 3000.0))
+    def pct(xs, q):
+        if not xs:
+            return 0.0
+        s = sorted(xs)
+        return s[min(len(s) - 1, max(0, int(q * (len(s) - 1))))]
+
+    mean_rms = mean(agg_rms)
+    energy = max(0.0, min(1.0, mean_rms / 0.22))
+    dynamics = max(0.0, min(1.0, (pct(agg_rms, 0.9) - pct(agg_rms, 0.2)) / 0.20))
+    brightness = max(0.0, min(1.0, mean(agg_cent) / 3200.0))
     total_band = band_low + band_mid + band_high or 1.0
     bass = max(0.0, min(1.0, band_low / total_band))
     mids = max(0.0, min(1.0, band_mid / total_band))
     highs = max(0.0, min(1.0, band_high / total_band))
-    rhythm = max(0.0, min(1.0, onsets / max(1.0, frames * 0.55)))
-    mean_flux = mean(flux_list)
-    flatness = max(0.0, min(1.0, mean(flat_list) * 4.0))
+    rhythm = max(0.0, min(1.0, mean([w_["rhythm"] for w_ in win_summaries])))
+    mean_flux = mean(agg_flux)
+    flatness = max(0.0, min(1.0, mean(agg_flat)))
     harmonicity = 1.0 - flatness
-    percussive = max(0.0, min(1.0, mean(onset_env) * 4.5))
-
-    # 3-8Hz 语音/说唱式包络调制占比
-    vals = rms_list
-    n_vals = len(vals)
-    speech_mod = 0.0
-    if n_vals >= 16:
-        mu = sum(vals) / n_vals
-        env = [v - mu for v in vals]
-        env_rms = math.sqrt(sum(v * v for v in env) / n_vals)
-        cv = env_rms / (abs(mu) + 1e-9)
-        # 近似恒定的纯音/持续长音不应被当成“口语化节奏”；调制深度足够才计入。
-        if cv >= 0.045:
-            total_pow = sum(v * v for v in env) * n_vals / 2.0 + 1e-12
-            mod_pow = 0.0
-            fr = sr / hop
-            for f in (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0):
-                re_s = sum(env[i] * math.cos(2.0 * math.pi * f * i / fr) for i in range(n_vals))
-                im_s = sum(env[i] * math.sin(2.0 * math.pi * f * i / fr) for i in range(n_vals))
-                mod_pow += re_s * re_s + im_s * im_s
-            speech_mod = max(0.0, min(1.0, mod_pow / total_pow * 1.6 * min(1.0, cv * 4.0)))
-
-    # 速度/节拍强度：对 onset 包络做自相关（约 47-187 BPM）
-    tempo = 0.0
-    beat = 0.0
-    if len(onset_env) >= 24:
-        mu = sum(onset_env) / len(onset_env)
-        oe = [max(0.0, v - mu) for v in onset_env]
-        norm0 = sum(v * v for v in oe) + 1e-12
-        best_corr, best_lag = 0.0, 0
-        for lag in range(6, 21):
-            if lag >= len(oe) - 2:
-                break
-            corr = sum(oe[i] * oe[i + lag] for i in range(len(oe) - lag)) / norm0
-            if corr > best_corr:
-                best_corr, best_lag = corr, lag
-        beat = max(0.0, min(1.0, best_corr))
-        if best_lag:
-            tempo = 60.0 * (sr / hop) / best_lag
+    percussive = max(0.0, min(1.0, mean(agg_onset) * 4.5))
+    speech_mod = max(0.0, min(1.0, mean([w_["speech"] for w_ in win_summaries])))
+    # 拍速只取节拍置信度足够的窗口，避免把无节拍的环境长音平均成伪 BPM
+    strong_bpms = [w_["tempo"] for w_ in win_summaries if w_["beat"] >= 0.15 and w_["tempo"] > 0]
+    tempo = mean(strong_bpms) if strong_bpms else 0.0
+    beat = max(0.0, min(1.0, mean([w_["beat"] for w_ in win_summaries])))
     tempo_norm = max(0.0, min(1.0, (tempo - 50.0) / 130.0)) if tempo else 0.35
 
-    # 24 个对数梅尔能量中心化后转 MFCC 13 维
-    mean_mels = [x / max(1, frames) for x in mel_acc]
-    mel_mean = sum(mean_mels) / len(mean_mels)
-    mel_centered = [x - mel_mean for x in mean_mels]
-    mfcc_raw = _dct13(mel_centered, 13)
-    mfcc = [max(-1.0, min(1.0, (v / 8.0))) for v in mfcc_raw]
-    # mel 形状映射到 [0,1]，保留相对音色包络而不是绝对响度
-    mel_norm = [max(0.0, min(1.0, (v + 4.0) / 8.0)) for v in mel_centered]
+    n_mrows = len(mel_rows_all)
+    mean_mels = [sum(r[mi] for r in mel_rows_all) / max(1, n_mrows) for mi in range(24)]
+    m_all_mean = sum(mean_mels) / 24.0
+    mel_centered = [x - m_all_mean for x in mean_mels]
+    # MFCC 在未减均值的对数梅尔上求 DCT（c0 携带真实响度能量），再对 1..12 阶中心化消除响度偏移
+    mfcc_raw_full = _dct13(mean_mels, 13)
+    mfcc_raw = [mfcc_raw_full[0]] + [x - (sum(mfcc_raw_full[1:]) / 12.0) for x in mfcc_raw_full[1:]]
+    mfcc = [max(-1.0, min(1.0, math.tanh(v / (9.0 + 1.8 * k)))) for k, v in enumerate(mfcc_raw)]
+    mel_norm = [max(0.0, min(1.0, (v + 4.5) / 9.0)) for v in mel_centered]
+    mel_std = [std([r[mi] for r in mel_rows_all]) / 3.0 for mi in range(24)]
+    mel_std = [max(0.0, min(1.0, x)) for x in mel_std]
 
-    chroma_total = sum(chroma_acc) or 1.0
-    chroma = [max(0.0, min(1.0, v / chroma_total)) for v in chroma_acc]
+    chroma_total = sum(chroma_acc_all) or 1.0
+    chroma = [max(0.0, min(1.0, v / chroma_total)) for v in chroma_acc_all]
     key_mode, key_strength, mode_major = _estimate_key(chroma)
-    contrast = max(0.0, min(1.0, mean(contrast_list) * 2.0))
+    contrast = max(0.0, min(1.0, mean(agg_contrast) * 2.0))
 
-    # 全曲抽样带来的时间变化特征：区分“整首平稳”与“主歌/副歌/高潮起伏明显”的曲目。
-    energy_std = max(0.0, min(1.0, std(rms_list) / 0.24))
-    brightness_std = max(0.0, min(1.0, std(centroid_list) / 3000.0))
-    flux_std = max(0.0, min(1.0, std(flux_list)))
-    flatness_std = max(0.0, min(1.0, std(flat_list) * 4.0))
-    zcr_std = max(0.0, min(1.0, std(zcr_list) * 4.0))
-    chroma_entropy = 1.0
+    energy_std = max(0.0, min(1.0, std(agg_rms) / 0.22))
+    brightness_std = max(0.0, min(1.0, std(agg_cent) / 3200.0))
+    flux_std = max(0.0, min(1.0, std(agg_flux)))
+    flatness_std = max(0.0, min(1.0, std(agg_flat)))
+    zcr_std = max(0.0, min(1.0, std(agg_zcr) * 4.0))
     chroma_peak = max(chroma) if chroma else 1.0 / 12.0
     probs = [v / (sum(chroma) or 1.0) for v in chroma]
     ent = -sum(pr * math.log2(pr) for pr in probs if pr > 1e-9)
-    if ent > 0:
-        chroma_entropy = max(0.0, min(1.0, ent / math.log2(12.0)))
-    onset_std = max(0.0, min(1.0, std(onset_env) * 4.5))
+    chroma_entropy = max(0.0, min(1.0, ent / math.log2(12.0))) if ent > 0 else 1.0
+    onset_std = max(0.0, min(1.0, std(agg_onset) * 4.5))
+
+    oct_total = sum(oct_acc_all) or 1.0
+    octave = [min(1.0, v / oct_total) for v in oct_acc_all]
+    total_frames_all = sum(w_["frames"] for w_ in win_summaries) or 1
+    total_onsets_all = sum(w_["onset_cnt"] for w_ in win_summaries)
+    active_w = sum(1 for w_ in win_summaries if w_["rms"] >= 0.015) / max(1, len(win_summaries))
+    tonal_w = sum(1 for w_ in win_summaries if w_["flat"] <= 0.25) / max(1, len(win_summaries))
+    dyn_extra = {
+        "dyn_flux_p90": min(1.0, pct(agg_flux, 0.9) * 2.0),
+        "dyn_cent_p10": min(1.0, pct(agg_cent, 0.1) / 3200.0),
+        "dyn_cent_p90": min(1.0, pct(agg_cent, 0.9) / 3200.0),
+        "dyn_rms_p95": min(1.0, pct(agg_rms, 0.95) / 0.3),
+        "dyn_cent_std_hi": min(1.0, max(0.0, (pct(agg_cent, 0.9) - mean(agg_cent)) / 2500.0)),
+        "dyn_onset_spread": min(1.0, (total_onsets_all / float(total_frames_all)) * 4.0),
+        "dyn_active_ratio": max(0.0, min(1.0, active_w)),
+        "dyn_tonal_ratio": max(0.0, min(1.0, tonal_w)),
+        "dyn_bass_std": min(1.0, std([w_["bass"] for w_ in win_summaries]) * 4.0),
+        "dyn_high_std": min(1.0, std([w_["high"] for w_ in win_summaries]) * 4.0),
+    }
 
     profile = {
         "energy": round(energy, 5), "brightness": round(brightness, 5),
         "bass": round(bass, 5), "mids": round(mids, 5), "highs": round(highs, 5),
         "dynamics": round(dynamics, 5), "rhythm": round(rhythm, 5),
-        "flux": round(mean_flux, 5), "zcr": round(mean(zcr_list), 5),
+        "flux": round(mean_flux, 5), "zcr": round(mean(agg_zcr), 5),
         "flatness": round(flatness, 5), "harmonicity": round(harmonicity, 5),
         "percussive": round(percussive, 5), "speech_mod": round(speech_mod, 5),
         "tempo": round(tempo, 1), "tempo_norm": round(tempo_norm, 5),
@@ -1091,10 +1234,16 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
         "chroma_peak": round(chroma_peak, 5), "onset_std": round(onset_std, 5),
         "mfcc": [round(v, 5) for v in mfcc],
         "mel": [round(v, 5) for v in mel_norm],
+        "mel_mean": [round(v, 5) for v in mel_norm],
+        "mel_std": [round(v, 5) for v in mel_std],
         "chroma": [round(v, 5) for v in chroma],
+        "octave": [round(v, 5) for v in octave],
+        "sampleRate": sr, "featureVersion": ENCODER_VERSION,
+        "windowCount": len(win_summaries), "sampledSecs": round(sum(w_["frames"] for w_ in win_summaries) * hop / float(sr), 1),
         "decode_mode": mode,
     }
-    return _encode_vector(_features_to_input(profile)), profile
+    profile.update({k: round(float(v), 5) for k, v in dyn_extra.items()})
+    return _features_to_input(profile), profile
 
 
 # ---------------------------------------------------------------------------
@@ -1228,37 +1377,57 @@ def _bucket_from_vote_counts(lv: int, dv: int) -> str:
 
 
 def _prepare_feature_vec(sample: Dict[str, Any], acoustic_dim: int, concept_dim: int) -> Tuple[List[float], List[float]]:
-    av = list(sample.get("vec") or [])[:acoustic_dim]
-    if len(av) < acoustic_dim:
-        av.extend([0.0] * (acoustic_dim - len(av)))
-    cv = list(sample.get("concepts") or [])[:concept_dim]
-    if len(cv) < concept_dim:
-        cv.extend([0.0] * (concept_dim - len(cv)))
+    rep = sample.get("rep")
+    if not rep or "mx" not in rep:
+        rep = pref_models.build_rep(sample.get("vec") or [], sample.get("profile") or {}, sample.get("semantic") or {})
+        sample["rep"] = rep
+    mx = list(rep.get("mx") or [])
+    a_dim = int(acoustic_dim or pref_models.MAIN_AC_IN)
+    c_dim = int(concept_dim or pref_models.MAIN_SEM_IN)
+    x = mx[:a_dim + c_dim]
+    while len(x) < a_dim + c_dim:
+        x.append(0.0)
+    av = x[:a_dim]
+    cv = x[a_dim:a_dim + c_dim]
     return av + cv, cv
 
 
 def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """主模型训练（v5）：96 维神经融合输入 MLP + 真实星级目标 + 后验双阈值校准 + 23 维报告概念权重。"""
     pos = [s for s in samples if s["kind"] == "like"]
     neg = [s for s in samples if s["kind"] == "dislike"]
     n_pos, n_neg = len(pos), len(neg)
     n_total = max(1, n_pos + n_neg)
-    acoustic_dim, n_hidden = _adaptive_model_dims(n_total)
-    concept_dim = semantic_lib.concept_dim()
-    n_in = acoustic_dim + concept_dim
+    acoustic_dim = pref_models.MAIN_AC_IN          # 32
+    concept_dim = pref_models.MAIN_SEM_IN          # 64
+    n_in = acoustic_dim + concept_dim              # 96
+    n_hidden = HIDDEN_DIM                          # 24
     weights = _init_weights(12345, n_in, n_hidden, concept_dim)
+    weights["algo"] = pref_models.MAIN_ALGO
+    weights["modelArch"] = pref_models.MODEL_ARCH
     W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
 
     prepared = []
     for s in samples:
-        x, cv = _prepare_feature_vec(s, acoustic_dim, concept_dim)
-        prepared.append((s, x, cv))
+        if "rep" not in s or "mx" not in s["rep"]:
+            s["rep"] = pref_models.build_rep(s.get("vec") or [], s.get("profile") or {}, s.get("semantic") or {})
+        x, cv = s["rep"]["mx"], s["rep"]["mc"]
+        prepared.append((s, list(x), list(cv)))
     if not prepared:
-        meta = {"encoder": MODEL_VERSION, "has_pos": False, "has_neg": False, "n_pos": 0, "n_neg": 0}
+        meta = {"encoder": MODEL_VERSION, "modelArch": pref_models.MODEL_ARCH,
+                "has_pos": False, "has_neg": False, "n_pos": 0, "n_neg": 0}
         return weights, meta
 
-    w_pos = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_pos))))) if n_pos else 0.0
-    w_neg = min(2.0, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_neg))))) if n_neg else 0.0
-    epochs = 150 if n_total <= 200 else (110 if n_total <= 800 else 75)
+    # 类别均衡基础权重 × 真实星级样本权重
+    w_pos_base = min(2.2, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_pos))))) if n_pos else 0.0
+    w_neg_base = min(2.2, max(0.5, math.sqrt(n_total / (2.0 * max(1, n_neg))))) if n_neg else 0.0
+    sw_cache = []
+    for s, _x, _cv in prepared:
+        tl, td, sw = pref_models.rate_targets(s["kind"], s.get("rating"))
+        base = w_neg_base if s["kind"] == "dislike" else w_pos_base
+        sw_cache.append((tl, td, max(0.2, base * sw)))
+
+    epochs = 160 if n_total <= 200 else (115 if n_total <= 800 else 80)
     lr0 = 0.08
     for epoch in range(epochs):
         lr = lr0 / (1.0 + epoch * 0.012)
@@ -1270,26 +1439,16 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
         gskip_d = [0.0] * concept_dim
         cache = []
         loss = 0.0
-        for s, x, cv in prepared:
+        for idx, (s, x, cv) in enumerate(prepared):
+            target_l, target_d, srw = sw_cache[idx]
+            wt = srw / max(1.0, n_total)
             h, z = _forward(weights, x, cv)
             zl, zd = z[0], z[1]
             pl, pd = _sigmoid(zl), _sigmoid(zd)
-            dzl = dzd = 0.0
-            if s["kind"] == "dislike":
-                wt = w_neg / max(1.0, n_neg)
-                target_l, target_d = 0.0, 1.0
-            else:
-                wt = w_pos / max(1.0, n_pos)
-                rating_v = float(s.get("rating") or 3)
-                target_l = max(0.0, min(1.0, rating_v / 5.0))
-                # 低星只作弱负向信号（1 星 0.25 / 2 星 0.10），明确“不喜欢”仍是强标签
-                target_d = 0.25 if rating_v <= 1 else (0.10 if rating_v <= 2 else 0.0)
-            dzl += wt * (pl - target_l) * 2.0
-            dzd += wt * (pd - target_d) * 2.0
+            dzl = wt * (pl - target_l) * 2.0
+            dzd = wt * (pd - target_d) * 2.0
             loss += wt * ((pl - target_l) ** 2 + (pd - target_d) ** 2)
             cache.append([s, x, cv, h, zl, zd, dzl, dzd])
-        # 成对排序：喜好头 z_like > z_like(不喜欢)，排斥头 z_dislike(不喜欢) > z_dislike(喜欢)；
-        # 两个输出头都加 margin 约束，避免排斥头只在“均值回归”附近挤压、区分度不足。
         if pos and neg:
             pair_grad_l = [0.0] * len(cache)
             pair_grad_d = [0.0] * len(cache)
@@ -1308,7 +1467,6 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                     viol_d = 0.75 - (cj[5] - ci[5])
                     if viol_d > 0:
                         gd = 0.28 * viol_d / max(1, n_neg)
-                        # 不喜欢样本: z_dislike 需升高；喜欢样本: z_dislike 需降低
                         pair_grad_d[j] -= gd
                         pair_grad_d[i] += gd
                         loss += 0.04 * viol_d * viol_d / max(1, n_neg)
@@ -1337,23 +1495,48 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
                 row = gW1[j]
                 for i in range(n_in):
                     row[i] += g * x[i]
-        # 梯度下降：权重 -= lr * (loss_grad + L2)；bias 不做衰减
         for j in range(n_hidden):
             for i in range(n_in):
-                W1[j][i] -= lr * (gW1[j][i] + 1e-4 * W1[j][i])
+                W1[j][i] -= lr * (gW1[j][i] + 1.5e-4 * W1[j][i])
             b1[j] -= lr * gb1[j]
         for k in range(2):
             for j in range(n_hidden):
-                W2[k][j] -= lr * (gW2[k][j] + 1e-4 * W2[k][j])
+                W2[k][j] -= lr * (gW2[k][j] + 1.5e-4 * W2[k][j])
             b2[k] -= lr * gb2[k]
         skip_l, skip_d = weights["skip_l"], weights["skip_d"]
         for j in range(concept_dim):
             skip_l[j] -= lr * (gskip_l[j] + 1e-3 * skip_l[j])
             skip_d[j] -= lr * (gskip_d[j] + 1e-3 * skip_d[j])
-        if epoch > 25 and loss / max(1, n_total) < 2e-4:
+        if epoch > 30 and loss / max(1, n_total) < 1.8e-4:
             break
+
+    # 基于真实正负样本分布校准主模型喜欢/排斥双阈值（消除 0.55 死阈值带来的“不确定”扎堆）
+    pref_models.calibrate_main_thresholds(weights, samples)
+    # 23 维报告概念权重：用训练集两组相对概念构成差归纳报告解释，避免把 64 维稀疏投影错索引到 23 概念
+    k23 = semantic_lib.concept_dim()
+    r_sl = [0.0] * k23
+    r_sd = [0.0] * k23
+    if n_pos and n_neg:
+        pv = [0.0] * k23
+        nv = [0.0] * k23
+        for s in pos:
+            c23 = semantic_lib.concepts_from_profile(s.get("semantic"), relative=True)
+            for i in range(min(k23, len(c23))):
+                pv[i] += float(c23[i] or 0.0)
+        for s in neg:
+            c23 = semantic_lib.concepts_from_profile(s.get("semantic"), relative=True)
+            for i in range(min(k23, len(c23))):
+                nv[i] += float(c23[i] or 0.0)
+        for i in range(k23):
+            r_sl[i] = round((pv[i] / n_pos) * 6.0, 4)
+            r_sd[i] = round((nv[i] / n_neg) * 6.0, 4)
+    weights["report_skip_l"] = r_sl
+    weights["report_skip_d"] = r_sd
+
     meta = {
         "encoder": MODEL_VERSION,
+        "modelArch": pref_models.MODEL_ARCH,
+        "algo": pref_models.MAIN_ALGO,
         "acoustic_encoder": ENCODER_VERSION,
         "semantic_model": semantic_lib.SEMANTIC_MODEL,
         "semantic_version": semantic_lib.SEMANTIC_VERSION,
@@ -1364,10 +1547,11 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
         "acoustic_dim": acoustic_dim,
         "concept_dim": concept_dim,
         "concept_scale": semantic_lib.MODEL_CONCEPT_SCALE,
-        "concept_keys": semantic_lib.concept_keys(),
         "model_in_dim": n_in,
         "hidden_dim": n_hidden,
         "hidden_dim_max": HIDDEN_DIM_MAX,
+        "tLike": weights.get("tLike"),
+        "tDislike": weights.get("tDislike"),
         "trained_at": time.time(),
     }
     return weights, meta
@@ -1391,6 +1575,11 @@ class PreferenceStore:
         self._scheduler_lock = threading.RLock()
         self._offline_thread: Optional[threading.Thread] = None
         self._offline_stop = threading.Event()
+        self._voter_ctx_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._rescore_lock = threading.RLock()
+        self._rescore_running = False
+        self._legacy_upgrade_scheduled = False
+        self._snap_cache: Dict[str, Dict[str, Any]] = {}
         _init_db()
 
     # ---------- meta ----------
@@ -1533,7 +1722,7 @@ class PreferenceStore:
     # ---------- semantic (YAMNet) cache ----------
     def _get_semantic(self, conn: sqlite3.Connection, fp: str) -> Optional[Dict[str, Any]]:
         row = conn.execute(
-            "SELECT scores,max_scores,concepts,frames,windows,mode,created_at FROM semantic_embeddings "
+            "SELECT scores,max_scores,concepts,frames,windows,mode,created_at,emb FROM semantic_embeddings "
             "WHERE fingerprint=? AND model=? AND version=?",
             (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
         ).fetchone()
@@ -1547,9 +1736,12 @@ class PreferenceStore:
             return None
         if not isinstance(scores, list) or len(scores) < semantic_lib.TAG_COUNT:
             return None
+        emb = pref_models.unpack_f32(row["emb"]) if row["emb"] else []
+        if len(emb) != pref_models.EMB_DIM:
+            emb = []
         return {
             "model": semantic_lib.SEMANTIC_MODEL, "version": semantic_lib.SEMANTIC_VERSION,
-            "scores": scores, "max_scores": max_scores,
+            "scores": scores, "max_scores": max_scores, "emb": emb,
             "concepts": concepts if isinstance(concepts, dict) else {},
             "frames": int(row["frames"] or 0), "windows": int(row["windows"] or 0),
             "mode": row["mode"] or "", "createdAt": row["created_at"],
@@ -1560,6 +1752,8 @@ class PreferenceStore:
         scores = profile.get("scores") or []
         max_scores = profile.get("max_scores") or scores
         concepts = profile.get("concepts") or semantic_lib._scores_to_concepts(scores, max_scores)
+        emb_list = profile.get("emb") or []
+        emb_blob = pref_models.pack_f32(emb_list) if len(emb_list) == pref_models.EMB_DIM else None
         conn.execute(
             "INSERT INTO semantic_models(model,version,tag_count,concept_count,license,created_at) "
             "VALUES(?,?,?,?,?,?) ON CONFLICT(model,version) DO UPDATE SET "
@@ -1570,16 +1764,16 @@ class PreferenceStore:
         )
         conn.execute(
             "INSERT INTO semantic_embeddings(fingerprint,model,version,tag_count,scores,max_scores,"
-            "concepts,frames,windows,mode,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+            "concepts,frames,windows,mode,created_at,emb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(fingerprint,model,version) DO UPDATE SET scores=excluded.scores, "
             "max_scores=excluded.max_scores, concepts=excluded.concepts, frames=excluded.frames, "
-            "windows=excluded.windows, mode=excluded.mode, created_at=excluded.created_at",
+            "windows=excluded.windows, mode=excluded.mode, created_at=excluded.created_at, emb=excluded.emb",
             (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION,
              len(scores), json.dumps(scores, ensure_ascii=False, separators=(",", ":")),
              json.dumps(max_scores, ensure_ascii=False, separators=(",", ":")),
              json.dumps(concepts, ensure_ascii=False, separators=(",", ":")),
              int(profile.get("frames") or 0), int(profile.get("windows") or 0),
-             str(profile.get("mode") or ""), now),
+             str(profile.get("mode") or ""), now, emb_blob),
         )
 
     def ensure_semantic(self, path: str, conn: Optional[sqlite3.Connection] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -2286,24 +2480,10 @@ class PreferenceStore:
                     for vid, ver in orig_vers.items():
                         if vid in pub_map and pub_map[vid][2] and pub_map[vid][2] != ver:
                             row_needs = True
-                    if kept:
-                        lv = sum(1 for v in kept if v.get("vote") == "liked")
-                        dv = sum(1 for v in kept if v.get("vote") == "disliked")
-                        row["voteDetail"] = kept
-                        row["likedVotes"] = lv
-                        row["dislikedVotes"] = dv
-                        row["modelCount"] = len(kept)
-                        row["bucket"] = _bucket_from_vote_counts(lv, dv)
-                        row["mainVote"] = next((v.get("vote") for v in kept if v.get("kind") == "main"), None)
-                        row["hasVoteDetail"] = True
-                    else:
-                        row["voteDetail"] = []
-                        row["likedVotes"] = 0
-                        row["dislikedVotes"] = 0
-                        row["modelCount"] = 0
-                        row["bucket"] = "uncertain"
-                        row["mainVote"] = None
-                        row["hasVoteDetail"] = True
+                    agg = pref_models.aggregate_votes(kept)
+                    row.update(agg)
+                    row["hasVoteDetail"] = True
+                    if not kept:
                         row_needs = True
                 else:
                     # 无 voteDetail 的旧单模型缓存：归为当前主模型的票，仍可点开浮窗看清来源
@@ -2385,12 +2565,28 @@ class PreferenceStore:
                 src_info = self.model_sources(row["id"])
         except Exception:
             src_info = None
+        try:
+            meta = json.loads(row["meta"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        is_v5 = pref_models.is_v5_model({"meta": meta, "weights": weights})
         return {
             "id": row["id"], "version": row["version"], "encoder": row["encoder"],
             "name": row["name"] or "", "kind": row["kind"] or "main",
             "status": row["status"] or "published",
             "trainTracks": norm,
             "hasWeights": bool(weights),
+            "modelArch": str(meta.get("modelArch") or weights.get("modelArch") or ""),
+            "isV5": is_v5,
+            "needsUpgrade": bool(weights) and not is_v5,
+            "strictness": str(weights.get("strictness") or meta.get("strictness") or "standard"),
+            "refCount": int(meta.get("refCount") or len(weights.get("refs") or []) or 0),
+            "clusterCount": int(meta.get("clusterCount") or 0),
+            "conflictCount": int(meta.get("conflictCount") or 0),
+            "posRecallLoO": meta.get("posRecallLoO"),
+            "bgFalseRate": meta.get("bgFalseRate"),
             "sourceFolders": (src_info or {}).get("folders", []),
             "excludedPaths": (src_info or {}).get("excluded", []),
             "manualPaths": [local_uri(x) for x in ((src_info or {}).get("manual", []) if src_info else [])],
@@ -2400,6 +2596,7 @@ class PreferenceStore:
 
     def list_models(self) -> Dict[str, Any]:
         """多模型管理：列出全部命名模型 + 候选曲目池 + 当前已发布投票模型。"""
+        self._schedule_legacy_upgrade()
         try:
             self._migrate_unnamed_models()
             self._ensure_single_main_model(force=True)
@@ -2621,6 +2818,11 @@ class PreferenceStore:
             c.execute(
                 "UPDATE models SET status=?, updated_at=? WHERE id=?",
                 ("published" if want else "draft", time.time(), int(mid)))
+        # 投票开关变化由读取时 _reconcile_votes_payload 同步剔除/聚合；后台异步重算会污染旧缓存版本签名
+        try:
+            self._voter_ctx_cache.clear()
+        except Exception:
+            pass
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
     def delete_model(self, mid: Any) -> Dict[str, Any]:
@@ -2711,6 +2913,9 @@ class PreferenceStore:
         首次触发时若没有任何主模型，自动创建「主模型」（默认已发布，保持旧版训练后即可打分的行为）；
         之后每次触发原地重训该主模型（全选当前打星曲目 + 共享不喜欢），行 id 不变、版本号更新。
         """
+        gate = self._require_model_deps("模型训练")
+        if gate:
+            return gate
         self._migrate_unnamed_models()
         self._ensure_single_main_model(force=True)
         target_id = 0
@@ -2768,11 +2973,12 @@ class PreferenceStore:
         samples: List[Dict[str, Any]] = []
         unavailable = 0
         semantic_missing = 0
+        rating_map = self._real_rating_map()
         # 不在整段特征提取期间持有写事务，避免阻塞用户正在进行的打星/不喜欢保存。
         for idx, lab in enumerate(labels):
             self._train_state.update({"phase": "embedding", "done": idx,
                                       "total": len(labels),
-                                      "message": "分析音频与语义特征 %d/%d" % (idx + 1, len(labels))})
+                                      "message": "分析音频与神经音色特征 %d/%d" % (idx + 1, len(labels))})
             fp = lab["fingerprint"]
             with _conn() as c:
                 got = self._get_embedding(c, fp)
@@ -2794,52 +3000,622 @@ class PreferenceStore:
                 unavailable += 1
                 continue
             vec, prof = got
-            # 预训练语义画像：按 fingerprint 缓存；老设备升级后每首只分析一次。
+            # 预训练语义画像：16kHz YAMNet 1024 维嵌入 + 521 标签，按 fingerprint 缓存（文件删了也能用）。
             with _conn() as c:
                 sem = self._get_semantic(c, fp)
-            if sem is None and p and os.path.isfile(p):
-                if semantic_lib.available():
-                    try:
-                        sem_new = semantic_lib.analyze_file(p)
-                        if sem_new:
-                            with _conn() as c:
-                                self._save_semantic(c, fp, sem_new)
-                                c.commit()
-                            sem = sem_new
-                    except Exception as e:
-                        _log("semantic failed %s: %s" % (os.path.basename(p), e))
-            if sem is None:
+            if (sem is None or not sem.get("emb")) and p and os.path.isfile(p) and semantic_lib.available():
+                try:
+                    sem_new = semantic_lib.analyze_file(p)
+                    if sem_new:
+                        with _conn() as c:
+                            self._save_semantic(c, fp, sem_new)
+                            c.commit()
+                        sem = sem_new
+                except Exception as e:
+                    _log("semantic failed %s: %s" % (os.path.basename(p), e))
+            if sem is None or not sem.get("emb"):
                 semantic_missing += 1
-            concepts = semantic_lib.model_concepts_from_profile(sem)
-            samples.append(dict(lab, vec=vec, profile=prof, semantic=sem, concepts=concepts))
+            eff_rating = int(lab.get("rating") or 0) or int(rating_map.get(fp, 0) or 0)
+            enriched = dict(lab, rating=eff_rating, vec=vec, profile=prof, semantic=sem,
+                            concepts=semantic_lib.model_concepts_from_profile(sem))
+            enriched["rep"] = pref_models.build_rep(vec, prof, sem)
+            samples.append(enriched)
         return samples, unavailable, semantic_missing
+
+    # ---------- 模型算法辅助、依赖门禁、投票上下文 ----------
+    def _require_model_deps(self, feature_label: str = "模型功能") -> Dict[str, Any]:
+        ids = []
+        vy = deps_lib.verify_package("yamnet", do_hash=False)
+        if not vy.get("installed") or not vy.get("runtimeReady", True):
+            ids.append("yamnet")
+        if deps_lib.is_android():
+            if not ffbin.available():
+                ids.append("ffmpeg")
+        elif not ffbin.available():
+            return {"ok": False, "code": "FFMPEG_UNAVAILABLE",
+                    "error": "%s需要 FFmpeg 解码非 WAV 音频，当前运行环境未找到 FFmpeg。" % feature_label}
+        ids = list(dict.fromkeys(ids))
+        if ids:
+            return deps_lib.require_or_error(ids, feature_label)
+        return {}
+
+    def _real_rating_map(self) -> Dict[str, int]:
+        try:
+            return {r["fingerprint"]: int(r.get("rating") or 0) for r in self._active_label_rows()
+                    if r.get("kind") == "like"}
+        except Exception:
+            return {}
+
+    def _label_entries(self, entries: List[Dict[str, Any]], kind: str, rating_map: Dict[str, int],
+                       seen: set) -> List[Dict[str, Any]]:
+        out = []
+        for e in entries:
+            fp = e.get("fingerprint") or ""
+            if not fp or fp in seen:
+                continue
+            seen.add(fp)
+            rt = int(rating_map.get(fp, 0) or int(e.get("rating") or 0)) if kind == "like" else 0
+            out.append({
+                "fingerprint": fp, "kind": kind, "rating": rt,
+                "path": e.get("path") or "", "title": e.get("title") or "",
+                "artist": e.get("artist") or "", "album": e.get("album") or "",
+                "event_id": int(e.get("event_id") or 0),
+            })
+        return out
+
+    def _background_cvs_for_style(self, ref_fps: set, disliked_fps: set) -> List[List[float]]:
+        """从本地已缓存的特征库提取背景 cv 向量：非参考曲目 + 共享差评曲目（文件删除也可参与）。"""
+        cvs: List[List[float]] = []
+        try:
+            with _conn() as c:
+                fps = [r[0] for r in c.execute(
+                    "SELECT DISTINCT fingerprint FROM semantic_embeddings WHERE model=? AND version=? "
+                    "ORDER BY created_at DESC LIMIT 420",
+                    (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchall()]
+                fps = list(dict.fromkeys(list(disliked_fps) + list(fps)))
+                for fp in fps:
+                    if fp in ref_fps or len(cvs) >= 220:
+                        continue
+                    got = self._get_embedding(c, fp)
+                    vec = got[0] if got else []
+                    prof = got[1] if got else {}
+                    sem = self._get_semantic(c, fp)
+                    if vec or sem:
+                        cvs.append(pref_models.build_rep(vec, prof, sem)["cv"])
+        except Exception as e:
+            _log("background cvs failed: %s" % e)
+        return cvs
+
+    def _load_full_model(self, mid: int) -> Optional[Dict[str, Any]]:
+        with _conn() as c:
+            r = c.execute("SELECT * FROM models WHERE id=?", (int(mid),)).fetchone()
+        if not r:
+            return None
+        try:
+            w = json.loads(r["weights"] or "{}")
+        except Exception:
+            w = {}
+        try:
+            meta = json.loads(r["meta"] or "{}")
+        except Exception:
+            meta = {}
+        try:
+            tracks = json.loads(r["train_tracks"] or "[]")
+        except Exception:
+            tracks = []
+        return {
+            "id": int(r["id"]), "version": r["version"] or "", "encoder": r["encoder"] or "",
+            "weights": w if isinstance(w, dict) else {}, "meta": meta if isinstance(meta, dict) else {},
+            "summary": r["summary_text"] or "", "name": r["name"] or "", "kind": r["kind"] or "main",
+            "status": r["status"] or "published", "trainTracks": tracks if isinstance(tracks, list) else [],
+        }
+
+    def _prepare_voter_ctx(self, models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        sig = "|".join("%d:%s:%s" % (int(m["id"]), str(m.get("version") or ""), str(m.get("kind") or ""))
+                        for m in models)
+        ck = "ctx:" + sig
+        with self._rescore_lock:
+            hit = self._voter_ctx_cache.get(ck)
+            if hit is not None:
+                return hit
+        ctx: List[Dict[str, Any]] = []
+        for m in models:
+            w = m.get("weights") or {}
+            meta = m.get("meta") or {}
+            kind = "main" if (m.get("kind") or "main") == "main" else "sub"
+            item = {
+                "id": int(m["id"]), "name": str(m.get("name") or ""), "kind": kind,
+                "version": str(m.get("version") or ""), "w": w, "meta": meta,
+                "has_pos": bool(meta.get("has_pos")), "has_neg": bool(meta.get("has_neg")),
+                "arch": "legacy", "ref_vecs": [],
+            }
+            if pref_models.is_v5_model(m):
+                if kind == "sub" and w.get("algo") == pref_models.SUB_ALGO:
+                    cv_map: Dict[str, List[float]] = {}
+                    fps = [str(r.get("fp") or "") for r in (w.get("refs") or []) if r.get("fp")]
+                    with _conn() as c:
+                        for fp in fps:
+                            got = self._get_embedding(c, fp)
+                            sem = self._get_semantic(c, fp)
+                            vec = got[0] if got else []
+                            prof = got[1] if got else {}
+                            if vec or sem:
+                                cv_map[fp] = pref_models.build_rep(vec, prof, sem)["cv"]
+                    item["arch"] = "sub_v5"
+                    item["ref_vecs"] = pref_models.submodel_refs_with_vectors(w, cv_map)
+                elif kind == "main":
+                    item["arch"] = "main_v5"
+                else:
+                    # 子模型权重非度量模型时按 legacy 处理
+                    item["arch"] = "legacy"
+            if item["arch"] == "legacy":
+                item["a_dim"] = int(meta.get("acoustic_dim") or w.get("acoustic_dim") or 48)
+                item["k_dim"] = int(meta.get("concept_dim") or w.get("concept_dim") or semantic_lib.concept_dim())
+            ctx.append(item)
+        with self._rescore_lock:
+            if len(self._voter_ctx_cache) > 16:
+                self._voter_ctx_cache.clear()
+            self._voter_ctx_cache[ck] = ctx
+        return ctx
+
+    def _score_with_vctx(self, rep: Dict[str, Any], vec: List[float], prof: Optional[Dict[str, Any]],
+                         sem: Optional[Dict[str, Any]], vctx_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+        vote_detail: List[Dict[str, Any]] = []
+        for vc in vctx_list:
+            w, arch = vc["w"], vc["arch"]
+            if arch == "main_v5":
+                vote, lp, dp = pref_models.score_main_model(
+                    w, rep["mx"], rep["mc"], vc["has_pos"], vc["has_neg"])
+                vote_detail.append({
+                    "id": vc["id"], "name": vc["name"], "kind": "main", "vote": vote,
+                    "likeScore": round(lp * 100.0, 1), "dislikeScore": round(dp * 100.0, 1),
+                    "ver": vc["version"],
+                })
+            elif arch == "sub_v5":
+                sr = pref_models.score_submodel(w, rep["cv"], vc["ref_vecs"])
+                vote_detail.append({
+                    "id": vc["id"], "name": vc["name"], "kind": "sub", "vote": sr["vote"],
+                    "likeScore": sr["likeScore"], "dislikeScore": 0.0,
+                    "styleMatch": sr["styleMatch"], "refTop": sr["refTop"], "ver": vc["version"],
+                })
+            else:
+                a_dim = min(max(1, int(vc.get("a_dim") or 48)), 64)
+                k_dim = min(max(1, int(vc.get("k_dim") or 23)), 64)
+                av = [float(x) for x in (vec or [])[:a_dim]]
+                while len(av) < a_dim:
+                    av.append(0.0)
+                concepts = semantic_lib.model_concepts_from_profile(sem)
+                cvk = [float(x) for x in (concepts or [])[:k_dim]]
+                while len(cvk) < k_dim:
+                    cvk.append(0.0)
+                try:
+                    lp, dp = _predict(w, av + cvk, cvk)
+                except Exception:
+                    lp, dp = 0.5, 0.5
+                vote = _model_vote(vc["kind"], lp, dp, vc["has_pos"], vc["has_neg"])
+                if vc["kind"] == "sub" and vote == "disliked":
+                    vote = "uncertain"
+                vote_detail.append({
+                    "id": vc["id"], "name": vc["name"], "kind": vc["kind"], "vote": vote,
+                    "likeScore": round(lp * 100.0, 1), "dislikeScore": round(dp * 100.0, 1),
+                    "ver": vc["version"],
+                })
+        agg = pref_models.aggregate_votes(vote_detail)
+        agg["topConcepts"] = semantic_lib.top_concepts(sem, 3)
+        agg["styleTags"] = _style_tags(prof, sem, 6)
+        return agg
+
+    def _snapshot_cached(self, path: str) -> Dict[str, Any]:
+        now = time.time()
+        with self._rescore_lock:
+            hit = self._snap_cache.get(path)
+            if hit and now - float(hit.get("_ts", 0)) < 60.0:
+                return {k: v for k, v in hit.items() if k != "_ts"}
+        snap = _track_snapshot(path)
+        with self._rescore_lock:
+            if len(self._snap_cache) > 1200:
+                self._snap_cache.clear()
+            snap["_ts"] = now
+            self._snap_cache[path] = snap
+            return {k: v for k, v in snap.items() if k != "_ts"}
+
+    def _build_sub_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],
+                          samples: List[Dict[str, Any]]) -> str:
+        """子模型风格报告：音乐语言描述风格参考集特征、聚簇结构、冲突清洗与推荐口径，不列具体曲目名。"""
+        lines = []
+        name = str(meta.get("modelName") or "风格子模型")
+        pos = [s for s in samples if s.get("kind") == "like"]
+        n_ref = int(meta.get("refCount") or len(pos) or len(weights.get("refs") or []))
+        k = int(meta.get("clusterCount") or len(weights.get("centroids") or []) or 1)
+        cc = int(meta.get("conflictCount") or 0)
+        lines.append("这是你的风格偏好子模型「%s」。我目前对你的理解（只针对这个风格参考集）：它的职责是从曲库里挑出喜欢这个风格的曲目并投 👍，"
+                     "它不会替你投「不喜欢」——全局不喜欢始终由主模型结合你的差评判断。" % name[:30])
+        core_n = sum(1 for r in (weights.get("refs") or []) if int(r.get("rating") or 0) >= 4)
+        lines.append("这个风格参考集共收录 %d 首参考曲目（其中 4–5 星核心曲目 %d 首，权重更高），归纳为 %d 个风格子簇%s。" % (
+            n_ref, core_n, k, "；它允许同一个歌单风格里存在几种子类型（例如偏人声与偏器乐），而不会被强行揉成一个平均模板" if k > 1 else "，整体风格比较统一集中"))
+        if cc:
+            lines.append("有 %d 首曲目同时出现在你的「不喜欢」名单里，与共享差评冲突，已自动从该风格参考集中剔除，避免边教它喜欢边教它排斥。" % cc)
+        keys = ("energy", "brightness", "bass", "mids", "highs", "dynamics", "rhythm",
+                "flux", "flatness", "harmonicity", "percussive", "speech_mod",
+                "beat", "key_strength", "mode_major", "contrast", "tempo")
+        mp = {k_: (sum(float((s.get("profile") or {}).get(k_, 0.0) or 0.0) for s in pos) / len(pos) if pos else 0.0)
+              for k_ in keys}
+        t_phrase = []
+        if mp.get("brightness", 0) >= 0.46:
+            t_phrase.append("音色偏明亮、高频泛音较突出")
+        elif mp.get("brightness", 0) <= 0.28:
+            t_phrase.append("音色偏暖、偏暗")
+        else:
+            t_phrase.append("音色明暗适中")
+        if mp.get("bass", 0) >= 0.5:
+            t_phrase.append("低频厚度较足")
+        if mp.get("harmonicity", 0) >= 0.55:
+            t_phrase.append("持续和声与器乐质感较明显")
+        if mp.get("percussive", 0) >= 0.32 or mp.get("rhythm", 0) >= 0.25:
+            t_phrase.append("鼓点与节奏脉冲比较鲜明")
+        if mp.get("speech_mod", 0) >= 0.25:
+            t_phrase.append("人声/口语化节奏成分较活跃")
+        lines.append("这个风格的声音画像：" + "，".join(t_phrase[:4]) + "。")
+        if mp.get("tempo", 0) > 0 and mp.get("beat", 0) >= 0.12:
+            lines.append("整体拍速大约在 %d BPM 附近，节拍感相对清楚；调性以%s为主。" % (
+                int(round(mp.get("tempo", 0))), "大调色彩" if mp.get("mode_major", 0.5) >= 0.55 else ("小调色彩" if mp.get("mode_major", 0.5) <= 0.45 else "大小调混合")))
+        st = str(weights.get("strictness") or "standard")
+        st_lab = {"loose": "宽松（更愿意多推荐同风格边界曲目）", "standard": "标准（均衡召回与纯度）",
+                  "strict": "严格（只推最贴近参考集内核的曲目）"}.get(st, "标准")
+        lines.append("当前挑选严格度为「%s」，可在模型卡片上即时切换，切换后立即按已缓存的音色特征重算，不需要重新训练或重听音频。" % st_lab)
+        return "\n".join(lines)
+
+    def set_model_strictness(self, mid: Any, strictness: Any) -> Dict[str, Any]:
+        st = str(strictness or "").strip().lower()
+        if st not in ("loose", "standard", "strict"):
+            return {"ok": False, "error": "严格度只能是 loose（宽松）/ standard（标准）/ strict（严格）"}
+        m = self._load_full_model(int(mid))
+        if not m:
+            return {"ok": False, "error": "模型不存在"}
+        if m["kind"] != "sub":
+            return {"ok": False, "error": "只有风格子模型支持调整严格度，主模型始终按你的真实星标整体把控"}
+        w = dict(m["weights"] or {})
+        if w.get("algo") != pref_models.SUB_ALGO:
+            return {"ok": False, "code": "NEEDS_UPGRADE",
+                    "error": "该模型尚未升级为风格参考模型，请先点击「重新训练」后再调整严格度"}
+        w["strictness"] = st
+        meta = dict(m["meta"] or {})
+        meta["strictness"] = st
+        with _conn() as c:
+            c.execute("UPDATE models SET weights=?, meta=?, updated_at=? WHERE id=?",
+                      (json.dumps(w, ensure_ascii=False), json.dumps(meta, ensure_ascii=False),
+                       time.time(), int(mid)))
+        # 严格度改变只移动阈值不改动参考权重：清打分上下文缓存避免按 version 命中旧 weights；
+        # 立即用缓存音色特征重算所有分析缓存行（不重解码音频）
+        try:
+            self._voter_ctx_cache.clear()
+        except Exception:
+            pass
+        self._rescore_cached_rows_fast()
+        return {"ok": True, "strictness": st, "model": self._get_model_by_id(int(mid))}
+
+    def style_rank(self, model_id: Any, directory: Any = "", paths: Any = None,
+                   limit: int = 400, include_subdirs: bool = True, only_recommended: bool = False) -> Dict[str, Any]:
+        """用指定子模型的风格参考集给目录（或指定列表）曲目按 styleMatch 排序，生成「风格挑歌」歌单。
+
+        优先使用已缓存的声学+神经音色特征（零重解码，毫秒级完成）；少量未缓存曲目在引擎可用时补算缓存。
+        """
+        m = self._load_full_model(int(model_id))
+        if not m:
+            return {"ok": False, "error": "模型不存在"}
+        if m["kind"] != "sub":
+            return {"ok": False, "error": "「风格挑歌」只针对风格子模型；主模型整体喜好请在喜好分析里查看"}
+        w = m["weights"] or {}
+        if w.get("algo") != pref_models.SUB_ALGO:
+            return {"ok": False, "code": "NEEDS_UPGRADE",
+                    "error": "该子模型尚未升级为风格参考模型，请先点击「重新训练」"}
+        vctx_list = self._prepare_voter_ctx([m])
+        if not vctx_list:
+            return {"ok": False, "error": "子模型参考集不可用，请重新训练"}
+
+        cand_paths: List[str] = []
+        if isinstance(paths, list) and paths:
+            for x in paths[:max(10, int(limit))]:
+                np = _norm_local_file(x if not isinstance(x, dict) else (x.get("path") or ""))
+                if np and os.path.isfile(np):
+                    cand_paths.append(np)
+        else:
+            dp = _norm_local_dir(directory)
+            if not dp or not os.path.isdir(dp):
+                return {"ok": False, "error": "请先选择要挑歌的文件夹（曲库目录）"}
+            cand_paths = self._collect_folder(dp, bool(include_subdirs))
+        cand_paths = cand_paths[:max(20, min(2000, int(limit or 400)))]
+
+        deps_ready = semantic_lib.available() and ffbin.available()
+        fresh_budget = 24
+        unscored = 0
+        ranked = []
+        memo: Dict[str, Tuple[Optional[List[float]], Dict[str, Any], Optional[Dict[str, Any]]]] = {}
+        with _conn() as c:
+            for p in cand_paths:
+                try:
+                    fp = stable_fingerprint(p)
+                except Exception:
+                    unscored += 1
+                    continue
+                if fp not in memo:
+                    got = self._get_embedding(c, fp)
+                    vec = got[0] if got else None
+                    prof = got[1] if got else {}
+                    sem = self._get_semantic(c, fp)
+                    if vec is None or sem is None or not sem.get("emb"):
+                        if deps_ready and fresh_budget > 0:
+                            fresh_budget -= 1
+                            try:
+                                if vec is None:
+                                    vec, prof = extract_embedding(p)
+                                    self._save_embedding(c, fp, vec, prof)
+                                sem_new = semantic_lib.analyze_file(p)
+                                if sem_new:
+                                    self._save_semantic(c, fp, sem_new)
+                                    sem = sem_new
+                            except Exception as e:
+                                _log("style_rank fresh failed %s: %s" % (os.path.basename(p), e))
+                    if vec is not None and (sem is not None or prof):
+                        memo[fp] = (vec, prof or {}, sem)
+                        c.commit()
+                    else:
+                        memo[fp] = (None, {}, None)
+                vec, prof, sem = memo[fp]
+                if vec is None:
+                    unscored += 1
+                    continue
+                rep = pref_models.build_rep(vec, prof, sem)
+                sr = pref_models.score_submodel(w, rep["cv"], vctx_list[0]["ref_vecs"])
+                if only_recommended and sr["vote"] != "liked":
+                    continue
+                row = self._snapshot_cached(p)
+                row.update({
+                    "fingerprint": fp,
+                    "bucket": "liked" if sr["vote"] == "liked" else "uncertain",
+                    "likedVotes": 1 if sr["vote"] == "liked" else 0, "dislikedVotes": 0, "modelCount": 1,
+                    "mainVote": None, "styleMatch": sr["styleMatch"], "likeScore": sr["likeScore"],
+                    "dislikeScore": 0.0, "styleOnly": False,
+                    "refTop": sr.get("refTop") or [], "rawSim": sr.get("rawSim") or 0,
+                    "voteDetail": [{
+                        "id": m["id"], "name": m["name"], "kind": "sub", "vote": sr["vote"],
+                        "likeScore": sr["likeScore"], "dislikeScore": 0.0,
+                        "styleMatch": sr["styleMatch"], "refTop": sr.get("refTop") or [],
+                        "ver": m["version"],
+                    }],
+                    "styleTags": _style_tags(prof, sem, 5),
+                    "topConcepts": semantic_lib.top_concepts(sem, 3),
+                })
+                ranked.append(row)
+        ranked.sort(key=lambda x: x.get("styleMatch", 0.0), reverse=True)
+        rec_count = sum(1 for x in ranked if x.get("bucket") == "liked")
+        return {
+            "ok": True, "modelId": m["id"], "modelName": m["name"], "kind": "sub",
+            "strictness": str(w.get("strictness") or "standard"),
+            "items": ranked, "total": len(cand_paths), "scored": len(ranked),
+            "recommendedCount": rec_count, "unscored": unscored,
+            "partialUnscored": bool(unscored and not deps_ready),
+            "depsReady": bool(deps_ready),
+            "hint": ("部分曲目尚未分析缓存特征，已先按已缓存曲目排序；在「喜好分析」完成分析后可获得全部曲目排序。"
+                     if unscored else ""),
+        }
+
+    def _rescore_cached_rows_fast(self) -> int:
+        """不重解码音频，仅用 SQLite 里按指纹缓存的声学+神经音色特征，按当前已发布模型集合与严格度重算所有缓存行。"""
+        with self._rescore_lock:
+            try:
+                self._voter_ctx_cache.clear()
+            except Exception:
+                pass
+            try:
+                with self._lock:
+                    jobs_snapshot = list(self._jobs.values())
+                models = self._voting_models()
+                vctx_list = self._prepare_voter_ctx(models) if models else []
+                models_meta = [{"id": m["id"], "name": m.get("name") or "", "kind": m.get("kind") or "main"}
+                               for m in models]
+                new_vsig = self._voting_signature()
+                updated_rows = 0
+                fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]]]]] = {}
+
+                def rescore_item(it):
+                    if not isinstance(it, dict) or it.get("pending"):
+                        return it
+                    fp = str(it.get("fingerprint") or "")
+                    np = _norm_local_file(it.get("path") or "")
+                    if not fp and np and os.path.isfile(np):
+                        try:
+                            fp = stable_fingerprint(np)
+                        except Exception:
+                            fp = ""
+                    if not fp:
+                        return it
+                    nonlocal conn
+                    if fp not in fp_rep_cache:
+                        got = self._get_embedding(conn, fp)
+                        vec = got[0] if got else None
+                        prof = got[1] if got else {}
+                        sem = self._get_semantic(conn, fp)
+                        if vec is None and not sem:
+                            fp_rep_cache[fp] = None
+                        else:
+                            fp_rep_cache[fp] = (pref_models.build_rep(vec or [], prof, sem), vec or [], prof, sem)
+                    cached = fp_rep_cache[fp]
+                    if not cached or not vctx_list:
+                        return it
+                    rep, vec, prof, sem = cached
+                    agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
+                    out = dict(it)
+                    out.update(agg)
+                    out["fingerprint"] = fp
+                    out["predictedRating"] = out.get("predictedRating") or round(out.get("likeScore", 0) / 20.0, 2)
+                    return out
+
+                with _conn() as conn:
+                    crows = conn.execute(
+                        "SELECT cache_key,result FROM analysis_cache").fetchall()
+                    for cr in crows:
+                        try:
+                            data = json.loads(cr["result"] or "{}")
+                        except Exception:
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        # 严格度切换只原地重算「投票权重版本未过期」的缓存；模型重训过的历史缓存保留原样并继续标 stale
+                        vs0 = str(data.get("votingSignature") or "")
+                        if vs0 and vs0 != new_vsig:
+                            continue
+                        items = []
+                        seen_p = set()
+                        for b in ("liked", "disliked", "uncertain"):
+                            for x in data.get(b) or []:
+                                if not isinstance(x, dict) or x.get("pending"):
+                                    continue
+                                key = _norm_local_file(x.get("path") or "") or str(x.get("title") or id(x))
+                                if key in seen_p:
+                                    continue
+                                seen_p.add(key)
+                                items.append(rescore_item(x))
+                        if not items:
+                            continue
+                        liked = sorted([x for x in items if x.get("bucket") == "liked"],
+                                       key=lambda x: (x.get("likeScore") or 0, x.get("predictedRating") or 0), reverse=True)
+                        disliked = sorted([x for x in items if x.get("bucket") == "disliked"],
+                                         key=lambda x: x.get("dislikeScore") or 0, reverse=True)
+                        uncertain = [x for x in items if x.get("bucket") == "uncertain"]
+                        pend_old = [x for b in ("liked", "disliked", "uncertain") for x in (data.get(b) or [])
+                                    if isinstance(x, dict) and x.get("pending")]
+                        data["liked"], data["disliked"], data["uncertain"] = liked, disliked, uncertain + pend_old
+                        data["modelIds"] = [int(m["id"]) for m in models]
+                        data["modelCount"] = len(models)
+                        data["votingModels"] = models_meta
+                        data["votingSignature"] = new_vsig
+                        data["voteRefreshNeeded"] = False
+                        data = self._reconcile_votes_payload(data)
+                        for r in data["liked"] + data["disliked"] + data["uncertain"]:
+                            if not r.get("pending"):
+                                r["voteRefreshNeeded"] = False
+                        data["voteRefreshNeeded"] = False
+                        data["stale"] = False
+                        conn.execute("UPDATE analysis_cache SET result=?, updated_at=? WHERE cache_key=?",
+                                     (json.dumps(data, ensure_ascii=False), time.time(), cr["cache_key"]))
+                        updated_rows += 1
+
+                # 同步刷新内存中正在展示的任务对象，避免前端轮询旧 job 又拿到旧票
+                for job in jobs_snapshot:
+                    if not isinstance(job, dict) or not isinstance(job.get("items"), list):
+                        continue
+                    if job.get("status") not in ("done", "stopped"):
+                        continue
+                    try:
+                        new_items = [rescore_item(x) for x in job["items"]]
+                        job["items"] = new_items
+                        job["modelIds"] = [int(m["id"]) for m in models]
+                        job["modelCount"] = len(models)
+                        job["votingModels"] = models_meta
+                        job["votingSignature"] = new_vsig
+                    except Exception:
+                        pass
+                self._cache_maps = {}
+                return updated_rows
+            except Exception as e:
+                _log("rescore cached rows failed: %s" % e)
+                return 0
+
+    def _rescore_cached_rows_async(self) -> None:
+        with self._rescore_lock:
+            if self._rescore_running:
+                return
+            self._rescore_running = True
+
+        def _run():
+            try:
+                self._rescore_cached_rows_fast()
+            finally:
+                with self._rescore_lock:
+                    self._rescore_running = False
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _schedule_legacy_upgrade(self) -> None:
+        """检测到旧版权重（非 v5）时后台无损重训升级：保留模型 id、名称、主/子类型、发布/草稿状态与选曲绑定。"""
+        if getattr(self, "_legacy_upgrade_scheduled", False):
+            return
+        try:
+            if self._train_state.get("running"):
+                return
+            with _conn() as c:
+                rows = c.execute("SELECT id, meta, weights FROM models").fetchall()
+            need = False
+            for r in rows:
+                if not self._row_has_weights(r):
+                    continue
+                try:
+                    meta = json.loads(r["meta"] or "{}")
+                    w = json.loads(r["weights"] or "{}")
+                except Exception:
+                    continue
+                if not pref_models.is_v5_model({"meta": meta, "weights": w}):
+                    need = True
+                    break
+            if not need:
+                return
+            if self._require_model_deps("模型升级"):
+                return
+            self._legacy_upgrade_scheduled = True
+            threading.Thread(target=self._legacy_upgrade_worker, daemon=True).start()
+        except Exception as e:
+            _log("schedule legacy upgrade failed: %s" % e)
+
+    def _legacy_upgrade_worker(self) -> None:
+        try:
+            with _conn() as c:
+                ids = [int(r[0]) for r in c.execute("SELECT id FROM models ORDER BY id ASC").fetchall()]
+            prev_active = int(self._meta_get("active_model_id", 0) or 0)
+            for mid in ids:
+                m = self._load_full_model(mid)
+                if not m or not m["weights"] or pref_models.is_v5_model(m):
+                    continue
+                # 等待当前空闲（避免抢占用户手动训练）
+                for _ in range(60):
+                    if not self._train_state.get("running"):
+                        break
+                    time.sleep(2.0)
+                out = self.start_model_training(mid, source="upgrade")
+                if not out.get("ok"):
+                    continue
+                for _ in range(1800):
+                    ts = self.training_state()
+                    if not ts.get("running"):
+                        break
+                    time.sleep(0.5)
+            if prev_active:
+                self._meta_set("active_model_id", prev_active)
+        except Exception as e:
+            _log("legacy upgrade worker failed: %s" % e)
+        finally:
+            self._legacy_upgrade_scheduled = False
 
     # ---------- 命名模型训练（主模型 / 子模型） ----------
     def start_model_training(self, mid: Any, source: str = "model") -> Dict[str, Any]:
+        src = str(source or "model")
+        # 内部旧模型自动升级由调用方已检查依赖；手动/自动训练统一校验依赖并给出精确补全引导
+        if not src.startswith("upgrade"):
+            gate = self._require_model_deps("模型训练")
+            if gate:
+                return gate
         with self._lock:
             if self._train_state.get("running"):
                 return {"ok": True, "alreadyRunning": True, "state": self.training_state()}
             model = self._get_model_by_id(int(mid))
             if not model:
                 return {"ok": False, "error": "模型不存在"}
-            # 主模型每次训练实时全选最新打星曲目；子模型训练前自动同步绑定文件夹的新增曲目
             if model.get("kind") == "main":
                 self._ensure_single_main_model(force=True)
                 entries = self._liked_entries()
             else:
                 entries = self._sync_submodel_sources(int(mid), persist=True)["entries"]
-            seen_lfp = set()
-            liked = []
-            for e in entries:
-                if e["fingerprint"] in seen_lfp:
-                    continue
-                seen_lfp.add(e["fingerprint"])
-                liked.append({
-                    "fingerprint": e["fingerprint"], "kind": "like", "rating": 4,
-                    "path": e.get("path") or "", "title": e.get("title") or "",
-                    "artist": e.get("artist") or "", "album": e.get("album") or "",
-                    "event_id": 0,
-                })
+            rating_map = self._real_rating_map()
+            liked = self._label_entries(entries, "like", rating_map, set())
             with _conn() as c:
                 rows = self._latest_labels(c)
             disliked = [{
@@ -2852,6 +3628,8 @@ class PreferenceStore:
             if len(labels) < MIN_TRAIN_SAMPLES:
                 return {"ok": False,
                         "error": "至少需要 2 首曲目才能训练（所选喜欢曲目 + 共享的不喜欢曲目）"}
+            if not liked:
+                return {"ok": False, "error": "没有可用于训练的喜欢参考曲目（所选曲目均在不喜欢的共享差评中或文件已删除）"}
             with _conn() as c:
                 c.execute(
                     "UPDATE models SET train_tracks=?, updated_at=? WHERE id=?",
@@ -2861,37 +3639,29 @@ class PreferenceStore:
                 "running": True, "phase": "prepare", "message": "准备训练…",
                 "done": 0, "total": len(labels), "error": "",
                 "modelId": int(mid), "modelName": model.get("name") or "",
-                "source": str(source or "model"),
+                "source": src,
                 "startedAt": time.time(), "finishedAt": 0,
             }
             th = threading.Thread(target=self._model_train_worker,
-                                  args=(int(mid), model.get("name") or "", str(source or "model")), daemon=True)
+                                  args=(int(mid), model.get("name") or "", src), daemon=True)
             self._train_thread = th
             th.start()
         return {"ok": True, "started": True, "state": self.training_state()}
 
     def _model_train_worker(self, mid: int, name: str, source: str = "model") -> None:
         started = time.time()
+        is_upgrade = str(source or "").startswith("upgrade")
         try:
-            model = self._get_model_by_id(mid)
+            model = self._load_full_model(mid)
             if not model:
                 raise RuntimeError("模型不存在")
-            if model.get("kind") == "main":
+            is_main = (model.get("kind") or "main") == "main"
+            if is_main:
                 entries = self._liked_entries()
             else:
                 entries = self._sync_submodel_sources(int(mid), persist=False)["entries"]
-            seen_lfp = set()
-            liked = []
-            for e in entries:
-                if e["fingerprint"] in seen_lfp:
-                    continue
-                seen_lfp.add(e["fingerprint"])
-                liked.append({
-                    "fingerprint": e["fingerprint"], "kind": "like", "rating": 4,
-                    "path": e.get("path") or "", "title": e.get("title") or "",
-                    "artist": e.get("artist") or "", "album": e.get("album") or "",
-                    "event_id": 0,
-                })
+            rating_map = self._real_rating_map()
+            liked = self._label_entries(entries, "like", rating_map, set())
             with _conn() as c:
                 rows = self._latest_labels(c)
             disliked = [{
@@ -2900,30 +3670,76 @@ class PreferenceStore:
                 "title": r["title"] or "", "artist": r["artist"] or "",
                 "album": r["album"] or "", "event_id": r["id"],
             } for r in rows if r["action"] == "dislike"]
-            labels = liked + disliked
-            samples, unavailable, semantic_missing = self._build_train_samples(labels)
-            if len(samples) < MIN_TRAIN_SAMPLES:
-                raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
-            self._train_state.update({"phase": "train",
-                                      "message": "训练「%s」…" % (name or "模型"),
-                                      "done": len(labels), "total": len(labels)})
-            weights, meta = _train_weights(samples)
-            meta["unavailable"] = unavailable
-            meta["semanticMissing"] = semantic_missing
-            meta["source"] = ("model:" + str(mid)) if source == "model" else str(source)
-            meta["summaryVersion"] = SUMMARY_REPORT_VERSION
-            summary = self._build_summary(weights, meta, samples)
+            disliked_fps = {d["fingerprint"] for d in disliked}
+
+            if is_main:
+                labels = liked + disliked
+                samples, unavailable, semantic_missing = self._build_train_samples(labels)
+                if len(samples) < MIN_TRAIN_SAMPLES:
+                    raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
+                self._train_state.update({"phase": "train",
+                                          "message": "训练主模型「%s」（整体听感把控）…" % (name or "主模型"),
+                                          "done": len(samples), "total": len(labels)})
+                weights, meta = _train_weights(samples)
+                meta["unavailable"] = unavailable
+                meta["semanticMissing"] = semantic_missing
+                meta["source"] = ("model:" + str(mid)) if source == "model" else str(source)
+                meta["summaryVersion"] = SUMMARY_REPORT_VERSION
+                summary = self._build_summary(weights, meta, samples)
+                done_units = len(samples)
+            else:
+                pos_labels = [s for s in liked]
+                pos_samples, unavailable, semantic_missing = self._build_train_samples(pos_labels)
+                # 进一步剔除被标不喜欢的冲突正样本（train_submodel 内亦做双保险）
+                pos_clean = [s for s in pos_samples if s["fingerprint"] not in disliked_fps]
+                if not pos_clean:
+                    raise RuntimeError("所选风格曲目均与全局「不喜欢」冲突，已无法构成参考集，请重新挑选曲目")
+                if len(pos_clean) + len(disliked) < MIN_TRAIN_SAMPLES:
+                    raise RuntimeError("风格子模型至少需要 1 首参考曲目和 1 首对照曲目（共 2 首）")
+                self._train_state.update({"phase": "train",
+                                          "message": "构建「%s」风格参考集与阈值校准…" % (name or "风格模型"),
+                                          "done": len(pos_clean), "total": len(pos_clean)})
+                ref_fps = {s["fingerprint"] for s in pos_clean}
+                bg_cvs = self._background_cvs_for_style(ref_fps, disliked_fps)
+                strict_prev = str((model.get("weights") or {}).get("strictness") or "standard")
+                weights, meta_extra = pref_models.train_submodel(
+                    pos_samples, disliked_fps, bg_cvs, strictness=strict_prev)
+                if not weights or meta_extra.get("error"):
+                    raise RuntimeError(meta_extra.get("error") or "风格模型训练失败")
+                meta = {
+                    "encoder": MODEL_VERSION, "modelArch": pref_models.MODEL_ARCH,
+                    "algo": pref_models.SUB_ALGO,
+                    "acoustic_encoder": ENCODER_VERSION,
+                    "semantic_model": semantic_lib.SEMANTIC_MODEL,
+                    "semantic_version": semantic_lib.SEMANTIC_VERSION,
+                    "has_pos": True, "has_neg": False,
+                    "n_pos": len(pos_clean), "n_neg": 0,
+                    "embedding_dim": EMB_DIM_MAX, "embedding_dim_max": EMB_DIM_MAX,
+                    "model_in_dim": pref_models.MAIN_IN_DIM,
+                    "acoustic_dim": pref_models.MAIN_AC_IN, "concept_dim": pref_models.MAIN_SEM_IN,
+                    "hidden_dim": HIDDEN_DIM,
+                    "modelName": name, "kind": "sub",
+                    "unavailable": unavailable, "semanticMissing": semantic_missing,
+                    "source": ("model:" + str(mid)) if source == "model" else str(source),
+                    "summaryVersion": SUMMARY_REPORT_VERSION,
+                }
+                meta.update(meta_extra)
+                summary = self._build_sub_summary(weights, meta, pos_clean)
+                done_units = len(pos_clean)
+
             version = "pref-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(started)) + ("-%05d" % ((time.time_ns() // 100000) % 100000))
+            prev_status = str(model.get("status") or "published")
+            new_status = prev_status if is_upgrade else "published"
             with _conn() as c:
                 c.execute(
-                    "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, train_tracks=?, status='published', updated_at=? WHERE id=?",
+                    "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, train_tracks=?, status=?, updated_at=? WHERE id=?",
                     (version, json.dumps(weights, ensure_ascii=False),
                      json.dumps(meta, ensure_ascii=False), summary,
-                     json.dumps(entries, ensure_ascii=False), time.time(), mid),
+                     json.dumps(entries, ensure_ascii=False), new_status, time.time(), mid),
                 )
-            # 报告来源指向最近训练的模型；只有主模型重训才刷新自动训练样本水位（主模型=全量打星）
-            self._meta_set("active_model_id", int(mid))
-            if model.get("kind") == "main":
+            if not is_upgrade:
+                self._meta_set("active_model_id", int(mid))
+            if is_main:
                 self._meta_set("last_train_event_id", max([int(r["id"]) for r in rows] or [0]))
                 self._meta_set("last_trained_at", started)
             if str(source or "").startswith("auto"):
@@ -2932,11 +3748,23 @@ class PreferenceStore:
                     att["ok"] = True
                     att["finishedAt"] = time.time()
                     self._meta_set("auto_train_attempt", att)
+            done_msg = ("「%s」升级完成（%s）" % (name or "模型", "已参与打分" if new_status == "published" else "保持未发布状态")) if is_upgrade else (
+                "「%s」训练完成，已自动参与打分" % (name or "模型"))
+            if not is_main and not is_upgrade:
+                done_msg = "「%s」训练完成，已开启风格推荐（风格参考 %d 首%s）" % (
+                    name or "模型", int(meta.get("refCount") or 0),
+                    ("，剔除冲突差评 %d 首" % int(meta.get("conflictCount"))) if int(meta.get("conflictCount") or 0) else "")
             self._train_state.update({
-                "running": False, "phase": "done", "message": "「%s」训练完成，已自动参与打分" % (name or "模型"),
-                "done": len(samples), "total": len(labels), "error": "",
+                "running": False, "phase": "done", "message": done_msg,
+                "done": done_units, "total": max(done_units, done_units), "error": "",
                 "modelId": mid, "finishedAt": time.time(),
             })
+            # 重训后权重版本已变：保留历史分析结果不动，由缓存读取时按 votingSignature 比对自然标记 stale=True 提示用户重新分析；
+            # 只清打分上下文缓存，保证新分析与实时打星立即用上新权重。
+            try:
+                self._voter_ctx_cache.clear()
+            except Exception:
+                pass
         except Exception as e:
             _log("model train failed (%s): %s" % (mid, e))
             self._train_state.update({
@@ -3241,8 +4069,8 @@ class PreferenceStore:
                 lines.append("预训练 YAMNet 目前没有识别到足够稳定的乐器/人声/风格概念；原始标签可看下方“语义诊断”。")
             # 概念瓶颈 skip 权重：模型真正学到的偏好/排斥方向，而非仅人工对比均值。
             # 展示按同一分组合并（同组内权重相加，对应模型里重复概念维度的实际合计贡献）。
-            sl = weights.get("skip_l") or []
-            sd = weights.get("skip_d") or []
+            sl = weights.get("report_skip_l") or weights.get("skip_l") or []
+            sd = weights.get("report_skip_d") or weights.get("skip_d") or []
             if len(sl) >= kdim and len(sd) >= kdim:
                 favor = []
                 reject_w = []
@@ -3378,10 +4206,14 @@ class PreferenceStore:
         if cache is None:
             cache = {}
             self._summary_cache = cache
-        if cur_ver >= SUMMARY_REPORT_VERSION and mid in cache:
-            return cache[mid]
+        if cur_ver >= SUMMARY_REPORT_VERSION:
+            cache[mid] = stored
+            return stored
         try:
             weights = active.get("weights") or {}
+            if weights.get("algo") == pref_models.SUB_ALGO or meta.get("algo") == pref_models.SUB_ALGO:
+                cache[mid] = stored
+                return stored
             if not weights or not (meta.get("has_pos") or meta.get("has_neg")):
                 cache[mid] = stored
                 return stored
@@ -3486,8 +4318,8 @@ class PreferenceStore:
         active = self.active_model()
         weights = active.get("weights") if active else {}
         meta = active.get("meta") if active else {}
-        skip_l = list((weights or {}).get("skip_l") or [])
-        skip_d = list((weights or {}).get("skip_d") or [])
+        skip_l = list((weights or {}).get("report_skip_l") or (weights or {}).get("skip_l") or [])
+        skip_d = list((weights or {}).get("report_skip_d") or (weights or {}).get("skip_d") or [])
         concept_rows = []
         for i in range(kdim):
             raw_pm = (csums["like"][i] / counts["like"]) if counts["like"] else 0.0
@@ -3728,6 +4560,11 @@ class PreferenceStore:
                 "version": semantic_lib.SEMANTIC_VERSION,
                 "available": semantic_lib.available(),
                 "conceptDim": semantic_lib.concept_dim(),
+                "embedDim": pref_models.EMB_DIM,
+            },
+            "depsReady": {
+                "yamnet": bool(semantic_lib.available()),
+                "ffmpeg": bool(ffbin.available()),
             },
         }
 
@@ -4520,6 +5357,9 @@ class PreferenceStore:
             return {"ok": False, "error": "目录不存在或不是本地目录"}
         if not _allowed_local_path(p):
             return {"ok": False, "error": "目录不在允许的本地范围内"}
+        gate = self._require_model_deps("喜好分析")
+        if gate:
+            return gate
         models = self._voting_models()
         if not models:
             return {"ok": False, "error": "还没有已发布的模型参与打分，请先在「个人喜好」训练模型并点击「发布」"}
@@ -4567,11 +5407,16 @@ class PreferenceStore:
     def _analysis_worker(self, job: Dict[str, Any], directory: str,
                          files: List[str], models: List[Dict[str, Any]], task_id: int = 0) -> None:
         models = [m for m in (models or []) if m.get("weights")]
+        job["modelIds"] = [int(m["id"]) for m in models]
+        job["modelCount"] = len(models)
+        job["votingModels"] = [{"id": m["id"], "name": m.get("name") or "",
+                                "kind": m.get("kind") or "main"} for m in models]
         if not models:
             job["status"] = "error"
             job["error"] = "没有可用的投票模型"
             job["finishedAt"] = time.time()
             return
+        vctx_list = self._prepare_voter_ctx(models)
         conn = _conn()
         last_progress = [0.0]
         files = list(files or [])
@@ -4634,7 +5479,7 @@ class PreferenceStore:
                         if got is not None:
                             vec, prof = got
                             sem = self._get_semantic(conn, fp)
-                            if sem is None and semantic_lib.available():
+                            if (sem is None or not sem.get("emb")) and semantic_lib.available():
                                 try:
                                     sem_new = semantic_lib.analyze_file(path)
                                     if sem_new:
@@ -4643,56 +5488,11 @@ class PreferenceStore:
                                         sem = sem_new
                                 except Exception as e:
                                     _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
-                            concepts = semantic_lib.model_concepts_from_profile(sem)
-                            # 多模型投票：每个已训练模型独立打分，统计喜欢/不喜欢票数
-                            lsum, dsum, n = 0.0, 0.0, 0
-                            liked_votes = disliked_votes = 0
-                            vote_detail: List[Dict[str, Any]] = []
-                            for m in models:
-                                w2, m2 = m["weights"], m["meta"]
-                                has_pos = bool(m2.get("has_pos"))
-                                has_neg = bool(m2.get("has_neg"))
-                                a_dim = int(m2.get("acoustic_dim") or w2.get("acoustic_dim") or len(vec))
-                                k_dim = int(m2.get("concept_dim") or w2.get("concept_dim") or semantic_lib.concept_dim())
-                                model_x, model_c = _prepare_feature_vec(
-                                    {"vec": vec, "concepts": concepts}, a_dim, k_dim)
-                                lp, dp = _predict(w2, model_x, model_c)
-                                lsum += lp
-                                dsum += dp
-                                n += 1
-                                vote = _model_vote(m.get("kind") or "main", lp, dp, has_pos, has_neg)
-                                if vote == "disliked":
-                                    disliked_votes += 1
-                                elif vote == "liked":
-                                    liked_votes += 1
-                                vote_detail.append({
-                                    "id": int(m["id"]),
-                                    "name": m.get("name") or "",
-                                    "kind": m.get("kind") or "main",
-                                    "vote": vote,
-                                    "likeScore": round(lp * 100.0, 1),
-                                    "dislikeScore": round(dp * 100.0, 1),
-                                    "ver": str(m.get("version") or ""),
-                                })
-                            bucket = _bucket_from_vote_counts(liked_votes, disliked_votes)
-                            mean_lp = lsum / n if n else 0.0
-                            mean_dp = dsum / n if n else 0.0
-                            row = _track_snapshot(path)
-                            row.update({
-                                "fingerprint": fp,
-                                "predictedRating": round(5.0 * mean_lp, 2),
-                                "likeScore": round(mean_lp * 100.0, 1),
-                                "dislikeScore": round(mean_dp * 100.0, 1),
-                                "confidence": round(max(mean_lp, mean_dp) * 100.0, 1),
-                                "bucket": bucket,
-                                "likedVotes": liked_votes,
-                                "dislikedVotes": disliked_votes,
-                                "modelCount": n,
-                                "mainVote": next((v["vote"] for v in vote_detail if v.get("kind") == "main"), None),
-                                "voteDetail": vote_detail,
-                                "topConcepts": semantic_lib.top_concepts(sem, 3),
-                                "styleTags": _style_tags(prof, sem, 6),
-                            })
+                            rep = pref_models.build_rep(vec, prof, sem)
+                            agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
+                            row = self._snapshot_cached(path)
+                            row.update(agg)
+                            row["fingerprint"] = fp
                             job["items"].append(row)
                             processed.add(np)
                             proceeded = True
@@ -4855,6 +5655,9 @@ class PreferenceStore:
     def resume_folder_analysis(self, job_id: str = "", directory: Any = "",
                                include_subdirs: bool = True) -> Dict[str, Any]:
         """继续已停止的分析任务：优先复用内存中的断点任务，应用重启后从 partial 缓存续跑。"""
+        gate = self._require_model_deps("喜好分析")
+        if gate:
+            return gate
         models = self._voting_models()
         if not models:
             return {"ok": False, "error": "还没有已发布的模型参与打分，请先在「个人喜好」训练模型并点击「发布」"}
@@ -5434,24 +6237,14 @@ class PreferenceStore:
                                     touched = True
                             except Exception:
                                 pass
-                    if nc and vec is not None:
+                    if nc and (vec is not None or sem is not None):
                         try:
-                            concepts = semantic_lib.model_concepts_from_profile(sem)
-                            use_a = a_dim or len(vec)
-                            use_k = k_dim or semantic_lib.concept_dim()
-                            mx, mc = _prepare_feature_vec({"vec": vec, "concepts": concepts}, use_a, use_k)
-                            lp, dp = _predict(weights, mx, mc)
-                            r["predictedRating"] = round(5.0 * lp, 2)
-                            r["likeScore"] = round(lp * 100.0, 1)
-                            r["dislikeScore"] = round(dp * 100.0, 1)
-                            r["confidence"] = round(max(lp, dp) * 100.0, 1)
-                            if r.get("bucket") not in ("liked", "disliked", "uncertain"):
-                                b = "uncertain"
-                                if has_neg and dp >= 0.55 and (not has_pos or dp >= lp):
-                                    b = "disliked"
-                                elif has_pos and lp >= 0.55 and (not has_neg or lp > dp):
-                                    b = "liked"
-                                r["bucket"] = b
+                            pub_models = self._voting_models()
+                            vctx_list = self._prepare_voter_ctx(pub_models) if pub_models else []
+                            rep = pref_models.build_rep(vec or [], prof, sem)
+                            agg = self._score_with_vctx(rep, vec or [], prof, sem, vctx_list)
+                            r.update(agg)
+                            r["predictedRating"] = round(r.get("likeScore", 0.0) / 20.0, 2)
                             touched = True
                         except Exception:
                             pass

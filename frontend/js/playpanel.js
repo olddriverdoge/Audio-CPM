@@ -934,10 +934,10 @@ function createPlayPanel() {
     if (row.dataset.qi) { Player.playQueueIndex(Number(row.dataset.qi)); return; }
     if (row.dataset.path) {
       const p = row.dataset.path;
-      const dir = Utils.dirname(stripUri(p));
-      // 同步文件浏览上下文，保证下一首/上一首仍按所在目录走。
-      if (dir && typeof App !== 'undefined' && App.browse) App.browse(dir).catch(() => {});
-      PlayMgr.play(p, 0, {quiet: true});
+      const ctxPaths = Array.prototype.map.call(
+        qEl.querySelectorAll('.pf-q[data-path]:not([data-dir])'),
+        el => el.dataset.path || '').filter(Boolean);
+      PlayMgr.play(p, 0, {quiet: true, contextPaths: ctxPaths});
     }
   }, true);
 

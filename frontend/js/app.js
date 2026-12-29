@@ -626,16 +626,77 @@ const App = (() => {
     const p = String(path || '').toLowerCase();
     return !(p.endsWith('.aif') || p.endsWith('.aiff') || p.endsWith('.aifc'));
   }
-  function hifiQueue(path) {
-    const list = playbackList().filter(f => f.path && f.path.indexOf('dav:') !== 0 && hifiPlayable(f.path));
-    const i = list.findIndex(f => f.path === path);
+  /* 会话播放队列：用户是从哪个列表点进来的（曲库/喜好分析/风格挑歌/播放管理/文件浏览），
+     就把那个列表完整记下来作为当前播放上下文。绝不只凭文件浏览器的 bv.visible() 猜队列，
+     否则从其它模块点歌时找不到路径就退回单曲播放，永远放不出下一首。 */
+  let sessionQueuePaths = [];
+  function normTrackP(p) { return String(p || '').replace(/^local:/, ''); }
+  function sameTrackP(a, b) { const x = normTrackP(a), y = normTrackP(b); return !!x && x === y; }
+  function cleanQueuePaths(paths) {
+    const out = [], seen = new Set();
+    (Array.isArray(paths) ? paths : []).forEach(it => {
+      const raw = String((it && it.path) || it || '');
+      if (!raw || raw.indexOf('dav:') === 0 || !isAudioPath(raw)) return;
+      const k = normTrackP(raw);
+      if (!k || seen.has(k)) return;
+      seen.add(k); out.push(raw);
+    });
+    return out;
+  }
+  function setSessionQueue(paths) {
+    const clean = cleanQueuePaths(paths);
+    if (clean.length) sessionQueuePaths = clean;
+    return clean.slice();
+  }
+  function rememberSessionQueue(path, contextPaths) {
+    if (Array.isArray(contextPaths) && contextPaths.length) {
+      setSessionQueue(contextPaths);
+      return sessionQueuePaths.slice();
+    }
+    const bl = playbackList().map(f => f.path);
+    if (path && bl.some(p => sameTrackP(p, path))) {
+      setSessionQueue(bl);
+    } else if (!sessionQueuePaths.length && path && path.indexOf('dav:') !== 0) {
+      sessionQueuePaths = [String(path)];
+    }
+    return sessionQueuePaths.slice();
+  }
+  /* 找当前曲实际所在的列表：优先它所属的上下文会话队列（如果在浏览目录里且会话队列过期，再用浏览列表）；
+     若当前曲不在会话队列里，则回退到文件浏览器可见音频列表（兼容顺序模式跨目录续播语义）。 */
+  function currentContextList(curPath) {
+    const cur = curPath || (typeof Player !== 'undefined' ? Player.current : '') || '';
+    if (cur && sessionQueuePaths.some(p => sameTrackP(p, cur))) return sessionQueuePaths.slice();
+    const bl = playbackList().map(f => f.path);
+    if (cur && bl.some(p => sameTrackP(p, cur))) return bl;
+    if (sessionQueuePaths.length) return sessionQueuePaths.slice();
+    return bl;
+  }
+  function hifiQueue(path, contextPaths) {
+    if (Array.isArray(contextPaths) && contextPaths.length) setSessionQueue(contextPaths);
+    else rememberSessionQueue(path, null);
+    const raw = currentContextList(path || (typeof Player !== 'undefined' ? Player.current : '') || '').filter(
+      f => f && f.indexOf('dav:') !== 0 && hifiPlayable(f)
+    );
+    const list = raw.map(p => ({path: p}));
+    const i = list.findIndex(f => sameTrackP(f.path, path));
     if (i < 0) return null;
-    // 队列给得比可见列表更宽：随机/循环时原生队列要能接得住
-    const from = Math.max(0, i - 40), to = Math.min(list.length, i + 120);
+    // 大目录（>500 首）避免单次跨桥传超大数组；普通列表给全量，保证原生队列连续播放不丢后段
+    const from = list.length > 500 ? Math.max(0, i - 200) : 0;
+    const to = list.length > 500 ? Math.min(list.length, i + 300) : list.length;
     const paths = list.slice(from, to).map(f => f.path);
     return {paths, index: i - from};
   }
   function playMode() {
+    // 一次性迁移：旧版出厂 defaults.json 把 ac2_play_mode 预置成 shuffle，导致用户打开歌单默认随机乱播。
+    // 仅对从未手动切换过顺序模式的用户归位为顺序播放（order），用户手动选过的模式一律尊重。
+    try {
+      if (!Store.get('ac3_order_default_migrated_v1', false)) {
+        Store.set('ac3_order_default_migrated_v1', true);
+        if (!Store.get('ac3_play_mode_user_set', false) && Store.get(K.playMode, 'order') === 'shuffle') {
+          Store.set(K.playMode, 'order');
+        }
+      }
+    } catch (_) {}
     const m = Store.get(K.playMode, 'order');
     return PLAY_MODES.indexOf(m) >= 0 ? m : 'order';
   }
@@ -650,6 +711,7 @@ const App = (() => {
     const i = PLAY_MODES.indexOf(playMode());
     const m = PLAY_MODES[(i + 1) % PLAY_MODES.length];
     Store.set(K.playMode, m);
+    Store.set('ac3_play_mode_user_set', true);
     applyPlayMode();
     Utils.toast('播放模式：' + ({order: '顺序', all: '列表循环', one: '单曲循环', shuffle: '随机'})[m]);
     return m;
@@ -682,7 +744,7 @@ const App = (() => {
         if (!ok) continue;
         const nextList = playbackList();
         if (!nextList.length) continue;
-        PlayMgr.play(nextList[0].path, 0, opts);
+        PlayMgr.play(nextList[0].path, 0, Object.assign({quiet: true, contextPaths: nextList.map(f => f.path)}, opts || {}));
         const msg = (typeof I18n !== 'undefined')
           ? I18n.t('顺序播放：进入下一个目录 {name}').replace('{name}', dirs[i].name || Utils.basename(target))
           : ('顺序播放：进入下一个目录 ' + (dirs[i].name || Utils.basename(target)));
@@ -713,16 +775,45 @@ const App = (() => {
     } catch (_) { return false; }
   }
 
+  function manualNextPaths() {
+    // 手动下一首：当前曲在文件浏览器列表里时按浏览列表走（保留顺序模式跨目录语义）；
+    // 当前曲不在浏览列表里时（从曲库/喜好分析/歌单播放）按它自己的上下文队列走，绝不跳到无关目录第一首。
+    const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
+    const bl = playbackList().map(f => f.path);
+    if (cur && bl.some(p => sameTrackP(p, cur))) return bl;
+    return currentContextList(cur);
+  }
   async function playNext(wrap, opts) {
     if (floatQueueStep(1)) return true;
     if (playMode() === 'shuffle') return playRandom(opts);
-    const list = playbackList().filter(f => f && f.path);
+    const list = manualNextPaths();
     if (!list.length) return false;
-    let i = list.findIndex(f => f.path === Player.current);
-    if (i < 0) i = -1;
-    const next = list[i + 1] || ((wrap || playMode() === 'all') ? list[0] : null);
-    if (next) { PlayMgr.play(next.path, 0, opts); return true; }
-    if (!wrap && playMode() === 'order') {
+    const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
+    let i = cur ? list.findIndex(p => sameTrackP(p, cur)) : -1;
+    const mode = playMode();
+    if (i < 0) {
+      if (!cur) { PlayMgr.play(list[0], 0, Object.assign({contextPaths: list}, opts || {})); return true; }
+      // 队列里暂未找到当前曲（如单曲直开）：若在原生队列里，用原生队列步进
+      try {
+        if (Player.hifiActive && Player.hifiActive() && Player.queueList) {
+          const nq = Player.queueList();
+          const ni = nq.findIndex(p => sameTrackP(p, cur));
+          if (ni >= 0 && (ni + 1 < nq.length || wrap || mode === 'all') && nq.length > 1) {
+            Player.playQueueIndex(ni + 1 < nq.length ? ni + 1 : 0);
+            return true;
+          }
+        }
+      } catch (_) {}
+      Utils.toast('已播放到列表末尾', 'warn');
+      return false;
+    }
+    const next = list[i + 1] || ((wrap || mode === 'all') ? list[0] : null);
+    if (next) {
+      if (sameTrackP(next, cur) && Player.replay) { Player.replay(); return true; }
+      PlayMgr.play(next, 0, Object.assign({contextPaths: list}, opts || {}));
+      return true;
+    }
+    if (!wrap && mode === 'order' && cur && playbackList().some(f => sameTrackP(f.path, cur))) {
       const moved = await playNextFolder(opts);
       if (moved) return true;
     }
@@ -732,29 +823,45 @@ const App = (() => {
   function playPrev(opts) {
     if (floatQueueStep(-1)) return true;
     if (playMode() === 'shuffle') return playRandom(opts);
-    const list = playbackList().filter(f => f && f.path);
+    const list = manualNextPaths();
     if (!list.length) return false;
-    let i = list.findIndex(f => f.path === Player.current);
+    const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
+    let i = list.findIndex(p => sameTrackP(p, cur));
+    if (i < 0) {
+      try {
+        if (Player.hifiActive && Player.hifiActive() && Player.queueList && Player.queueList().length > 1) {
+          const idx = Math.max(0, (Number(Player.remoteIndex) || 0) - 1);
+          Player.playQueueIndex(idx);
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    }
     if (i <= 0) i = list.length;
-    PlayMgr.play(list[i - 1].path, 0, opts);
+    const prev = list[i - 1];
+    if (sameTrackP(prev, cur) && Player.replay) { Player.replay(); return true; }
+    PlayMgr.play(prev, 0, Object.assign({contextPaths: list}, opts || {}));
     return true;
   }
   function playRandom(opts) {
-    const list = playbackList().filter(f => f && f.path);
+    const list = currentContextList((typeof Player !== 'undefined' ? Player.current : '') || '');
     if (!list.length) return false;
-    if (list.length === 1) { PlayMgr.play(list[0].path, 0, opts); return true; }
+    const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
+    if (list.length === 1) {
+      if (sameTrackP(list[0], cur) && Player.replay) Player.replay();
+      else PlayMgr.play(list[0], 0, Object.assign({quiet: true, contextPaths: list}, opts || {}));
+      return true;
+    }
     let n = 0, pick = null;
     do { pick = list[Math.floor(Math.random() * list.length)]; n++; }
-    while (pick.path === Player.current && n < 8);
-    PlayMgr.play(pick.path, 0, opts);
+    while (sameTrackP(pick, cur) && n < 8);
+    PlayMgr.play(pick, 0, Object.assign({contextPaths: list}, opts || {}));
     return true;
   }
-  /* 底部播放条拖动切歌的预计算结果：delta=1 下一首，-1 上一首。
-     在横向手势锁定后立即调用，把结果交给 Player 做预览与松手提交，
-     避免松手时重新计算（随机模式也不会出现预览与实际播放不一致）。 */
+  /* 底部播放条拖动切歌的预计算结果：与实际播放同源（当前上下文队列），避免预览和松手后播放不一致。 */
   function swipeTrackTarget(delta) {
     const d = Number(delta) < 0 ? -1 : 1;
-    const list = playbackList().filter(f => f && f.path);
+    const list = currentContextList((typeof Player !== 'undefined' ? Player.current : '') || '');
     if (!list.length) return null;
     const cur = Player.current;
     const mode = playMode();
@@ -762,26 +869,47 @@ const App = (() => {
       if (list.length <= 1) return null;
       let pick = null, n = 0;
       do { pick = list[Math.floor(Math.random() * list.length)]; n++; }
-      while (pick.path === cur && n < 8);
-      return {path: pick.path, dir: d};
+      while (sameTrackP(pick, cur) && n < 8);
+      return {path: pick, dir: d};
     }
-    const i = list.findIndex(f => f.path === cur);
+    const i = list.findIndex(p => sameTrackP(p, cur));
     if (i < 0 || list.length <= 1) return null;
-    if (d < 0) return {path: list[i <= 0 ? list.length - 1 : i - 1].path, dir: d};
+    if (d < 0) return {path: list[i <= 0 ? list.length - 1 : i - 1], dir: d};
     let next = list[i + 1];
     if (!next && mode === 'all') next = list[0];
-    return next ? {path: next.path, dir: d} : null;
+    return next ? {path: next, dir: d} : null;
   }
   function swipePlay(path) {
     if (!path) return Promise.resolve();
-    return PlayMgr.play(path, 0, {quiet: true});
+    return PlayMgr.play(path, 0, {quiet: true, contextPaths: currentContextList(Player.current)});
   }
   function autoplayNext() {
-    // 自然播完自动切歌必须走 quiet：只换歌更新播放状态，绝不调 openModule('play') 打断/抢走用户当前专注的窗口。
+    // 自然播完自动切歌专用入口（<audio> ended 与原生 ExoPlayer STATE_ENDED 共用）：
+    // 1. 只走 quiet 静默换歌，绝不弹播放管理窗或抢占用户当前专注窗口；
+    // 2. 严格按当前上下文队列推进，前缀 local: 有无都能识别当前曲，绝不把 list[0] 误当下一首；
+    // 3. 同曲重播/单曲循环直接 replay，绝不触发 PlayMgr 的“同曲暂停切换”导致自动循环变暂停。
     const m = playMode();
-    if (m === 'one') { Player.replay(); return true; }
-    if (m === 'shuffle') return playRandom({quiet: true});
-    return playNext(m === 'all', {quiet: true});
+    const cur = (typeof Player !== 'undefined' ? Player.current : '') || '';
+    if (m === 'one') { if (Player.replay) Player.replay(); return true; }
+    const list = currentContextList(cur);
+    if (!list.length) return false;
+    if (m === 'shuffle') {
+      return playRandom({quiet: true, contextPaths: list});
+    }
+    const i = cur ? list.findIndex(p => sameTrackP(p, cur)) : -1;
+    let next = i >= 0 ? list[i + 1] : null;
+    if (!next && m === 'all' && list.length) next = list[0];
+    if (next) {
+      if (sameTrackP(next, cur) && Player.replay) { Player.replay(); return true; }
+      PlayMgr.play(next, 0, {quiet: true, contextPaths: list});
+      return true;
+    }
+    // 顺序模式播到当前队列末尾：仅当当前曲属于正在浏览的文件夹时，延续“进入下一个兄弟目录”的习惯；
+    // 从曲库/喜好分析/歌单起的队列播完即停，不乱跳进无关浏览目录。
+    if (m === 'order' && cur && playbackList().some(f => sameTrackP(f.path, cur))) {
+      return playNextFolder({quiet: true});
+    }
+    return false;
   }
 
   /* 输出格式按后端能力裁剪 */
@@ -1093,7 +1221,7 @@ const App = (() => {
         defW: Math.min(520, window.innerWidth - 24),
         defH: Math.min(560, window.innerHeight - 190),
         minW: 300, minH: 260,
-        onOpen: () => { try { PrefUI.refresh(); PrefUI.loadSemanticDebug(); } catch (_) {} }
+        onOpen: () => { try { PrefUI.refresh(); if (PrefUI.refreshModels) PrefUI.refreshModels(); PrefUI.loadSemanticDebug(); } catch (_) {} }
       });
     }
     MODULE_REGISTRY.browse = {win: 'fw-browse', fw: fwBrowse};
@@ -1117,6 +1245,18 @@ const App = (() => {
         const fa = PrefUI.initAnalysisWindow();
         if (fa) MODULE_REGISTRY.analysis = {win: 'pref-analysis', fw: fa};
       } catch (_) {}
+    }
+    if (typeof DepsCenter !== 'undefined') {
+      try { DepsCenter.init(); } catch (_) {}
+      const fwDeps = createFloatWin({
+        winId: 'fw-deps', headId: 'fw-deps-head', resizeId: 'fw-deps-resize',
+        minId: 'fw-deps-min', storeKey: 'ac3_win_deps',
+        defW: Math.min(540, window.innerWidth - 24),
+        defH: Math.min(580, window.innerHeight - 190),
+        minW: 300, minH: 260,
+        onOpen: () => { try { DepsCenter.refresh(); } catch (_) {} }
+      });
+      MODULE_REGISTRY.deps = {win: 'fw-deps', fw: fwDeps};
     }
     if (typeof createPlayPanel === 'function') playPanel = createPlayPanel();
     MODULE_REGISTRY.play = {win: 'play-float', fw: playPanel};
@@ -1547,7 +1687,7 @@ const App = (() => {
         }
       } catch (_) {}
       return playbackList().slice();
-    }, hifiQueue, toggleModule,
+    }, hifiQueue, setSessionQueue, rememberSessionQueue, currentContextList, toggleModule,
     back, canBack,
     get path() { return currentPath; },
     playViewMode, setPlayViewMode, applyPlayViewClasses,

@@ -37,8 +37,8 @@ android {
         applicationId = "com.github.olddriverdoge.audiocpm$packageSuffix"
         minSdk = 24
         targetSdk = 35
-        versionCode = 211
-        versionName = "0.9.3"
+        versionCode = 212
+        versionName = "0.10.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -96,8 +96,6 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            // 二进制在 CI 里已经 strip 过，别让 AGP 再尝试（构建机没装 NDK 时会告警）
-            keepDebugSymbols += "**/libffmpegbin.so"
         }
     }
 
@@ -147,8 +145,8 @@ dependencies {
     // HiFi 播放：ExoPlayer + MediaSession（通知栏 / 锁屏 / 后台播放）
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-session:1.5.1")
-    // 本地 YAMNet 音乐语义推理（离线 TFLite，不联网）
-    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    // 注意：TFLite 引擎与 YAMNet 模型、FFmpeg 二进制均外置到 GitHub Release 依赖桶（deps-latest），
+    // 通过依赖中心按需下载并在 Python 层用 ctypes C API / 子进程加载，不打包进 APK。
 }
 
 /* APK 输出名与项目一致：Audio-CPM-debug.apk / Audio-CPM-release.apk */

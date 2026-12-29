@@ -19,17 +19,19 @@ const WinTiles = (() => {
   const WIN_ID = {
     browse: 'fw-browse', task: 'fw-task', tree: 'fw-tree', library: 'fw-library',
     pref: 'fw-pref', space: 'fw-space', analysis: 'pref-analysis', play: 'play-float',
-    audio: 'audio-float', meta: 'meta-float', log: 'log-float'
+    audio: 'audio-float', meta: 'meta-float', log: 'log-float', deps: 'fw-deps'
   };
   const LABELS = {
     browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', pref: '个人喜好模型',
-    space: '空间管理', analysis: '分析任务', play: '播放管理', audio: '音频输出', meta: '元数据', log: '日志'
+    space: '空间管理', analysis: '分析任务', play: '播放管理', audio: '音频输出', meta: '元数据', log: '日志',
+    deps: '依赖中心'
   };
   const SHORT = {
     browse: '文件', task: '批处理', tree: '目标', library: '曲库', pref: '喜好',
-    space: '空间', analysis: '分析', play: '播放', audio: '音频', meta: '元数据', log: '日志'
+    space: '空间', analysis: '分析', play: '播放', audio: '音频', meta: '元数据', log: '日志',
+    deps: '依赖'
   };
-  /* 11 个模块各自独立色相，深色底上区分度拉满，避免一排同色文字 */
+  /* 12 个模块各自独立色相，深色底上区分度拉满，避免一排同色文字 */
   const COLOR = {
     browse: '#38bdf8',   // 天青
     task: '#fbbf24',     // 琥珀黄
@@ -41,7 +43,8 @@ const WinTiles = (() => {
     play: '#60a5fa',     // 蓝
     audio: '#2dd4bf',    // 青绿
     meta: '#fb7185',     // 玫瑰红
-    log: '#c4b5fd'       // 淡紫灰（与 library 拉开明度）
+    log: '#c4b5fd',      // 淡紫灰（与 library 拉开明度）
+    deps: '#4ade80'      // 亮草绿（依赖就绪/扩展组件专属色）
   };
   const MODE_TEXT = {auto: '自适应', rows: '分层', grid: '宫格', free: '自由'};
   const MODE_DESC = {

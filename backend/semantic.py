@@ -29,7 +29,7 @@ from . import ffbin
 logger = logging.getLogger("ac2.semantic")
 
 SEMANTIC_MODEL = "yamnet"
-SEMANTIC_VERSION = "yamnet-tflite-1"
+SEMANTIC_VERSION = "yamnet-embed-tflite-2"
 SEMANTIC_LICENSE = "YAMNet Apache-2.0; AudioSet ontology/class map attribution (Google AudioSet)"
 TAG_COUNT = 521
 SAMPLE_RATE = 16000
@@ -170,33 +170,6 @@ def concept_labels() -> List[str]:
     return [c["label"] for c in CONCEPTS]
 
 
-def _find_model() -> str:
-    for p in _MODEL_CANDIDATES:
-        if p and os.path.isfile(p) and os.path.getsize(p) > 100000:
-            return p
-    return ""
-
-
-def _has_local_runtime() -> bool:
-    try:
-        import importlib.util
-        return (importlib.util.find_spec("ai_edge_litert") is not None or
-                importlib.util.find_spec("tflite_runtime") is not None) and bool(_find_model())
-    except Exception:
-        return False
-
-
-def available() -> bool:
-    """语义分析是否可用：Android 原生 TFLite 或开发环境 LiteRT。"""
-    try:
-        from . import native_bridge
-        if native_bridge.semantic_available():
-            return True
-    except Exception:
-        pass
-    return _has_local_runtime()
-
-
 def info() -> Dict[str, Any]:
     return {
         "model": SEMANTIC_MODEL,
@@ -310,169 +283,323 @@ def top_tags(profile: Optional[Dict[str, Any]], k: int = 8,
     return rows[:max(0, int(k))]
 
 
-def _write_sampled_wav(src_path: str, wav_path: str) -> Tuple[int, int]:
-    """按偏好系统的全曲抽样窗口解码 16kHz 单声道 WAV（供 YAMNet 推理）。"""
-    # 延迟导入避免模块循环：preference.py 顶层会 import 本模块。
-    from .preference import _audio_duration_sec, _sample_windows, _read_wav_pcm_windows
-    dur = _audio_duration_sec(src_path)
-    windows = _sample_windows(dur) if dur > 0 else [(0.0, 24.0)]
-    if not windows:
-        windows = [(0.0, 24.0)]
-    if not ffbin.available():
-        raise RuntimeError("ffmpeg 不可用，无法解码语义分析音频")
-    cmd = ffbin.cmd("-v", "error", "-nostdin", "-i", src_path, "-vn",
-                    "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "wav", "-")
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       timeout=120, env=ffbin.ENV)
-    pcm = _read_wav_pcm_windows(p.stdout or b"", windows, out_rate=SAMPLE_RATE)
-    if len(pcm) == 0:
-        raise RuntimeError("语义分析解码为空")
-    # 控制语义帧数，最多约 117 秒；正常全曲预算本来就约 96 秒。
-    max_samples = FRAME_SAMPLES * MAX_FRAMES
-    if len(pcm) > max_samples:
-        pcm = pcm[:max_samples]
-    with wave.open(wav_path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(SAMPLE_RATE)
-        if isinstance(pcm, array.array):
-            w.writeframes(pcm.tobytes())
-        else:
-            w.writeframes(array.array("h", pcm).tobytes())
-    return len(pcm), len(windows)
+
+# ---------------------------------------------------------------------------
+# 模型加载与推理（外置依赖包：YAMNet 完整三输出模型 + TFLite 运行时）
+# ---------------------------------------------------------------------------
+
+SEMANTIC_EMB_DIM = 1024
+ENGINE_PKG_ID = 'yamnet'
+MODEL_REL_PATH = 'yamnet.tflite'
+SO_REL_PATH = 'libtflite.so'
+
+_ENGINE = None
+_ENGINE_KEY = ''
+_LAST_ERROR = ''
+_INFER_LOCK = threading.RLock()
 
 
-def _local_interpreter():
-    global _LOCAL_INTERP
-    if _LOCAL_INTERP is not None:
-        return _LOCAL_INTERP
-    model = _find_model()
-    if not model:
-        raise RuntimeError("YAMNet 模型文件不存在")
-    Interpreter = None
+def _find_model() -> str:
+    """优先取依赖中心已安装模型，其次显式环境变量（开发覆盖），绝不在未安装时伪造可用。"""
+    env_p = os.environ.get('AC2_YAMNET_MODEL') or ''
+    if env_p and os.path.isfile(env_p) and os.path.getsize(env_p) > 100000:
+        return env_p
     try:
-        from ai_edge_litert.interpreter import Interpreter as _I  # type: ignore
-        Interpreter = _I
+        from . import deps
+        p = deps.installed_file(ENGINE_PKG_ID, MODEL_REL_PATH)
+        if p and os.path.isfile(p) and os.path.getsize(p) > 100000:
+            return p
     except Exception:
+        pass
+    return ''
+
+
+def _find_so() -> str:
+    env_so = os.environ.get('AC2_TFLITE_SO') or ''
+    if env_so and os.path.isfile(env_so):
+        return env_so
+    try:
+        from . import deps
+        p = deps.installed_file(ENGINE_PKG_ID, SO_REL_PATH)
+        if p and os.path.isfile(p) and os.path.getsize(p) > 100000:
+            return p
+    except Exception:
+        pass
+    return ''
+
+
+def last_error() -> str:
+    return _LAST_ERROR
+
+
+def _is_android() -> bool:
+    return bool(os.environ.get('AC2_ANDROID') or os.environ.get('ANDROID_ARGUMENT'))
+
+
+def _has_local_runtime() -> bool:
+    if _is_android():
+        return bool(_find_so())
+    try:
+        import importlib.util
+        return (importlib.util.find_spec('ai_edge_litert') is not None or
+                importlib.util.find_spec('tflite_runtime') is not None)
+    except Exception:
+        return False
+
+
+def available() -> bool:
+    """语义与音色引擎是否就绪（模型包 + 对应运行时齐全）。"""
+    return bool(_find_model() and _has_local_runtime())
+
+
+def self_test() -> tuple:
+    """真实加载推理引擎并跑一帧自检信号，返回 (ok, message)。供依赖中心安装/修复后验证。"""
+    if not available():
+        return False, 'YAMNet 模型文件或推理运行时未就绪'
+    try:
+        _get_engine()
+        return True, '模型与推理运行时自检通过'
+    except Exception as e:
+        return False, (str(e) or last_error() or '引擎自检异常')[:160]
+
+
+
+def refresh() -> None:
+    """依赖安装/卸载后重置已加载引擎与路径缓存。"""
+    global _ENGINE, _ENGINE_KEY, _LAST_ERROR
+    with _INFER_LOCK:
+        old = _ENGINE
+        _ENGINE = None
+        _ENGINE_KEY = ''
+        _LAST_ERROR = ''
+        if old is not None:
+            try:
+                if hasattr(old, 'close'):
+                    old.close()
+            except Exception:
+                pass
+
+
+class _PyTFLiteEngine:
+    """开发/云端 Python 运行时（ai_edge_litert / tflite_runtime），输入固定 [15600] float32。"""
+
+    def __init__(self, model_path: str):
+        self._interp = None
         try:
-            from tflite_runtime.interpreter import Interpreter as _I  # type: ignore
-            Interpreter = _I
+            from ai_edge_litert.interpreter import Interpreter as _I  # type: ignore
         except Exception:
-            raise RuntimeError("没有可用的 TFLite Python 运行时（开发环境可安装 ai-edge-litert）")
-    interp = Interpreter(model_path=model, num_threads=2)
-    interp.allocate_tensors()
-    _LOCAL_INTERP = interp
-    return interp
+            try:
+                from tflite_runtime.interpreter import Interpreter as _I  # type: ignore
+            except Exception as e:
+                raise RuntimeError('当前 Python 环境缺少 TFLite 推理运行时（ai_edge_litert）') from e
+        self._interp = _I(model_path=model_path, num_threads=2)
+        self._interp.resize_tensor_input(0, [FRAME_SAMPLES])
+        self._interp.allocate_tensors()
+        inp = self._interp.get_input_details()[0]
+        self._in_idx = inp['index']
+        self._score_idx, self._emb_idx = self._locate_outputs(self._interp.get_output_details())
+
+    @staticmethod
+    def _locate_outputs(details):
+        score_idx = emb_idx = None
+        for i, d in enumerate(details):
+            raw_sh = d.get('shape')
+            sh = list(raw_sh) if raw_sh is not None else []
+            last = int(sh[-1]) if sh else 0
+            if last == TAG_COUNT and score_idx is None:
+                score_idx = d['index']
+            elif last == SEMANTIC_EMB_DIM and emb_idx is None:
+                emb_idx = d['index']
+        if score_idx is None or emb_idx is None:
+            raise RuntimeError('YAMNet 模型输出不符合预期（需要 521 维标签与 1024 维嵌入，实际 %s）'
+                               % [list(d.get('shape')) if d.get('shape') is not None else [] for d in details])
+        return score_idx, emb_idx
+
+    def invoke_frame(self, floats_list):
+        import numpy as np
+        arr = np.asarray(floats_list, dtype=np.float32).reshape(FRAME_SAMPLES)
+        self._interp.set_tensor(self._in_idx, arr)
+        self._interp.invoke()
+        sc = self._interp.get_tensor(self._score_idx).reshape(-1).astype(float).tolist()
+        em = self._interp.get_tensor(self._emb_idx).reshape(-1).astype(float).tolist()
+        return sc[:TAG_COUNT], em[:SEMANTIC_EMB_DIM]
+
+    def close(self):
+        self._interp = None
 
 
-def _local_analyze_wav(wav_path: str) -> Dict[str, Any]:
-    import numpy as np  # 仅开发/云端测试的 Python fallback 使用；APK 内走 Java TFLite
-    with _LOCAL_LOCK:
-        interp = _local_interpreter()
-        inp = interp.get_input_details()[0]
-        out = interp.get_output_details()[0]
-        with wave.open(wav_path, "rb") as w:
-            nch = w.getnchannels()
-            sw = w.getsampwidth()
-            sr = w.getframerate()
-            raw = w.readframes(w.getnframes())
-        if sw != 2 or nch != 1 or sr != SAMPLE_RATE:
-            raise RuntimeError("语义分析 WAV 格式不支持")
-        pcm = array.array("h")
-        pcm.frombytes(raw[: len(raw) - (len(raw) % 2)])
-        n = len(pcm)
-        frames = max(1, int(math.ceil(n / float(FRAME_SAMPLES))))
-        sum_s = np.zeros((TAG_COUNT,), dtype=np.float64)
-        max_s = np.zeros((TAG_COUNT,), dtype=np.float32)
-        actual = 0
-        for fi in range(frames):
-            a = fi * FRAME_SAMPLES
-            b = min(n, a + FRAME_SAMPLES)
-            chunk = np.zeros((FRAME_SAMPLES,), dtype=np.float32)
-            if b > a:
-                chunk[: b - a] = np.asarray(pcm[a:b], dtype=np.float32) / 32768.0
-            interp.set_tensor(inp["index"], chunk.reshape(inp["shape"]))
-            interp.invoke()
-            res = interp.get_tensor(out["index"]).reshape(-1).astype(np.float32)
-            if res.size != TAG_COUNT:
-                raise RuntimeError("YAMNet 输出维度异常: %d" % res.size)
-            sum_s += res.astype(np.float64)
-            max_s = np.maximum(max_s, res)
-            actual += 1
-        mean_s = (sum_s / max(1, actual)).astype(np.float32)
-        return {
-            "ok": True, "frames": actual,
-            "scores": [round(float(x), 5) for x in mean_s.tolist()],
-            "max_scores": [round(float(x), 5) for x in max_s.tolist()],
-        }
+class _CApiEngine:
+    """Android 端：ctypes 直调外置依赖包内 libtflite.so（TFLite C API），零 Java TFLite 依赖。"""
+
+    def __init__(self, so_path: str, model_path: str):
+        from .tflite_capi import TFLiteCInterpreter
+        self._c = TFLiteCInterpreter(so_path, model_path, input_len=FRAME_SAMPLES, num_threads=2)
+        sizes = self._c.output_shapes_floats()
+        score_i = emb_i = None
+        for i, n in enumerate(sizes):
+            if n == TAG_COUNT and score_i is None:
+                score_i = i
+            elif n == SEMANTIC_EMB_DIM and emb_i is None:
+                emb_i = i
+        if score_i is None or emb_i is None:
+            self._c.close()
+            raise RuntimeError('外置 YAMNet 模型输出形状异常: %s' % sizes)
+        self._score_i, self._emb_i = score_i, emb_i
+
+    def invoke_frame(self, floats_list):
+        outs = self._c.invoke(floats_list)
+        return outs[self._score_i][:TAG_COUNT], outs[self._emb_i][:SEMANTIC_EMB_DIM]
+
+    def close(self):
+        if self._c is not None:
+            self._c.close()
 
 
-def _native_analyze_wav(wav_path: str, out_path: str) -> Dict[str, Any]:
-    from . import native_bridge
-    res = native_bridge.semantic_analyze_wav(wav_path, out_path)
-    if not isinstance(res, dict) or not res.get("ok"):
-        raise RuntimeError("原生 YAMNet 推理失败: %s" % (res,))
-    if os.path.isfile(out_path):
-        with open(out_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+def _self_test_engine(eng) -> None:
+    """加载引擎后用一段确定性强度的双音信号自检：输出维度齐全且非全零，防止静默跑出全零特征。"""
+    import math
+    probe = [0.18 * math.sin(2 * math.pi * 330.0 * (i / float(SAMPLE_RATE)))
+             + 0.12 * math.sin(2 * math.pi * 660.0 * (i / float(SAMPLE_RATE)))
+             for i in range(FRAME_SAMPLES)]
+    sc, em = eng.invoke_frame(probe)
+    if len(sc) != TAG_COUNT or len(em) != SEMANTIC_EMB_DIM:
+        raise RuntimeError('YAMNet 自检输出维度异常')
+    if sum(abs(float(x)) for x in sc) <= 1e-6 or sum(abs(float(x)) for x in em) <= 1e-4:
+        raise RuntimeError('YAMNet 自检输出全零，引擎或模型文件异常')
+
+
+def _get_engine():
+    global _ENGINE, _ENGINE_KEY, _LAST_ERROR
+    mp = _find_model()
+    if not mp:
+        _LAST_ERROR = '未安装 YAMNet 模型文件（请到「依赖中心」下载「音乐语义与音色引擎」）'
+        raise RuntimeError(_LAST_ERROR)
+    if _is_android():
+        so = _find_so()
+        if not so:
+            _LAST_ERROR = '未安装 TFLite C 推理库 libtflite.so（请到「依赖中心」修复「音乐语义与音色引擎」）'
+            raise RuntimeError(_LAST_ERROR)
+        key = ('android-capi', mp, so)
     else:
-        data = res
-    if not data.get("scores") or len(data.get("scores") or []) != TAG_COUNT:
-        raise RuntimeError("YAMNet 输出 scores 不完整")
-    return data
+        so = ''
+        key = ('py-litert', mp)
+    with _INFER_LOCK:
+        if _ENGINE is not None and _ENGINE_KEY == key:
+            return _ENGINE
+        old = _ENGINE
+        _ENGINE = None
+        try:
+            eng = _CApiEngine(so, mp) if _is_android() else _PyTFLiteEngine(mp)
+            _self_test_engine(eng)
+            _ENGINE = eng
+            _ENGINE_KEY = key
+            _LAST_ERROR = ''
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            return _ENGINE
+        except Exception as e:
+            _LAST_ERROR = str(e)[:240]
+            logger.warning('YAMNet engine init failed: %s', _LAST_ERROR)
+            raise
+
+
+def _resample_linear(samples, src_sr: int, dst_sr: int = SAMPLE_RATE):
+    if src_sr == dst_sr or not samples:
+        return list(samples)
+    out_n = max(1, int(len(samples) * dst_sr / float(src_sr)))
+    ratio = float(src_sr) / dst_sr
+    out = [0.0] * out_n
+    n = len(samples)
+    for i in range(out_n):
+        pos = i * ratio
+        i0 = int(pos)
+        frac = pos - i0
+        i1 = min(n - 1, i0 + 1)
+        if i0 < n:
+            out[i] = float(samples[i0]) * (1.0 - frac) + float(samples[i1]) * frac
+    return out
+
+
+def analyze_windows(windows_samples, sample_rate: int = SAMPLE_RATE,
+                    mode: str = 'sampled') -> Dict[str, Any]:
+    """对已解码的「逐窗口独立」采样序列做 YAMNet 神经音色嵌入 + 标签推理。
+
+    - 每个窗口内部独立切 0.975s（15600 采样）帧，帧绝不跨两个抽样窗口；
+    - 分数：取全部帧均值 scores 与最大值 max_scores；
+    - 神经音色向量：每帧 1024 维嵌入先做 L2 归一化（消除响度差异），再球面平均并归一化，
+      既抗响度起伏又保留音色/频谱结构。
+    """
+    eng = _get_engine()
+    max_frames_total = 72
+    sum_s = [0.0] * TAG_COUNT
+    max_s = [0.0] * TAG_COUNT
+    emb_sum = [0.0] * SEMANTIC_EMB_DIM
+    n_frames = 0
+    n_win_used = 0
+    with _INFER_LOCK:
+        # 重新取一次，确保锁内引用的是当前引擎实例
+        eng = _ENGINE
+        for seg in windows_samples:
+            if n_frames >= max_frames_total:
+                break
+            seq = list(seg)
+            if sample_rate and int(sample_rate) != SAMPLE_RATE:
+                seq_f = _resample_linear(seq, int(sample_rate), SAMPLE_RATE)
+            else:
+                seq_f = [max(-1.0, min(1.0, float(x) / 32768.0)) for x in seq]
+            seq = seq_f
+            n = len(seq)
+            if n < FRAME_SAMPLES // 3:
+                continue
+            win_got = 0
+            off = 0
+            while off < n and n_frames < max_frames_total:
+                chunk = seq[off:off + FRAME_SAMPLES]
+                if len(chunk) < FRAME_SAMPLES // 3:
+                    break
+                if len(chunk) < FRAME_SAMPLES:
+                    chunk = chunk + [0.0] * (FRAME_SAMPLES - len(chunk))
+                sc, em = eng.invoke_frame(chunk)
+                if len(sc) != TAG_COUNT or len(em) != SEMANTIC_EMB_DIM:
+                    raise RuntimeError('YAMNet 推理输出维度异常')
+                for j in range(TAG_COUNT):
+                    v = float(sc[j])
+                    sum_s[j] += v
+                    if v > max_s[j]:
+                        max_s[j] = v
+                norm = math.sqrt(sum(float(x) * float(x) for x in em)) or 1.0
+                for j in range(min(SEMANTIC_EMB_DIM, len(em))):
+                    emb_sum[j] += float(em[j]) / norm
+                n_frames += 1
+                win_got += 1
+                off += FRAME_SAMPLES
+            if win_got:
+                n_win_used += 1
+    if n_frames == 0:
+        raise RuntimeError('没有可用于 YAMNet 推理的有效音频帧')
+    scores = [round(v / n_frames, 6) for v in sum_s]
+    max_scores = [round(v, 6) for v in max_s]
+    enorm = math.sqrt(sum(v * v for v in emb_sum)) or 1.0
+    emb = [round(v / enorm, 6) for v in emb_sum]
+    concepts = _scores_to_concepts(scores, max_scores)
+    return {
+        'model': SEMANTIC_MODEL, 'version': SEMANTIC_VERSION,
+        'frames': n_frames, 'windows': n_win_used, 'sampleRate': SAMPLE_RATE,
+        'scores': scores, 'max_scores': max_scores, 'emb': emb,
+        'concepts': concepts, 'mode': mode,
+    }
 
 
 def analyze_file(path: str) -> Optional[Dict[str, Any]]:
-    """分析单个音频文件，返回可直接 JSON 持久化的语义画像。"""
-    if not path or not os.path.isfile(path):
-        return None
-    if not available():
-        return None
-    tmp_dir = tempfile.mkdtemp(prefix="ac2_sem_")
-    wav_path = os.path.join(tmp_dir, "in16k.wav")
-    out_path = os.path.join(tmp_dir, "out.json")
+    """从文件分析语义与神经音色嵌入（内部走 16kHz 逐窗口解码，不跨窗拼接）。"""
     try:
-        samples, windows = _write_sampled_wav(path, wav_path)
-        mode = "local"
-        try:
-            from . import native_bridge
-            if native_bridge.semantic_available():
-                data = _native_analyze_wav(wav_path, out_path)
-                mode = "native"
-            else:
-                data = _local_analyze_wav(wav_path)
-        except Exception as e:
-            if mode == "native":
-                # 原生不可用时若开发环境有 LiteRT，可回退；APK 不会走到 Python LiteRT
-                if _has_local_runtime():
-                    data = _local_analyze_wav(wav_path)
-                    mode = "local"
-                else:
-                    raise
-            else:
-                raise
-        scores = [round(float(x or 0.0), 5) for x in (data.get("scores") or [])[:TAG_COUNT]]
-        max_scores = [round(float(x or 0.0), 5) for x in (data.get("max_scores") or scores)[:TAG_COUNT]]
-        if len(scores) < TAG_COUNT:
-            scores.extend([0.0] * (TAG_COUNT - len(scores)))
-        if len(max_scores) < TAG_COUNT:
-            max_scores.extend([0.0] * (TAG_COUNT - len(max_scores)))
-        concepts = _scores_to_concepts(scores, max_scores)
-        return {
-            "model": SEMANTIC_MODEL, "version": SEMANTIC_VERSION,
-            "frames": int(data.get("frames") or 0), "windows": int(windows),
-            "samples": int(samples), "sampleRate": SAMPLE_RATE,
-            "scores": scores, "max_scores": max_scores, "concepts": concepts,
-            "mode": mode,
-        }
+        from . import audiodecode
+        samples_list, _wins, mode = audiodecode.decode_sample_windows(
+            path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
+        return analyze_windows(samples_list, sample_rate=SAMPLE_RATE, mode=mode)
     except Exception as e:
-        logger.warning("semantic analyze failed %s: %s", os.path.basename(path), e)
+        logger.warning('semantic analyze failed %s: %s', os.path.basename(path), e)
         return None
-    finally:
-        try:
-            for p in (wav_path, out_path):
-                if os.path.exists(p):
-                    os.unlink(p)
-            os.rmdir(tmp_dir)
-        except Exception:
-            pass
