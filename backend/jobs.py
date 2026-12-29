@@ -20,28 +20,32 @@ tasks = {}
 tasks_lock = threading.Lock()
 _sem = threading.Semaphore(max(1, int(os.environ.get('AC2_TASK_CONCURRENCY', '1'))))
 _last_persist = 0.0
+_persist_lock = threading.Lock()
 PERSIST_FIELDS = ('id', 'description', 'status', 'created', 'started', 'finished', 'percent', 'error')
 
 
 def _persist(force=False):
     global _last_persist
-    now = time.time()
-    if not force and now - _last_persist < 2.0:
-        return
-    _last_persist = now
-    try:
-        with tasks_lock:
-            data = []
-            for tid, t in tasks.items():
-                item = {k: t.get(k) for k in PERSIST_FIELDS}
-                item['id'] = tid
-                data.append(item)
-        tmp = TASKS_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'tasks': data}, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, TASKS_FILE)
-    except Exception:
-        pass
+    # Serialize snapshot and atomic replacement; concurrent writers must not share .tmp.
+    with _persist_lock:
+        now = time.monotonic()
+        if not force and now - _last_persist < 2.0:
+            return
+        try:
+            with tasks_lock:
+                data = []
+                for tid, t in tasks.items():
+                    item = {k: t.get(k) for k in PERSIST_FIELDS}
+                    item['id'] = tid
+                    data.append(item)
+            tmp = TASKS_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'tasks': data}, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, TASKS_FILE)
+            _last_persist = now
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Failed to persist task history')
 
 
 def load_tasks():
