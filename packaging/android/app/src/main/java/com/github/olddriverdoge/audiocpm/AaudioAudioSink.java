@@ -57,6 +57,14 @@ public final class AaudioAudioSink implements AudioSink {
     private boolean skipSilence;
     private AudioAttributes audioAttributes;
     private boolean positionAdvancingSent;
+    /**
+     * Media3 AudioSink 契约里的「播放意图」（与 DefaultAudioSink.playing 同义）：
+     * play() 置 true，pause()/reset() 置 false，flush()/configure() 不改。
+     * 歌单自动下一首时渲染器保持 STATE_STARTED，不会再调 play()；
+     * 若此时解码器格式变化触发 configure() 重开 AAudio 流，必须凭这个意图自己把新流启动，
+     * 否则硬件流停在 OPEN 态：写入被背压卡死、位置永远停在曲目开头（真机表现为下一首卡在 0–2s 反复重试）。
+     */
+    private boolean playing;
 
     // 给「音频输出」面板读的只读状态
     private static volatile boolean sActive;
@@ -294,8 +302,12 @@ public final class AaudioAudioSink implements AudioSink {
             sDevice = sExclusive ? "AAudio exclusive" : "AAudio shared";
             sError = "";
             nativeSetVolume(h, 1.0f); // 由 Media3 setVolume 覆盖
+            // 新流是 OPEN 态：若当前处于播放意图（歌单自动下一首/解码器重建导致的重配），
+            // 必须立刻拉起，否则本曲永远停在开头（ExoPlayer 不会再补一次 play()）。
+            positionAdvancingSent = false;
+            if (playing) startHardwareLocked();
             Log.i(TAG, "AAudio opened " + actualRate + "Hz/" + actualCh + "ch/fmt=" + actualFmt
-                    + " sharing=" + sharing);
+                    + " sharing=" + sharing + " playing=" + playing);
             return;
         } catch (Throwable t) {
             try { pipeline.reset(); } catch (Throwable ignored) {}
@@ -312,6 +324,9 @@ public final class AaudioAudioSink implements AudioSink {
         sActive = false;
         sFallback = true;
         fallback.configure(inputFormat, specifiedBufferSize, outputChannels);
+        // 回退路径也要继承“正在播放”的意图，否则冷启动时 play() 已先行到达、configure 后退回
+        // DefaultAudioSink 会因它自己的 playing=false 而不出声。
+        if (playing) fallback.play();
     }
 
     private static boolean isIdentityMap(int[] map, int channels) {
@@ -338,17 +353,24 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void play() {
+        playing = true;
         if (nativeActive) {
-            nativeStart(nativeHandle);
-            // Media3 语义：仅在“上次暂停或 flush 之后首次推进播放”时回调一次，
-            // 每次重复 play() 都回调会让时钟层反复重置起播锚点。
-            if (!positionAdvancingSent) {
-                positionAdvancingSent = true;
-                AudioSink.Listener l = listener;
-                if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
-            }
+            startHardwareLocked();
         } else {
             fallback.play();
+        }
+    }
+
+    /** 按“播放意图”启动当前 AAudio 流；nativeStart 幂等，重复调用无副作用。调用方须持有 this 锁。 */
+    private void startHardwareLocked() {
+        if (!nativeActive || nativeHandle == 0) return;
+        nativeStart(nativeHandle);
+        // Media3 语义：仅在“上次暂停或 flush 之后首次推进播放”时回调一次，
+        // 每次重复 play() 都回调会让时钟层反复重置起播锚点。
+        if (!positionAdvancingSent) {
+            positionAdvancingSent = true;
+            AudioSink.Listener l = listener;
+            if (l != null) l.onPositionAdvancing(System.currentTimeMillis());
         }
     }
 
@@ -367,6 +389,8 @@ public final class AaudioAudioSink implements AudioSink {
             ended = false;
             eosQueued = false;
             // 不 flush 硬件流以保留 gapless 听感；位置基准改在下一次 handleBuffer 锚定时对齐当前硬件帧。
+            // 若硬件流此刻并不在推进（被 pause/异常停过），按播放意图重新拉起。
+            if (playing) startHardwareLocked();
         } else {
             fallback.handleDiscontinuity();
         }
@@ -380,6 +404,9 @@ public final class AaudioAudioSink implements AudioSink {
             startMediaTimeUs = Math.max(0, presentationTimeUs);
             lastReturnedPositionUs = C.TIME_UNSET;
             try { nativeReanchor(nativeHandle); } catch (Throwable ignored) {}
+            // 与 DefaultAudioSink.handleBuffer 的 `if (playing) play();` 等价：新段第一帧到达时
+            // 若处于播放意图而硬件流尚未启动（configure/flush/切设备后没有补 play()），在这里补拉起。
+            if (playing) startHardwareLocked();
         }
         try {
             int guard = 0;
@@ -546,7 +573,10 @@ public final class AaudioAudioSink implements AudioSink {
             nativeClose(oldHandle);
             startMediaTimeUs = C.TIME_UNSET;
             lastReturnedPositionUs = C.TIME_UNSET;
-            Log.i(TAG, "AAudio device switched to " + id + " " + ar + "Hz/" + ac + "ch");
+            // 新流同样停在 OPEN 态：播放中切输出设备必须马上拉起，否则进度冻结在原位。
+            positionAdvancingSent = false;
+            if (playing) startHardwareLocked();
+            Log.i(TAG, "AAudio device switched to " + id + " " + ar + "Hz/" + ac + "ch playing=" + playing);
         } catch (Throwable t) {
             sError = String.valueOf(t);
             Log.w(TAG, "AAudio device switch failed", t);
@@ -582,6 +612,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void pause() {
+        playing = false;
         positionAdvancingSent = false;
         if (nativeActive) nativePause(nativeHandle);
         else fallback.pause();
@@ -590,6 +621,8 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized void flush() {
         positionAdvancingSent = false;
+        // 注意：Media3 契约里 flush() 不清“播放意图”（DefaultAudioSink.flush 同样保留 playing），
+        // seek 后由 ExoPlayer 调 play()，或在 handleBuffer 首帧处按 playing 兜底拉起。
         if (nativeActive) {
             nativeFlush(nativeHandle);
             try { pipeline.flush(); } catch (Throwable ignored) {}
@@ -605,6 +638,7 @@ public final class AaudioAudioSink implements AudioSink {
 
     @Override
     public synchronized void reset() {
+        playing = false;
         positionAdvancingSent = false;
         if (nativeActive && nativeHandle != 0) {
             nativeClose(nativeHandle);
@@ -625,6 +659,7 @@ public final class AaudioAudioSink implements AudioSink {
     public synchronized void release() {
         if (released) return;
         released = true;
+        playing = false;
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
             nativeHandle = 0;
