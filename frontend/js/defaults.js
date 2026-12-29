@@ -93,6 +93,8 @@ const Defaults = (() => {
     } catch (_) {}
     const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
     Object.keys(prefs).forEach(key => {
+      // 画布缩放/画布平移强依赖源设备视口（如桌面 1.2x），注入到手机会撑破平铺网格，跨设备不搬。
+      if (key === 'ac3_ui_scale' || key === 'ac3_canvas_pan') return;
       if (hasKey(key)) return;
       const v = prefs[key];
       if (v === null || v === undefined) return;

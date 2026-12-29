@@ -65,11 +65,17 @@ const Logs = (() => {
     arr.push({t: stamp(), level: level || 'info', text: String(text == null ? '' : text)});
     while (arr.length > MAX) arr.shift();
     if (open && key === ns && bodyEl) {
-      // 追加单行，避免整块 innerHTML 重建（日志刷屏时不卡）
+      // 用户在上方翻阅历史时不要被新日志拉回底部；只有本来贴近底部（<48px）才跟随吸底。
+      const stickBottom = (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight) < 48;
       if (bodyEl.querySelector('.detail-empty')) bodyEl.innerHTML = '';
       bodyEl.insertAdjacentHTML('beforeend', lineHtml(arr[arr.length - 1]));
-      bodyEl.scrollTop = bodyEl.scrollHeight;
-      while (bodyEl.children.length > MAX) bodyEl.removeChild(bodyEl.firstChild);
+      while (bodyEl.children.length > MAX) {
+        const first = bodyEl.firstChild;
+        const fh = first && first.getBoundingClientRect ? first.getBoundingClientRect().height : 0;
+        bodyEl.removeChild(first);
+        if (fh > 0 && !stickBottom) bodyEl.scrollTop = Math.max(0, bodyEl.scrollTop - fh);
+      }
+      if (stickBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
     }
   }
 

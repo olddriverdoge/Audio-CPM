@@ -704,6 +704,7 @@ public class MainActivity extends Activity {
                 + "d.setProperty('--sab','" + bottomDp + "px');"
                 + "d.setProperty('--sal','" + leftDp + "px');"
                 + "d.setProperty('--sar','" + rightDp + "px');"
+                + "if(typeof WinTiles!=='undefined'&&WinTiles.scheduleLayout){WinTiles.scheduleLayout(0);}else{window.dispatchEvent(new Event('resize'));}"
                 + "}catch(e){}";
         webView.evaluateJavascript(js, null);
     }

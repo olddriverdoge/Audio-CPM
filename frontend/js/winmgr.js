@@ -106,6 +106,7 @@ const WinMgr = (() => {
   }
 
   function raise(win) {
+    try { if (typeof WinTiles !== 'undefined' && WinTiles.tiledActive && WinTiles.tiledActive()) return; } catch (_) {}
     zTop = Math.max(zTop + 1, zBase);
     win.style.zIndex = String(zTop);
   }
@@ -119,6 +120,9 @@ const WinMgr = (() => {
     const contentSized = !!opts.contentSized;      // 宽度按内容（如移动条），不写死 w/h
     // 系统悬浮窗由原生 WindowManager 负责拖动/缩放，页面内不再抢指针
     const floatLocked = (win.id === 'play-float' && window.__AC2_FLOAT_MODE);
+    const tileManaged = () => {
+      try { return typeof WinTiles !== 'undefined' && typeof WinTiles.tiledActive === 'function' && WinTiles.tiledActive(); } catch (_) { return false; }
+    };
     const geoKey = 'ac3_geo_' + (opts.id || win.id);
     let rect = null;
 
@@ -132,6 +136,7 @@ const WinMgr = (() => {
       return {x: Number(g.x), y: Number(g.y), w: Number(g.w) * z, h: Number(g.h) * z};
     }
     function persist() {
+      if (tileManaged()) return;   // 平铺格位是临时布局，绝不覆盖用户自由几何存储 ac3_geo_*
       if (!rect) return;
       const z = uiScale();
       Store.set(geoKey, {x: Math.round(rect.x), y: Math.round(rect.y),
@@ -139,6 +144,7 @@ const WinMgr = (() => {
                          scale: Math.round(winScale(win) * 100) / 100});
     }
     function apply(remeasure) {
+      if (tileManaged()) return;   // 平铺模式下矩形由 WinTiles 统一计算落位，WinMgr 不夹 minW/minH
       // 已经量过/摆过的窗口，后续 apply() 必须沿用它当前的 rect。
       // 以前这里每次都 readGeo()：用户刚拖完还没落盘时，任何一个操作触发的
       // refresh 都会把窗口弹回上一次保存的尺寸（开一次浮窗后会好，就是那时已落盘）。
@@ -184,6 +190,7 @@ const WinMgr = (() => {
        loose=true 时允许小于模块常规最小尺寸：横屏高度有限时，若仍按
        minH 夹取，右列两个窗会互相压住，反而不如让内容自己滚动。 */
     function place(r, loose) {
+      if (tileManaged()) return;   // 平铺格位只由 WinTiles 落位（如切场景时也不写 minW 撑破格子）
       if (!r) return;
       const base = {x: r.x, y: r.y, w: Math.max(40, r.w), h: Math.max(40, r.h)};
       // loose 只放宽最小尺寸限制（横屏高度有限时仍需要），绝不跳过视口边界夹取
@@ -193,6 +200,7 @@ const WinMgr = (() => {
     }
 
     function fit() {
+      if (tileManaged()) return;
       if (win.classList.contains('hidden')) return;
       // 全局浮窗由原生窗口决定尺寸，页面内不再按视口重排。
       if (floatLocked) return;
@@ -257,6 +265,7 @@ const WinMgr = (() => {
         if (mode === 'drag' || mode === 'pinch') mode = null;
         drag0 = null; pinch0 = null;
       }
+      if (tileManaged()) { ptrs.clear(); mode = null; drag0 = null; pinch0 = null; return; }
       ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
       if (ptrs.size === 2) {
         try { win.setPointerCapture(e.pointerId); } catch (_) {}
@@ -264,6 +273,7 @@ const WinMgr = (() => {
       }
     }
     function onWinMove(e) {
+      if (tileManaged()) { if (mode) { mode = null; drag0 = null; pinch0 = null; } return; }
       if (palmLocked()) return;
       if (!ptrs.has(e.pointerId)) return;
       ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
@@ -320,6 +330,7 @@ const WinMgr = (() => {
     /* 标题栏单指拖动（与上面双指互斥） */
     if (head) {
       head.addEventListener('pointerdown', e => {
+        if (tileManaged()) return;
         if (floatLocked) return;
         if (palmLocked()) return;
         if (e.target.closest('button')) return;
@@ -344,6 +355,7 @@ const WinMgr = (() => {
     /* 右下角单指缩放 */
     if (resize) {
       resize.addEventListener('pointerdown', e => {
+        if (tileManaged()) return;
         if (floatLocked) return;
         if (palmLocked()) return;
         if (!rect) apply();
@@ -353,6 +365,7 @@ const WinMgr = (() => {
         if (e.cancelable) e.preventDefault();
       });
       resize.addEventListener('pointermove', e => {
+        if (tileManaged()) { rz0 = null; return; }
         if (!rz0) return;
         const b0 = bounds();
         rect.w = Math.max(Math.min(minW, b0.right - rect.x), Math.min(rz0.rw + (e.clientX - rz0.x), b0.right - rect.x));
@@ -391,6 +404,7 @@ const WinMgr = (() => {
     /* 只缩放当前窗口：双指在某个模块上捏合时由手形锁代理到这里，
        不修改全局 --ui-scale，其他模块保持原样。 */
     function zoomAt(base, factor, sx, sy, baseScale) {
+      if (tileManaged()) return;
       if (!rect || !base) return;
       // 不是只改窗口尺寸：同时改 --win-scale，让模块里的文字、按钮、列表
       // 和窗口边框一起缩放；其他模块保持原样。
@@ -449,6 +463,7 @@ const WinMgr = (() => {
 
   /* 播放条出现/消失、转屏：重算并夹住所有已展开窗口 */
   function reclampAll(force) {
+    try { if (typeof WinTiles !== 'undefined' && WinTiles.tiledActive && WinTiles.tiledActive()) return; } catch (_) {}
     regs.forEach(r => { try { (force && r.fit) ? r.fit() : r.refresh(); } catch (_) {} });
   }
   /* 转屏：立即 + 120ms + 350ms 三次，避开 WebView 视口尺寸滞后的窗口期。
@@ -471,7 +486,15 @@ const WinMgr = (() => {
     return true;
   }
   function onRotate() {
-    const run = () => { if (vpTrusted()) reclampAll(true); };
+    const run = () => {
+      try {
+        if (typeof WinTiles !== 'undefined' && WinTiles.tiledActive && WinTiles.tiledActive()) {
+          WinTiles.layoutAll();
+          return;
+        }
+      } catch (_) {}
+      if (vpTrusted()) reclampAll(true);
+    };
     run(); setTimeout(run, 120); setTimeout(run, 350);
   }
   window.addEventListener('resize', onRotate);

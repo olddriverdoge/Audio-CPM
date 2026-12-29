@@ -49,15 +49,17 @@
 - 保留全部 **11 个功能模块**与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存）。`scene_store.js` 切场景时关闭旧场景窗口并打开**该场景的全部有效模块**（不再只开第一个模块）。
 - 启用条件 `WinTiles.dockOn()`：宽 `<= 820` 或（高 `<= 520` 且宽 `<= 1100`），且非 `?float=1` / `float-mode` / `float-handoff` / `__AC2_FLOAT_MODE`；命中时 `body` 带 `wt-dock-on` 且**不带 `phone-single`**。
 - 四档布局（`localStorage ac2_win_tile_mode`）：`auto`（默认自适应：竖屏 1 窗满铺[play 方形]、2 窗上下两行、3 窗三行、4 窗 2×2 四宫格、>=5 窗两列网格；横屏最多 `min(4,n)` 列并排）、`rows`（竖屏 N 行全宽/横屏 N 列）、`grid`（>=2 窗恒 2 列宫格）、`free`（自由浮窗叠放，底坞仍可用）。
-- 所有平铺窗口位于 `WinTiles.safeArea()`（顶：场景栏底；底：`#player-bar` 可见顶边与底坞顶边中的更高者；左右含 `--sal`/`--sar`）内且互不重叠；`WinMgr.viewportBounds()` 在 `wt-dock-on` 下委托给 `WinTiles.safeArea()`；平铺分支覆盖窗口 inline `minWidth/minHeight='0'`、`maxWidth/maxHeight='none'` 防 220px 最小宽度撑破四宫格。
-- 底坞交互：点芯片 `.wt-chip-focus` 在非 `free` 模式临时铺满该模块（其余窗口保持打开在底层、芯片全部保留，右侧按钮变为「多窗总览」，再点该芯片或 `#wt-mode` 恢复全部平铺总览）；`free` 模式点芯片置顶唤醒；任何方式关窗（芯片 `×` 调 `App.closeModule`、标题栏 `—`、场景切换）经 `MutationObserver` 同步移除芯片。
-- 播放形态契约：底部条只有原 `#player-bar`，由 `#pf-view` → `.pf-view-item[data-playview]` 切换 `bar-wave`（底部波形 + `#pb-seek` 进度条）/`bar-title`/`window`/`float`。底坞在 `#player-bar` 可见时通过 `--wt-pb-h` 贴在它正上方；`#player-bar` `z-index:2147483100 !important` 高于底坞（`2147482900`）；用户显式打开播放管理窗口且处于 `bar-*` 模式时自动切回 `window`，永不双播放条并存。
+- 所有平铺窗口位于 `WinTiles.safeArea()`（顶：场景栏底；底：`#player-bar` 可见顶边与底坞顶边中的更高者，并纳入 `--sab`；左右含 `--sal`/`--sar`）内且互不重叠；`WinMgr.viewportBounds()` 在 `wt-dock-on` 下委托给 `WinTiles.safeArea()`；平铺分支覆盖窗口 inline `minWidth/minHeight='0'`、`maxWidth/maxHeight='none'` 防 220px 最小宽度撑破四宫格。
+- **布局权责唯一归属（0.9.2）**：`WinTiles.tiledActive()` 为真时，窗口几何只能由 `WinTiles.layoutAll()` 写入；`WinMgr` 的 `persist/apply/fit/place/raise/zoomAt/reclampAll`、单指拖标题栏、双指 pinch、右下角 `.fw-resize` 手柄缩放、`onRotate` 以及 `app.js` 全局画布 pinch/pan 在平铺下全部禁用或委托给 `WinTiles.layoutAll()`，禁止把平铺格位写进 `ac3_geo_*`；`--ui-scale` 在平铺下临时归零（退出恢复），`--sat/--sab/--sal/--sar` 变化经根节点 `style` MutationObserver 与原生显式回调双通道触发重排。
+- 底坞交互：点芯片 `.wt-chip-focus` 在非 `free` 模式临时铺满该模块（0.9.2 起真铺满整个 `safeArea()`，不再对 `play` 套方形；其余已开窗口用 `opacity:0; pointer-events:none` 视觉收起但保持打开状态、芯片全部保留，右侧按钮变为「多窗总览」，再点该芯片或 `#wt-mode` 恢复全部平铺总览）；`free` 模式点芯片置顶唤醒；任何方式关窗（芯片 `×` 调 `App.closeModule`、标题栏 `—`、场景切换）经 `MutationObserver` 同步移除芯片。芯片横向溢出 `.wt-chips` 可视区时，芯片集合或激活芯片变化后自动调 `revealActiveChip()` 仅改 `chipsEl.scrollLeft` 露出当前 `.wt-chip.on`，不调用 `scrollIntoView` 避免带动纵向滚动。
+- 播放形态契约：底部条只有原 `#player-bar`，由 `#pf-view` → `.pf-view-item[data-playview]` 切换 `bar-wave`（底部波形 + `#pb-seek` 进度条）/`bar-title`/`window`/`float`。底坞在 `#player-bar` 可见时通过 `--wt-pb-h` 贴在它正上方；`#player-bar` `z-index:2147483100 !important` 高于底坞（`2147482900`）；`wintiles.js` 通过 `MutationObserver(class)` + `ResizeObserver` 双监听 `#player-bar`，高度变化时刷新 `--wt-pb-h` 使底坞精确贴合播放条顶边；用户显式打开播放管理窗口且处于 `bar-*` 模式时自动切回 `window`，永不双播放条并存。
 - 封面完整：播放窗口在非 VFx 展开且格尺寸 `>=240px` 时居中 `side x side` 方形；`.pf-bg` 与 `#pf-bg .pfx-sub` 一律 `background-size:contain`（保留 `api/cover` 背景图层不删），`pfx-drift`/`pfx-breath` 关键帧缩放永不超过 `scale(1)` 保证封面不裁切。
 - 安全区硬约束：`.hdr` 高度由最后加载的 `workbench.css` 末尾 `body .hdr`（`min-height:calc(37px + var(--sat,0px))`）保证，不能被 `37px` 固定高度吃掉状态栏；全屏选曲页 `.ppk-screen`（`#pref-pick-screen`）与弹层、右键菜单、`#pref-vote-pop` 均避开 `--sat`/`--sal`/`--sar`。
 
 ### 2.3 「喜好分析」三入口职责（重点，不再反复改）
 
 1. **文件浏览 → 「喜好分析」页签**：针对**当前文件夹**的「查看结果 + 触发分析」。结果视图只显示当前目录自己的文件（不含子目录）；「立即分析/继续/加入离线队列」默认覆盖子文件夹。
+   - **滚动契约（0.9.2）**：内嵌结果视图 `#browse-pref-view` 是**唯一纵向滚动容器**（`overflow-y:auto; overscroll-behavior:contain`）；内部三个分组列表 `.pref-result-list` 一律 `max-height:none; overflow:visible`（禁止 350px 内嵌独立滚动 + `contain` 吞掉触屏手势导致回不到顶）；风格标签栏 `.bpv-tags` 横向单行 `nowrap` 横滑；行内 `[data-row-tag]` 标签可点击筛选；列表重绘保持 `scrollTop`、滚动即收起投票浮窗、触屏滑动后 450ms 内抑制行点击防误播（鼠标点行播放/seek 契约不变）。
 2. **任务中心「喜好分析」**：**全局任务视图**。能看到并操作所有任务（含正在运行的立即分析任务），点击「查看」跳到对应文件夹的内嵌视图。
 3. **个人喜好模型**：只管**训练与理解报告**，不掺和文件夹任务。
 

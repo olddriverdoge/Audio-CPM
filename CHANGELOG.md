@@ -1,5 +1,33 @@
 # 更新日志
 
+## 0.9.2（versionCode 210）
+
+- 回归：官方全量回归 API **84/84**、UI **88/88** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 430.5s；较 0.9.1 新增 4 组 CDP 真实触屏回归 `test_touch_092_regressions`）
+
+本版针对真机试用暴露的「喜好分析滑到底部无法回到顶部」及深层隐藏交互 bug 做根因级彻查与重构，全部用 **CDP 真实触屏手势（`Input.dispatchTouchEvent` 带触点 id 的多步滑动与惯性停稳）** 复现、验收并写入官方回归（不再仅用鼠标滚轮代替手指）。
+
+- **喜好分析触屏滑到底回不来顶部（根因修复：消除嵌套纵向滚动）**：
+  - 根因：内嵌结果列表 `.pref-result-list`（`max-height:350px; overflow-y:auto; overscroll-behavior:contain`）在 Chromium 合成器中把触摸手势锁存到最近的滚动节点（即便它内容很少根本滚不动），同时 `overscroll-behavior:contain` 阻断滚动余量向外冒泡，导致手指落在列表区域时外层 `#browse-pref-view` 完全不动（最小对照实验与基线触屏实测卡死在 `scrollTop=256`）。而顶部 20 个风格标签 chip 折行成 4~5 行、窗口内可视高度只剩约 200px，「返回文件」按钮被顶出屏幕无法点击。
+  - 修复：内层 `.pref-result-list` 统一改为 `max-height:none; overflow:visible; overscroll-behavior:auto`，**只保留外层 `#browse-pref-view` 单一纵向滚动容器**（`overscroll-behavior:contain` 防把滚动带出工作台）；`.bpv-tags` 改为横向单行 `nowrap` 横滑（不占多行纵向高度）；`.bpv-meta` 收紧为 12px/1.38。
+  - 任务中心 `.pref-tc-list` 同步取消独立纵向 `overflow:auto` 改为随外层 `.pref-analysis-body` 一起滚动，消除同类嵌套吞手势隐患。
+  - 列表重绘/轮询保持用户当前 `scrollTop`；投票小浮窗在列表滚动时自动收起不再悬空指错歌；触屏位移 >10px 后 450ms 内抑制行点击，彻底杜绝滑列表误切歌（**桌面鼠标点行播放/按比例 seek 的既有契约保持不变**）。
+  - 修复行内风格标签 `[data-row-tag]` 筛选死代码：原先 click 监听首行守卫含 `closest('[data-row-tag]')` 提前 `return`，导致紧随其后的标签筛选分支永远执行不到；现在先处理标签筛选、滑动后抑制点击也生效。
+- **模型弹窗顶穿状态栏 / 底部被手势条压住**：
+  - `.pref-model-sheet` 取消手机端 `width:100vw; height:100dvh; border-radius:0` 直角硬铺全屏，改为 `width:calc(100vw - 14px); height:auto; max-height:calc(100dvh - var(--sat) - var(--sab) - 18px); border-radius:14px`，外层 `.pref-overlay` 按 `--sat/--sab` 留安全区 padding；全屏选曲页 `.ppk-screen` 底部同样纳入 `--sab` 避让。
+- **多窗布局引擎权责归一（WinTiles 与 WinMgr 不再争抢几何）**：
+  - 根因：平铺（`tiledActive()`）下 `WinMgr` 仍在转屏 `reclampAll`、`place` 后 `persist`、窗口按下/拖动/pinch/resize、`app.js` 全局画布 pinch/pan 中生效，把窗口撑回 `minW/minH` 堆在 `y=112` 互相重叠、把窗口拖离格位，并把临时平铺格位写进 `ac3_geo_*` 污染自由模式几何存档。
+  - 修复：平铺模式下 `WinMgr` 的 `persist`/`apply`/`fit`/`place`/`raise`/`zoomAt`/`reclampAll`/单指拖窗/双指缩放/右下角手柄全部让位，`onRotate` 直接走 `WinTiles.layoutAll()`；`raise` 不再把格位 `zIndex` 改回 `400+`、切场景 `place` 不再撑破格子；CSS 隐藏 `.fw-resize` 手柄；`app.js` 全局画布手势在平铺下不响应；`WinTiles` 直接按格位写内联 `left/top/width/height` 并 `sync()` 同步内部状态、不触发 `persist`。
+  - 点芯片临时铺满（`focusMod`）改为**真铺满安全区**（不再对 `play` 套 `fitPlaySquare` 缩成居中方块留下半截其它窗口碎片）；未参与排布的已开窗口用 `opacity:0; pointer-events:none; z-index:20` 视觉收起（不改 `hidden` class，芯片与窗口依然严格一一对应），排布窗口 `zIndex` 规范在 `40+idx`（远低于底部播放条 `2147483100`）。`play` 在非聚焦的单窗 `auto` 布局中仍保持正方形封面窗。
+  - 安全区联动：平铺下 `body.wt-tiled-active` 临时将 `--ui-scale` 预览归零（退出平铺恢复原值，桌面导出的画布缩放不再撑破格子）；`safeArea().bottom` 纳入 `--sab`；原生 `MainActivity.pushInsetsToWeb` 下发 `--sat/--sab/--sal/--sar` 后显式调 `WinTiles.scheduleLayout(0)`，同时 `WinTiles` 自身通过 `MutationObserver` 监听根节点 `style` 中四个安全区变量变化自动重排（即便测试/外部脚本只改 CSS 变量也能立即避让场景栏，`#scene-add` 恢复可点）。
+  - 底坞芯片横向露出：芯片较多溢出横向滚动区时，开/关窗或激活模块变化后自动把当前高亮芯片滚入 `.wt-chips` 可视区（只改 `scrollLeft`、不带动纵向滚动），避免新开模块的芯片藏在右侧「多窗总览」按钮下方看不到；`App.openModule`（含菜单重选已开模块）经 `WinTiles.noteModuleActivated` 同步激活态并露出芯片，点窗口本身也会露出其芯片。
+- **底部播放形态衔接细节**：`#player-bar` 增加 `ResizeObserver`，元数据换行或波形异步加载导致播放条高度变化（即便 `class` 不变）时自动刷新 `--wt-pb-h` 并重排，底坞始终严丝合缝贴在播放条正上方不留缝、不重叠。
+- **日志与默认配置导入隐藏问题**：
+  - `logs.js` 追加日志只在原本位于底部（距底 <48px）时自动吸底；用户上翻阅读历史时新日志不再把视口拽回底部，裁剪顶部超量节点时补偿 `scrollTop`。
+  - `defaults.js` `apply()` 跳过 `ac3_ui_scale` 与 `ac3_canvas_pan`，桌面导出的画布缩放/平移不再注入手机端。
+- **测试契约更新与新增触屏回归**：
+  - `ui_regression.py` 原「内层列表固定 350px 高」旧断言更新为 0.9.2 单滚契约（内层 `maxHeight === 'none'`、`overflowY === 'visible'`，外层 `#browse-pref-view` 滚动，行高仍 65~74px）。
+  - 新增 `test_touch_092_regressions` 4 组真实 CDP 触屏回归：①原生异步改 `--sat` 自动重排不压场景栏与保存场景按钮；②36 首真实合成音频完成喜好分析后，半高双窗与单窗铺满两种形态真实手指滑到底再回顶到 `scrollTop≈0`、`#browse-pref-back` 真点可达、全程零误播放、行内标签筛选生效；③平铺拖标题栏不动、芯片铺满 `play` 真全屏无碎片、回总览无重叠且芯片一一对应；④横竖转屏往返不重叠、模型弹窗关闭键避开 32px 状态栏可点、日志上翻后新日志不抢滚动。
+
 ## 0.9.1（versionCode 209）
 
 - 回归：官方全量回归 API **84/84**、UI **84/84** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 386.4s）；新增 7 组 0.9.1 真点回归（含注入 32px `pointer-events:auto` 模拟安卓状态栏下的顶栏/设置弹窗/全屏选曲真点、1→2→3→4 多窗自适应与四档布局、芯片与窗口开关联动、播放封面方形与底部波形条不冲突、喜好分析内嵌/目录封面回退、AIFF 四种编码 API 与窗口/行/底条三处波形、横屏挖孔 `--sal` 与桌面多窗）及 2 组 API 回归（AIFF 四编码 160 峰值波形、无内嵌封面目录封面回退），并逐张人工复核截图。

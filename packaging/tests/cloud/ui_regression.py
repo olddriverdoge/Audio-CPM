@@ -2540,6 +2540,374 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
         finally:
             ctx.close()
 
+    def test_touch_092_regressions(self):
+        """0.9.2 真实触屏回归：全部使用 CDP Input.dispatchTouchEvent 派发带触点 id 的真实手指滑动，
+        覆盖本轮彻查发现的隐藏 bug（inset 自动重排、喜好分析嵌套滚动拦截/回不到顶、行内标签死代码、
+        平铺拖拽错位、单窗铺满碎片、转屏 WinMgr minW 撑破网格、模型弹窗顶状态栏、日志强制吸底）。"""
+        import httpx
+        import tempfile
+        ctx = self.browser.new_context(
+            locale="zh-CN", viewport={"width": 390, "height": 844},
+            has_touch=True, is_mobile=True, device_scale_factor=1,
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        cdp = ctx.new_cdp_session(page)
+        tstate = [90000]
+
+        def ck(name, fn):
+            try:
+                d = fn() or ""
+                self.ok(name, str(d)[:300])
+            except Exception as exc:
+                tb = traceback.extract_tb(exc.__traceback__)
+                our = [f.lineno for f in tb if f.filename.endswith("ui_regression.py")]
+                loc = ":" + str(our[-1]) if our else ""
+                self.fail(name, f"{type(exc).__name__}{loc}: {str(exc)[:1400]}")
+
+        def swipe(x, y0, y1, steps=12):
+            tstate[0] += 1
+            tid = tstate[0]
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y0, "id": tid}]})
+            for i in range(1, steps + 1):
+                y = y0 + (y1 - y0) * (i / steps)
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y, "id": tid}]})
+                time.sleep(0.018)
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            page.wait_for_timeout(420)
+
+        def touch_scroll_cycle(sel, btn_sel=None, label=""):
+            """真实手指上推浏览（直到接近底部或最多 24 次），再下拉回到顶部。"""
+            def visible_band():
+                return page.evaluate("""(sel) => {
+                  const el = document.querySelector(sel);
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  let botLim = innerHeight;
+                  const sa = (window.WinTiles && WinTiles.safeArea) ? WinTiles.safeArea() : null;
+                  if (sa) botLim = Math.min(botLim, sa.bottom);
+                  const vTop = Math.max(r.top, 48), vBot = Math.min(r.bottom, botLim - 4);
+                  const x = Math.round(Math.max(r.left + 30, Math.min(r.right - 30, r.left + r.width * 0.5)));
+                  return {x, vTop, vBot, visH: vBot - vTop, st: Math.round(el.scrollTop), maxST: Math.round(el.scrollHeight - el.clientHeight)};
+                }""", sel)
+            b0 = visible_band()
+            self.require(b0 and b0["visH"] >= 60, f"{label} scroll band too small: {b0}")
+            down_traj = []
+            peak = 0
+            for _ in range(24):
+                bb = visible_band()
+                if not bb or bb["visH"] < 50:
+                    break
+                span = bb["vBot"] - bb["vTop"]
+                y0 = bb["vTop"] + span * 0.78
+                y1 = bb["vTop"] + span * 0.25
+                swipe(bb["x"], y0, y1)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                down_traj.append(st)
+                peak = max(peak, st)
+                if bb["maxST"] > 30 and st >= bb["maxST"] - 35:
+                    break
+            # 下拉回顶
+            for _ in range(26):
+                bb = visible_band()
+                if not bb or bb["visH"] < 50:
+                    break
+                span = bb["vBot"] - bb["vTop"]
+                y0 = bb["vTop"] + span * 0.22
+                y1 = bb["vTop"] + span * 0.75
+                swipe(bb["x"], y0, y1)
+                st = page.evaluate("(s) => Math.round(document.querySelector(s).scrollTop)", sel)
+                if st <= 3:
+                    break
+            final = page.evaluate("""([sel, btnSel]) => {
+              const el = document.querySelector(sel);
+              const st = Math.round(el ? el.scrollTop : -1);
+              let btnOk = null;
+              if (btnSel) {
+                const btn = document.querySelector(btnSel);
+                if (btn) {
+                  const b = btn.getBoundingClientRect();
+                  const hit = b.width > 0 ? document.elementFromPoint((b.left + b.right) / 2, (b.top + b.bottom) / 2) : null;
+                  btnOk = !!(b.width > 0 && b.height > 0 && b.top >= 34 && b.bottom <= innerHeight && hit && (btn === hit || btn.contains(hit)));
+                }
+              }
+              return {st, playCalls: window.__tPlayCalls || 0, btnOk};
+            }""", [sel, btn_sel])
+            self.require(peak > 120 or (b0["maxST"] > 0 and peak >= b0["maxST"] * 0.8),
+                         f"{label} touch push barely moved scrollTop (peak={peak}, maxST={b0['maxST']}, traj={down_traj})")
+            self.require(final["st"] <= 5,
+                         f"{label} touch pull-back stuck at scrollTop={final['st']} (downPeak={peak}, maxST={b0['maxST']}) — cannot return to top!")
+            if btn_sel:
+                self.require(final["btnOk"], f"{label} key button {btn_sel} unreachable after scrolling back to top: {final}")
+            self.require(final["playCalls"] == 0, f"{label} swiping list accidentally triggered playback {final['playCalls']} times")
+            return f"peak={peak}/{b0['maxST']} -> back to {final['st']}, playCalls=0, btnOk={final['btnOk']}"
+
+        tmp_dir = None
+        try:
+            page.goto(self.base + "/?defaults=0", wait_until="load", timeout=20000)
+            page.evaluate("localStorage.clear(); localStorage.setItem('ac3_defaults_applied','1');")
+            page.reload(wait_until="load", timeout=20000)
+            page.wait_for_function("typeof App !== 'undefined' && typeof WinTiles !== 'undefined'", timeout=15000)
+            page.wait_for_timeout(1000)
+            # 模拟 Android 状态栏 32px 覆盖层 + 原生 evaluateJavascript 异步 setProperty
+            page.evaluate("""() => {
+              const sb = document.createElement('div');
+              sb.id = 'fake-android-statusbar-092';
+              sb.style.cssText = 'position:fixed;left:0;right:0;top:0;height:32px;z-index:2147483647;background:#131c28;pointer-events:auto;';
+              document.body.appendChild(sb);
+              document.documentElement.style.setProperty('--sat', '32px');
+            }""")
+            page.wait_for_timeout(400)
+
+            def ck_inset():
+                page.evaluate("() => { ['browse','play'].forEach(m => App.openModule(m)); WinTiles.setMode('auto'); WinTiles.layoutAll(); }")
+                page.wait_for_timeout(300)
+                # 仅模拟原生 setProperty 修改 --sat（不手动调用 WinTiles），验证自动监听重排
+                page.evaluate("() => { document.documentElement.style.setProperty('--sat', '32px'); document.documentElement.style.setProperty('--sat', '36px'); }")
+                page.wait_for_timeout(300)
+                info = page.evaluate("""() => {
+                  const sbBottom = Math.round(document.getElementById('scene-bar').getBoundingClientRect().bottom);
+                  const wins = ['fw-browse', 'play-float'].map(id => { const el = document.getElementById(id); if (!el || el.classList.contains('hidden')) return null; const r = el.getBoundingClientRect(); return {id, top: Math.round(r.top), bottom: Math.round(r.bottom)}; }).filter(Boolean);
+                  const add = document.getElementById('scene-add');
+                  let addOk = false;
+                  if (add) { const b = add.getBoundingClientRect(); const h = document.elementFromPoint((b.left+b.right)/2, (b.top+b.bottom)/2); addOk = !!(h && (add === h || add.contains(h))); }
+                  return {sbBottom, wins, addOk};
+                }""")
+                for w in info["wins"]:
+                    self.require(w["top"] >= info["sbBottom"] - 3, f"window under scene bar after --sat change without manual layout: {w} sceneBottom={info['sbBottom']}")
+                self.require(info["addOk"], f"#scene-add save-scene button still occluded by window after --sat change: {info}")
+                page.evaluate("() => document.documentElement.style.setProperty('--sat', '32px')")
+                page.wait_for_timeout(200)
+                return f"sceneBar.bottom={info['sbBottom']}, wins={info['wins']}, scene-add clickable"
+            ck("0.9.2触屏① 原生异步改--sat自动触发重排，窗口不压场景栏/保存场景按钮", ck_inset)
+
+            # 准备 36 首不同频率 WAV（内容不同避免指纹去重）并完成后端喜好分析缓存
+            music_dir = Path(self.fx["root"]) / "Touch092Music"
+            music_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(36):
+                f = music_dir / f"touch_track_{i:02d}.wav"
+                with wave.open(str(f), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(22050)
+                    freq = 190 + i * 41
+                    amp = 9000 + (i % 7) * 1300
+                    frames = bytearray()
+                    for n in range(11025):
+                        v = int(amp * math.sin(2 * math.pi * freq * n / 22050) * (0.4 + 0.6 * math.sin(2 * math.pi * 2.0 * n / 22050) ** 2))
+                        frames += struct.pack("<h", v)
+                    wf.writeframes(bytes(frames))
+            cli = httpx.Client(base_url=self.base, timeout=30.0)
+            # 自包含前置：确保有带权重的已发布模型参与打分（单独运行本测试、无 test_preference_ui 前置时自动打标训练发布）
+            if not (cli.get("/api/preference/models").json().get("publishedModels") or []):
+                for i in range(6):
+                    lp = str(music_dir / f"touch_track_{i:02d}.wav")
+                    dp = str(music_dir / f"touch_track_{i + 6:02d}.wav")
+                    cli.post("/api/preference/feedback", json={"path": lp, "action": "like", "rating": 5, "source": "touch_092"})
+                    cli.post("/api/preference/feedback", json={"path": dp, "action": "dislike", "source": "touch_092"})
+                rt = cli.post("/api/preference/train", json={"force": True})
+                self.require(rt.status_code == 200, f"self-contained train HTTP {rt.status_code}: {rt.text[:200]}")
+                for _ in range(120):
+                    st_t = cli.get("/api/preference/train/state").json().get("training") or {}
+                    if not st_t.get("running"):
+                        break
+                    time.sleep(0.5)
+                self.require(st_t.get("phase") == "done", f"self-contained train state: {st_t}")
+                ms = cli.get("/api/preference/models").json().get("models") or []
+                target = next((m for m in ms if m.get("kind") == "main" and m.get("hasWeights")), None) or (ms[0] if ms else None)
+                if target is not None:
+                    cli.post("/api/preference/models/" + str(target["id"]) + "/publish", json={"publish": True})
+            pub_after = cli.get("/api/preference/models").json()
+            self.require(len(pub_after.get("publishedModels") or []) >= 1,
+                         f"self-contained published model missing: {pub_after}")
+            r_an = cli.post("/api/preference/analyze", json={"dir": "local:" + str(music_dir), "includeSubdirs": False})
+            self.require(r_an.status_code == 200, f"analyze HTTP {r_an.status_code}: {r_an.text[:200]}")
+            job_id = str(r_an.json().get("job") or "")
+            import urllib.parse
+            for _ in range(120):
+                st_r = cli.get("/api/preference/analysis_state", params={"dir": "local:" + str(music_dir), "job": job_id}).json()
+                if not st_r.get("running"):
+                    break
+                time.sleep(0.5)
+
+            def ck_pref_touch():
+                page.evaluate("""(d) => {
+                  window.__tPlayCalls = 0;
+                  if (window.PlayMgr && typeof PlayMgr.play === 'function' && !window.__tPlayWrapped) {
+                    const op = PlayMgr.play;
+                    PlayMgr.play = function(){ window.__tPlayCalls++; return op.apply(this, arguments); };
+                    window.__tPlayWrapped = true;
+                  }
+                  App.openModule('browse');
+                  App.browse('local:' + d);
+                }""", str(music_dir))
+                page.wait_for_timeout(500)
+                page.locator("#browse-seg-pref").click()
+                page.wait_for_function("""() => {
+                  const v = document.getElementById('browse-pref-view');
+                  return v && !v.classList.contains('hidden') && v.querySelectorAll('.pref-result-row').length >= 30 &&
+                    (document.getElementById('browse-pref-meta').textContent || '').indexOf('已分析') >= 0;
+                }""", timeout=15000)
+                page.evaluate("() => document.querySelectorAll('#browse-pref-view details').forEach(d => { d.open = true; })")
+                page.wait_for_timeout(400)
+                # 先验证内层无独立滚动 + 行内 [data-row-tag] 筛选已激活（非死代码）
+                tag_test = page.evaluate("""() => {
+                  const styles = [...document.querySelectorAll('#browse-pref-view .pref-result-list')].map(el => getComputedStyle(el).maxHeight + '/' + getComputedStyle(el).overflowY);
+                  const tagEl = document.querySelector('#browse-pref-view [data-row-tag]');
+                  if (!tagEl) return {styles, tagFound: false};
+                  const want = tagEl.getAttribute('data-row-tag');
+                  tagEl.click();
+                  const activeBtn = document.querySelector('#browse-pref-tags .bpv-tag-btn.on');
+                  const onTag = activeBtn ? activeBtn.getAttribute('data-bpv-tag') : null;
+                  const filteredCount = document.querySelectorAll('#browse-pref-view .pref-result-row').length;
+                  // 还原“全部”筛选
+                  const allBtn = document.querySelector('#browse-pref-tags [data-bpv-tag=""]');
+                  if (allBtn) allBtn.click();
+                  return {styles, tagFound: true, want, onTag, filteredCount};
+                }""")
+                self.require(all(s.startswith("none/visible") for s in tag_test["styles"]), f"inner lists still independently scrollable: {tag_test}")
+                self.require(tag_test.get("tagFound") and tag_test.get("onTag") == tag_test.get("want"),
+                             f"inline [data-row-tag] filter is still dead code: {tag_test}")
+
+                # 场景 A：与 play 双窗分层（半高浏览窗，最贴近用户默认场景）
+                page.evaluate("() => { App.openModule('play'); WinTiles.setMode('auto'); WinTiles.layoutAll(); }")
+                page.wait_for_timeout(500)
+                ra = touch_scroll_cycle("#browse-pref-view", "#browse-pref-back", "半高双窗喜好分析")
+
+                # 场景 B：点芯片单窗铺满喜好分析（铺满态不套 fitPlaySquare）
+                page.evaluate("""() => { document.querySelector('.wt-chip [data-wt-focus="browse"]').click(); }""")
+                page.wait_for_timeout(450)
+                rb = touch_scroll_cycle("#browse-pref-view", "#browse-pref-back", "单窗铺满喜好分析")
+                page.evaluate("() => { const b = document.getElementById('wt-mode'); if (b && b.textContent.indexOf('多窗') >= 0) b.click(); }")
+                page.wait_for_timeout(350)
+                return f"half-height[{ra}], full[{rb}], inlineTagFilterOK"
+            ck("0.9.2触屏② 喜好分析半高/铺满真实手指滑到底再回顶部、零误播放、行内标签可筛选", ck_pref_touch)
+
+            def ck_tiling_and_focus():
+                # 平铺下拖标题栏窗口不动
+                page.evaluate("() => { App.openModule('browse'); WinTiles.setMode('auto'); WinTiles.layoutAll(); }")
+                page.wait_for_timeout(450)
+                before = page.evaluate("() => { const r = document.getElementById('fw-browse').getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }")
+                head = page.evaluate("""() => {
+                  const h = document.getElementById('fw-browse-head');
+                  const r = h.getBoundingClientRect();
+                  const b = [...h.querySelectorAll('button')].find(x => { const br = x.getBoundingClientRect(); return br.width > 0; });
+                  const y = Math.round(r.top + r.height / 2);
+                  // 取标题栏文字左侧区域（避开按钮）
+                  const x = Math.min(Math.round(r.right - 24), Math.round(r.left + 55));
+                  return {x, y};
+                }""")
+                tstate[0] += 1
+                tid = tstate[0]
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": head["x"], "y": head["y"], "id": tid}]})
+                for i in range(1, 13):
+                    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": head["x"], "y": head["y"] + 180 * i / 12, "id": tid}]})
+                    time.sleep(0.018)
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+                page.wait_for_timeout(450)
+                after = page.evaluate("() => { const r = document.getElementById('fw-browse').getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; }")
+                self.require(before == after, f"tiled window moved by header drag: {before} -> {after}")
+
+                # 点 play 芯片单窗铺满：真铺满安全区且屏幕中心命中 play 内部（无其它窗口碎片露出）
+                page.evaluate("""() => { document.querySelector('.wt-chip [data-wt-focus="play"]').click(); }""")
+                page.wait_for_timeout(450)
+                foc = page.evaluate("""() => {
+                  const r = document.getElementById('play-float').getBoundingClientRect();
+                  const hit = document.elementFromPoint(Math.round(innerWidth / 2), Math.round(innerHeight / 2));
+                  const sbB = document.getElementById('scene-bar').getBoundingClientRect().bottom;
+                  return {x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height),
+                          sbB: Math.round(sbB), inPlay: !!(hit && hit.closest('#play-float')),
+                          qH: Math.round((document.getElementById('pf-queue') || {getBoundingClientRect:()=>({height:0})}).getBoundingClientRect().height)};
+                }""")
+                self.require(foc["w"] >= 365 and foc["h"] >= 560 and foc["y"] >= foc["sbB"] - 3 and foc["inPlay"],
+                             f"chip focus on play is not a clean full-bleed window: {foc}")
+                # 回到多窗总览：不重叠、芯片与窗口 1:1
+                page.locator("#wt-mode").click()
+                page.wait_for_timeout(450)
+                overview = page.evaluate("""() => {
+                  const ids = ['fw-browse','fw-task','fw-tree','fw-library','fw-pref','fw-space','pref-analysis','play-float','audio-float','meta-float','log-float'];
+                  const open = ids.map(id => { const e = document.getElementById(id); if (!e || e.classList.contains('hidden')) return null; const cs = getComputedStyle(e); if (cs.display === 'none' || cs.opacity === '0') return null; const r = e.getBoundingClientRect(); return {id, x:r.left, y:r.top, r:r.right, b:r.bottom}; }).filter(Boolean);
+                  let overlaps = 0;
+                  for (let i=0;i<open.length;i++) for (let j=i+1;j<open.length;j++) {
+                    const a=open[i], b=open[j];
+                    if (Math.min(a.r,b.r)-Math.max(a.x,b.x) > 3 && Math.min(a.b,b.b)-Math.max(a.y,b.y) > 3) overlaps++;
+                  }
+                  const chips = document.querySelectorAll('#pd-chips .wt-chip').length;
+                  return {openCount: open.length, overlaps, chips};
+                }""")
+                self.require(overview["overlaps"] == 0 and overview["chips"] == overview["openCount"],
+                             f"back to overview broken: {overview}")
+                return f"header drag no-op; play focus full {foc['w']}x{foc['h']} (queue {foc['qH']}px); overview clean {overview['openCount']} windows"
+            ck("0.9.2触屏③ 平铺标题栏拖拽不破坏网格、点芯片单窗真铺满无碎片、回总览正常", ck_tiling_and_focus)
+
+            def ck_rotate_dialog_logs():
+                # 横竖转屏不重叠（验证 WinMgr minW 不再撑破 WinTiles 格位）
+                page.evaluate("() => { ['browse','task','tree','library','play'].forEach(m => App.openModule(m)); WinTiles.setMode('auto'); WinTiles.layoutAll(); }")
+                page.wait_for_timeout(300)
+                res = {}
+                for name, wh in (("landscape", {"width": 844, "height": 390}), ("portrait", {"width": 390, "height": 844})):
+                    page.set_viewport_size(wh)
+                    page.wait_for_timeout(480)
+                    res[name] = page.evaluate("""() => {
+                      const ids = ['fw-browse','fw-task','fw-tree','fw-library','play-float'];
+                      const ws = ids.map(id => { const e = document.getElementById(id); if (!e || e.classList.contains('hidden')) return null; const r = e.getBoundingClientRect(); return {id, x:r.left, y:r.top, r:r.right, b:r.bottom, w:r.width, h:r.height}; }).filter(Boolean);
+                      let overlaps = 0;
+                      for (let i=0;i<ws.length;i++) for (let j=i+1;j<ws.length;j++) {
+                        const a=ws[i], b=ws[j];
+                        if (Math.min(a.r,b.r)-Math.max(a.x,b.x) > 3 && Math.min(a.b,b.b)-Math.max(a.y,b.y) > 3) overlaps++;
+                      }
+                      const sbB = document.getElementById('scene-bar').getBoundingClientRect().bottom;
+                      const outSafe = ws.filter(w => w.y < sbB - 3 || w.x < -3 || w.r > innerWidth + 3).length;
+                      return {overlaps, outSafe, ws};
+                    }""")
+                    self.require(res[name]["overlaps"] == 0 and res[name]["outSafe"] == 0, f"{name} windows overlap/out of safe area: {res[name]}")
+
+                # 模型弹窗不顶状态栏
+                page.evaluate("() => { App.openModule('pref'); }")
+                page.wait_for_timeout(350)
+                page.locator("#pref-model-add-btn").click()
+                page.wait_for_selector("#pref-model-overlay:not(.hidden)", state="visible", timeout=5000)
+                dlg = page.evaluate("""() => {
+                  const c = document.getElementById('pref-model-close');
+                  const r = c.getBoundingClientRect();
+                  const h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                  return {top: Math.round(r.top), bottom: Math.round(r.bottom), hitSelf: !!(h && (c === h || c.contains(h)))};
+                }""")
+                self.require(dlg["top"] >= 32 and dlg["hitSelf"], f"model dialog close button under statusbar: {dlg}")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+                self.require(page.locator("#pref-model-overlay").evaluate("el => el.classList.contains('hidden')"), "model dialog did not close via Escape")
+
+                # 日志往上翻不被新日志强制吸底
+                page.evaluate("() => { Logs.toggle(true); for (let i=0;i<90;i++) Logs.add('info', 'touch092 history line ' + i); }")
+                page.wait_for_timeout(300)
+                lbox = page.evaluate("""() => {
+                  const e = document.getElementById('lf-body');
+                  const r = e.getBoundingClientRect();
+                  return {x: Math.round((r.left + r.right) / 2), t: Math.round(r.top), b: Math.round(r.bottom), st: Math.round(e.scrollTop)};
+                }""")
+                # 手指下拉向上翻历史 4 次
+                for _ in range(4):
+                    swipe(lbox["x"], min(lbox["b"] - 40, lbox["t"] + 60), min(lbox["b"] - 10, lbox["t"] + 200))
+                before_new = page.evaluate("() => Math.round(document.getElementById('lf-body').scrollTop)")
+                page.evaluate("() => { for (let i=0;i<6;i++) Logs.add('info', 'touch092 new incoming ' + i); }")
+                page.wait_for_timeout(150)
+                after_new = page.evaluate("() => Math.round(document.getElementById('lf-body').scrollTop)")
+                page.evaluate("() => Logs.toggle(false)")
+                self.require(before_new > 40 and abs(after_new - before_new) < 50,
+                             f"reading old logs got yanked by new log lines: before={before_new}, after={after_new}")
+                return f"rotate overlap=0; model close y={dlg['top']} (>=32); log scrollTop {before_new}->{after_new} kept"
+            ck("0.9.2触屏④ 横竖转屏不重叠、模型弹窗避让状态栏、日志上翻不被新日志吸底", ck_rotate_dialog_logs)
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            try:
+                shutil.rmtree(Path(self.fx["root"]) / "Touch092Music", ignore_errors=True)
+            except Exception:
+                pass
+
     def test_mobile_layout(self):
         def run():
             mobile = self.browser.new_context(
@@ -3659,6 +4027,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     rowTagCounts: all.map(r => r.querySelectorAll('.pref-tag').length),
                     hasBpm: /bpm/i.test(document.getElementById('browse-pref-view').innerText || ''),
                     listMaxH: [...document.querySelectorAll('#browse-pref-view .pref-result-list')].map(el => getComputedStyle(el).maxHeight),
+                    listOverflowY: [...document.querySelectorAll('#browse-pref-view .pref-result-list')].map(el => getComputedStyle(el).overflowY),
+                    pvOverflowY: getComputedStyle(document.getElementById('browse-pref-view')).overflowY,
                     rowH: all.length ? Math.round(all[0].getBoundingClientRect().height) : 0,
                     tagsBar: document.getElementById('browse-pref-tags').innerText || ''
                   };
@@ -3676,8 +4046,10 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require("视图：仅当前目录" in res["meta"] and "不含子目录" in res["meta"] and
                              "分析范围：含子目录" in res["meta"],
                              f"analysis view meta should separate view scope and analysis scope: {res['meta']}")
-                self.require(all(h in ("350px", "350.0px") for h in res["listMaxH"]) and 65 <= res["rowH"] <= 74,
-                             f"inline lists should stay 5 rows high: {res['listMaxH']} rowH={res['rowH']}")
+                self.require(all(h == "none" for h in res["listMaxH"]) and
+                             all(oy == "visible" for oy in res["listOverflowY"]) and
+                             res["pvOverflowY"] in ("auto", "scroll") and 65 <= res["rowH"] <= 74,
+                             f"0.9.2 single-scroll contract: inner .pref-result-list must not scroll independently (maxHeight=none, overflowY=visible), outer #browse-pref-view scrolls: {res['listMaxH']} {res['listOverflowY']} rowH={res['rowH']}")
                 # 含子目录分析应让子文件夹直接继承结果（含自己的 1 首曲目），而不是漏算子目录
                 nested_cache = page.evaluate("""async (dir) => {
                   const r = await fetch('/api/preference/analysis_cache?dir=' + encodeURIComponent(dir) + '&includeSubdirs=0');
@@ -4330,6 +4702,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_real_defaults_and_orientation()
                 self.fresh_page()
                 self.test_phone_091_regressions()
+                self.fresh_page()
+                self.test_touch_092_regressions()
                 self.fresh_page()
                 self.test_mobile_layout()
                 self.fresh_page()

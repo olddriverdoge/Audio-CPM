@@ -58,6 +58,9 @@ const WinTiles = (() => {
   let layoutTimer = 0, followTimer = 0;
   let lastRenderedSig = '';
   let activeMod = '';
+  let tileSavedScale = null;
+  let lastInsetSig = '';
+  let lastDockRevealSig = '';
   let focusMod = '';           // 非空表示在“临时铺满某窗口”状态；空串为全部窗口平铺总览
   const focusOpenedAt = {};    // 点芯片拉起新窗口时不被“新开窗回总览”逻辑清掉 focusMod
   const wasHiddenMap = {};     // 只响应 hidden 显隐变化，不响应 has-cover / pf-idle-dim 等内部 class 变化
@@ -141,7 +144,8 @@ const WinTiles = (() => {
       } catch (_) {}
     });
     const top = Math.max(Math.round(topBarBottom), Math.round(satPx())) + GAP;
-    let bottom = vh - GAP;
+    const sab = cssVarPx('--sab');
+    let bottom = vh - GAP - sab;
     const pb = document.getElementById('player-bar');
     if (elVisible(pb)) {
       const t = Math.round(pb.getBoundingClientRect().top);
@@ -242,8 +246,26 @@ const WinTiles = (() => {
     const pbVisible = elVisible(pb);
     const pbH = pbVisible ? Math.round(pb.getBoundingClientRect().height) : 0;
     document.documentElement.style.setProperty('--wt-pb-h', pbH + 'px');
+    const isTile = tiledActive();
     document.body.classList.toggle('wt-dock-on', dockOn());
+    document.body.classList.toggle('wt-tiled-active', isTile);
     document.body.classList.remove('phone-single');
+    // 平铺布局矩形按 100% 缩放严丝合缝对齐；若用户曾设全局 uiScale（如桌面 1.2x），
+    // 平铺期间临时预览为 1（不写 Store），退出平铺恢复用户原设置，避免格子被 CSS scale 放大重叠。
+    try {
+      if (typeof App !== 'undefined' && App.currentUiScale && App.previewUiScale) {
+        if (isTile) {
+          const curS = App.currentUiScale();
+          if (Math.abs(curS - 1) > 0.001) {
+            if (tileSavedScale == null) tileSavedScale = curS;
+            App.previewUiScale(1);
+          }
+        } else if (tileSavedScale != null) {
+          App.previewUiScale(tileSavedScale);
+          tileSavedScale = null;
+        }
+      }
+    } catch (_) {}
     document.body.classList.toggle('wt-has-wins', openMods().length > 0);
 
     try {
@@ -266,30 +288,50 @@ const WinTiles = (() => {
           if (focusMod && allOpen.indexOf(focusMod) < 0) focusMod = '';
           const mods = focusMod ? [focusMod] : allOpen;
           const s = safeArea();
-          const cells = computeLayout(mods, s, mode());
-          cells.forEach(c => {
+          // 用户点底坞芯片要求单窗铺满时，给足整个安全区矩形（不再把 play 缩成方块悬在中间）；
+          // 多窗总览态（含只开 1 个 play 的默认态）仍走 computeLayout 保持宫格与封面方形规则。
+          const cells = focusMod
+            ? [{mod: focusMod, x: s.left, y: s.top, w: s.w, h: s.h}]
+            : computeLayout(mods, s, mode());
+          const laidIds = {};
+          cells.forEach(c => { const id = WIN_ID[c.mod]; if (id) laidIds[id] = true; });
+          // 未参与本轮排布的已开窗口（聚焦铺满时的其它窗口）：视觉透明且不接收指针，但保留
+          // hidden class / display / visibility / 尺寸，确保 openMods() 与底坞芯片 1:1 不丢不乱序。
+          Object.keys(WIN_ID).forEach(m => {
+            const id = WIN_ID[m];
+            const el = id && document.getElementById(id);
+            if (!el || laidIds[id]) return;
+            el.style.opacity = '0'; el.style.pointerEvents = 'none'; el.style.zIndex = '20';
+          });
+          cells.forEach((c, idx) => {
             const id = WIN_ID[c.mod];
             const el = id && document.getElementById(id);
             if (!el) return;
             el.style.minWidth = '0px'; el.style.minHeight = '0px';
             el.style.maxWidth = 'none'; el.style.maxHeight = 'none';
+            el.style.opacity = ''; el.style.pointerEvents = '';
+            el.style.zIndex = String(40 + idx);
             try { el.style.setProperty('--win-scale', '1'); } catch (_) {}
-            if (typeof WinMgr !== 'undefined') {
-              const ctl = WinMgr.find(el);
-              if (ctl && ctl.place) { ctl.place({x: c.x, y: c.y, w: c.w, h: c.h}, true); return; }
-            }
-            el.style.left = c.x + 'px'; el.style.top = c.y + 'px';
-            el.style.width = c.w + 'px'; el.style.height = c.h + 'px';
+            // 直接落位样式矩形（经 setRect 语义清 right/bottom），不走 WinMgr.apply/fit，避免 minW/minH 撑破格子
+            el.style.left = Math.round(c.x) + 'px'; el.style.top = Math.round(c.y) + 'px';
+            el.style.width = Math.round(c.w) + 'px'; el.style.height = Math.round(c.h) + 'px';
             el.style.right = 'auto'; el.style.bottom = 'auto';
+            try {
+              if (typeof WinMgr !== 'undefined') {
+                const ctl = WinMgr.find(el);
+                if (ctl && ctl.sync) ctl.sync();
+              }
+            } catch (_) {}
           });
         } else {
           focusMod = '';
-          // 回到自由浮窗 / 桌面多窗时恢复各窗口原本的最小/最大尺寸约束
+          // 回到自由浮窗 / 桌面多窗时恢复各窗口原本的最小/最大尺寸与显示状态
           Object.keys(WIN_ID).forEach(m => {
             const el = document.getElementById(WIN_ID[m]);
             if (!el) return;
             el.style.minWidth = ''; el.style.minHeight = '';
             el.style.maxWidth = ''; el.style.maxHeight = '';
+            el.style.opacity = ''; el.style.pointerEvents = '';
           });
         }
     
@@ -350,6 +392,29 @@ const WinTiles = (() => {
     }
     syncChipActive();
     syncMenuModeButtons();
+    const revealKey = sig + '|' + activeMod;
+    if (revealKey !== lastDockRevealSig) {
+      lastDockRevealSig = revealKey;
+      revealActiveChip();
+    }
+  }
+
+  // 底坞芯片横向溢出时，仅在开/关窗或激活芯片变化后把激活芯片滚进可视区
+  // （只改 chipsEl.scrollLeft，不调 scrollIntoView 以免带动外层窗口纵向滚动）。
+  function revealActiveChip() {
+    try {
+      if (!chipsEl || !activeMod) return;
+      const chip = chipsEl.querySelector('.wt-chip[data-phone-mod="' + activeMod + '"]');
+      if (!chip) return;
+      const cr = chipsEl.getBoundingClientRect();
+      const br = chip.getBoundingClientRect();
+      if (cr.width < 10 || br.width < 10) return;
+      if (br.left < cr.left + 2) {
+        chipsEl.scrollLeft = Math.max(0, chipsEl.scrollLeft - (cr.left - br.left) - 6);
+      } else if (br.right > cr.right - 2) {
+        chipsEl.scrollLeft = chipsEl.scrollLeft + (br.right - cr.right) + 6;
+      }
+    } catch (_) {}
   }
 
   function focusFromChip(mod) {
@@ -513,10 +578,27 @@ const WinTiles = (() => {
         if (!winVisible(m)) return;
         activeMod = m;
         syncChipActive();
+        const rk = openMods().join(',') + '|' + activeMod;
+        if (rk !== lastDockRevealSig) { lastDockRevealSig = rk; revealActiveChip(); }
       }, true);
     });
     const pb = document.getElementById('player-bar');
-    if (pb) new MutationObserver(() => scheduleLayout(20)).observe(pb, {attributes: true, attributeFilter: ['class']});
+    if (pb) {
+      new MutationObserver(() => scheduleLayout(20)).observe(pb, {attributes: true, attributeFilter: ['class']});
+      // 元数据换行/波形异步加载会改变播放条高度而不改 class；ResizeObserver 捕获真实尺寸变化并刷新 --wt-pb-h 与避让
+      if (typeof ResizeObserver !== 'undefined') {
+        let lastPbSize = Math.round(pb.getBoundingClientRect().width) + 'x' + Math.round(pb.getBoundingClientRect().height);
+        new ResizeObserver(entries => {
+          const r = entries[0] && entries[0].contentRect;
+          const sig = r ? (Math.round(r.width) + 'x' + Math.round(r.height)) : '';
+          if (sig && sig !== lastPbSize) {
+            lastPbSize = sig;
+            scheduleLayout(30);
+            setTimeout(() => { if (tiledActive()) applyLayout(); }, 230);
+          }
+        }).observe(pb);
+      }
+    }
   }
 
   function onViewportChange() {
@@ -549,6 +631,20 @@ const WinTiles = (() => {
     }
     window.addEventListener('resize', onViewportChange);
     window.addEventListener('orientationchange', onViewportChange);
+    // 原生 pushInsetsToWeb 通过 evaluateJavascript 异步修改 <html> style 中的 --sat 等变量，
+    // 既不触发 window.resize 也不改 class。这里监听根节点 style 变化，仅当 inset 值真正变化时重排
+    // （比较签名避免 applyLayout 自身写 --wt-pb-h 引发循环）。
+    const readInsetSig = () => {
+      try {
+        const cs = getComputedStyle(document.documentElement);
+        return ['--sat', '--sab', '--sal', '--sar'].map(k => cs.getPropertyValue(k).trim()).join('|');
+      } catch (_) { return ''; }
+    };
+    lastInsetSig = readInsetSig();
+    new MutationObserver(() => {
+      const sig = readInsetSig();
+      if (sig !== lastInsetSig) { lastInsetSig = sig; scheduleLayout(0); }
+    }).observe(document.documentElement, {attributes: true, attributeFilter: ['style']});
     document.addEventListener('ac2:playview', () => { scheduleLayout(30); setTimeout(applyLayout, 220); });
     document.addEventListener('ac2:vfxpanel', () => { scheduleLayout(60); setTimeout(applyLayout, 240); });
     document.addEventListener('visibilitychange', () => {
@@ -566,6 +662,12 @@ const WinTiles = (() => {
     else { syncMenuOpenStates(); syncMenuModeButtons(); }
   }
 
+  function noteModuleActivated(mod) {
+    if (!mod || !WIN_ID[mod] || !winVisible(mod)) return;
+    activeMod = mod;
+    if (inited) applyLayout();
+  }
+
   return {
     init,
     isNarrow,
@@ -575,6 +677,7 @@ const WinTiles = (() => {
     safeArea,
     layoutAll: applyLayout,
     scheduleLayout,
+    noteModuleActivated,
     openMods,
     renderMenu,
     refreshMenu,
@@ -582,3 +685,5 @@ const WinTiles = (() => {
     COLOR
   };
 })();
+// 兼容 window.WinTiles 访问（与顶层 const WinTiles 指向同一实例）
+window.WinTiles = WinTiles;

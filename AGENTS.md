@@ -26,7 +26,10 @@
    - 用户「暂停」是最高优先级意图：任何慢回调、迟到网络响应、状态轮询快照、flush/写缓冲都不得撤销用户暂停或让原生播放器自行 `requestStart`。
    - 通知栏按钮 PendingIntent 遵循 Media3 `ACTION_MEDIA_BUTTON` + `ACTION_DOWN` `KeyEvent` 协议；服务不被 `START_STICKY` 重投播放；`MediaMetadataRetriever` 不在主线程同步读文件；AAudio 写缓冲限时限量让出锁。
 5. **保留全部 11 个功能模块与「场景配置」，窄屏默认多窗同屏而非单主窗（0.9.1 契约）**：窄屏（宽 ≤820px 或高 ≤520 且宽 ≤1100，非 `?float=1`）由 `WinTiles`（`body.wt-dock-on`）把全部已打开窗口自动平铺为分层/宫格（默认 `auto`：2 窗两行、4 窗四宫格，可切 `rows/grid/free`）。禁止再写 `phone-single` 强制只开一个窗、禁止删掉用户模块或场景能力；底部窗口坞芯片与当前真实打开的窗口严格一一对应（关窗即删芯片、带 `×` 关闭），每模块专属 `--mc` 颜色；**严禁自造第三块播放条**——底部播放条只有 `#player-bar`，由播放管理左上角「模式」（`#pf-view` → `bar-wave`/`bar-title`/`window`）控制，底坞在底条可见时自动贴到其上方（`--wt-pb-h`）；播放窗口方形与 `.pf-bg`/`contain` 封面完整不可破坏。
-6. **原生安全区首帧生效**：`MainActivity` 清零 WebView `env(safe-area-inset-*)` 并下发 `--sat`/`--sal`/`--sar`；`.hdr` 必须在最后加载的 `workbench.css` 末尾以 `body .hdr` 保持 `height:auto; min-height:calc(37px + var(--sat,0px))`，严禁固定 `height:37px`；全屏页（如 `.ppk-screen`）、弹层、右键菜单、投票浮窗一律避开 `--sat`/`--sal`/`--sar`。
+6. **原生安全区首帧生效**：`MainActivity` 清零 WebView `env(safe-area-inset-*)` 并下发 `--sat`/`--sab`/`--sal`/`--sar`（下发后显式调 `WinTiles.scheduleLayout(0)`，`WinTiles` 另有根节点 `style` MutationObserver 兜底）；`.hdr` 必须在最后加载的 `workbench.css` 末尾以 `body .hdr` 保持 `height:auto; min-height:calc(37px + var(--sat,0px))`，严禁固定 `height:37px`；全屏页（如 `.ppk-screen`）、弹层（`.pref-overlay` / `.pref-model-sheet`）、右键菜单、投票浮窗一律避开 `--sat`/`--sab`/`--sal`/`--sar`。
+7. **触屏单一纵向滚动与平铺几何唯一归属（0.9.2 红线）**：
+   - 文件浏览「喜好分析」`#browse-pref-view` 是**唯一纵向滚动容器**（`overflow-y:auto; overscroll-behavior:contain`），内部 `.pref-result-list`、任务中心 `.pref-tc-list` 一律 `overflow:visible; max-height:none`（禁止恢复 `350px` 内嵌滚动 + `overscroll-behavior:contain`——Chromium 触摸锁存会锁死在不可滚内层导致滑到底回不来顶）；`.bpv-tags` 横向单行横滑；重绘保持 `scrollTop`、滚动收起投票浮窗、触屏滑动 >10px 后 450ms 内抑制行点击防误播（鼠标点行播放/seek 不变）。
+   - `WinTiles.tiledActive()` 为真时，窗口几何与层级**只能由 `WinTiles.layoutAll()` 写入**：`WinMgr` 的 `persist`/`apply`/`fit`/`place`/`raise`/`zoomAt`/`reclampAll`/拖窗/pinch/手柄缩放全部让位，`onRotate` 走 `WinTiles.layoutAll()`，`app.js` 全局画布 pinch/pan 让位；芯片临时铺满（`focusMod`）真铺满整个 `safeArea()`（含 `--sab` 避让），非排布窗口用 `opacity:0; pointer-events:none` 视觉收起而不改 `hidden`（保持芯片 1:1）。激活或打开模块调 `WinTiles.noteModuleActivated`，横向溢出芯片条只改 `chipsEl.scrollLeft` 露出激活芯片。
 
 ## 3. 改动定位与编辑纪律
 

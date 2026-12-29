@@ -886,7 +886,11 @@ const App = (() => {
 
     hand.addEventListener('click', () => setLocked(!locked));
 
+    const tileActive = () => {
+      try { return typeof WinTiles !== 'undefined' && !!(WinTiles.tiledActive && WinTiles.tiledActive()); } catch (_) { return false; }
+    };
     document.addEventListener('touchstart', e => {
+      if (tileActive()) { pinch = null; pan = null; return; }   // 平铺布局下禁全局画布缩放/平移
       if (!blankTarget(e.target)) return;   // 模块内触摸完全不拦截
       if (locked) {
         pinch = null;
@@ -912,6 +916,7 @@ const App = (() => {
     }, {passive: false, capture: true});
 
     document.addEventListener('touchmove', e => {
+      if (tileActive()) { pinch = null; pan = null; return; }
       if (pinch && e.touches.length >= 2) {
         e.preventDefault();
         const ratio = dist(e.touches) / pinch.d;
@@ -1025,7 +1030,12 @@ const App = (() => {
     }
     try { WinMgr.raise(win); } catch (_) {}
     setTimeout(syncMods, 0);
-    if (typeof WinTiles !== 'undefined' && wasHidden) WinTiles.scheduleLayout(0);
+    if (typeof WinTiles !== 'undefined') {
+      try {
+        if (WinTiles.noteModuleActivated) WinTiles.noteModuleActivated(name);
+        else if (wasHidden && WinTiles.scheduleLayout) WinTiles.scheduleLayout(0);
+      } catch (_) {}
+    }
   }
   function wakeModule(name) {
     const m = MODULE_REGISTRY[name];

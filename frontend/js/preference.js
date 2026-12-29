@@ -1896,6 +1896,8 @@ const PrefUI = (() => {
   }
 
   function renderBrowsePref(data) {
+    const pvKeep = document.getElementById('browse-pref-view');
+    const keepScrollTop = pvKeep ? pvKeep.scrollTop : 0;
     const d = Object.assign({}, data || {});
     const aj = d.activeJob || {};
     if (aj.running) {
@@ -2046,6 +2048,7 @@ const PrefUI = (() => {
     renderResultList(document.getElementById('bpv-liked-list'), liked, 'liked', emptyLiked);
     renderResultList(document.getElementById('bpv-disliked-list'), disliked, 'disliked', emptyDisliked);
     renderResultList(document.getElementById('bpv-uncertain-list'), uncertain, 'uncertain', emptyUncertain);
+    if (pvKeep) pvKeep.scrollTop = keepScrollTop;
     try { Store.set(LAST_ANALYSIS_KEY, {dir: plain(bprefDir), includeSubdirs: bprefInclude}); } catch (_) {}
   }
 
@@ -2296,17 +2299,39 @@ const PrefUI = (() => {
       if (bprefLast) renderBrowsePref(bprefLast);
     });
     const pv = byId('browse-pref-view');
-    if (pv) pv.addEventListener('click', e => {
-      // 行内操作按钮（★/×）与投票芯片、标签各自响应点击，绝不触发歌曲播放或 seek
-      if (e.target.closest('.pref-vote-chip') || e.target.closest('.pref-row-rate') ||
-          e.target.closest('[data-row-tag]') || e.target.closest('button')) {
-        return;
-      }
+    if (pv) {
+      // 触屏上下滑浏览列表时若松手派发 click，抑制其触发播放/seek（鼠标点击完全不受影响）
+      let pvTouchStart = null, pvSwipeSuppressUntil = 0;
+      pv.addEventListener('touchstart', e => {
+        const t = e.touches && e.touches[0];
+        pvTouchStart = t ? {x: t.clientX, y: t.clientY} : null;
+      }, {passive: true, capture: true});
+      pv.addEventListener('touchmove', e => {
+        if (!pvTouchStart) return;
+        const t = e.touches && e.touches[0];
+        if (!t) return;
+        if (Math.hypot(t.clientX - pvTouchStart.x, t.clientY - pvTouchStart.y) > 10) {
+          pvSwipeSuppressUntil = Date.now() + 450;
+        }
+      }, {passive: true, capture: true});
+      pv.addEventListener('touchend', () => { pvTouchStart = null; }, {passive: true, capture: true});
+      // 列表滚动时关闭投票明细小浮窗，避免浮窗悬空指着别的曲目
+      pv.addEventListener('scroll', () => {
+        const vp = document.getElementById('pref-vote-pop');
+        if (vp && !vp.classList.contains('hidden')) closeVotePop();
+      }, {passive: true});
+      pv.addEventListener('click', e => {
+      if (Date.now() < pvSwipeSuppressUntil) { e.preventDefault(); e.stopPropagation(); return; }
+      // 行内风格标签筛选：原先被下面守卫里的 [data-row-tag] 提前 return 拦截成死代码，必须先处理
       const tagBtn = e.target.closest('[data-row-tag]');
       if (tagBtn && pv.contains(tagBtn)) {
         e.preventDefault(); e.stopPropagation();
         bprefTag = (bprefTag === tagBtn.dataset.rowTag) ? '' : tagBtn.dataset.rowTag;
         if (bprefLast) renderBrowsePref(bprefLast);
+        return;
+      }
+      // 行内操作按钮（★/×）与投票芯片各自响应点击，绝不触发歌曲播放或 seek
+      if (e.target.closest('.pref-vote-chip') || e.target.closest('.pref-row-rate') || e.target.closest('button')) {
         return;
       }
       const row = e.target.closest('[data-pref-result-path]');
@@ -2332,7 +2357,8 @@ const PrefUI = (() => {
         return;
       }
       try { if (typeof PlayMgr !== 'undefined' && PlayMgr.play) PlayMgr.play(path, ratio); } catch (_) {}
-    });
+      });
+    }
     document.addEventListener('ac2:browse-changed', e => {
       if (!bprefActive) return;
       const p = e && e.detail && e.detail.path;

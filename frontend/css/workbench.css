@@ -857,3 +857,6 @@ body #batch-confirm{padding-top:calc(var(--sat,0px) + 12px);box-sizing:border-bo
 .modal img{max-height:calc(100dvh - var(--sat,0px) - 16px)}
 /* 任一工作台窗口打开时隐藏首页场景卡片（.scene-home 半透明窗口下不再叠影）；全关窗口后自动恢复 */
 body.wt-has-wins #scene-home{display:none !important}
+
+/* 0.9.2 平铺布局（auto/rows/grid）由 WinTiles 统一排布，隐藏右下角自由缩放手柄避免误拖；free 模式自动恢复 */
+body.wt-tiled-active .fw-resize{display:none !important}
