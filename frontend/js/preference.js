@@ -1540,10 +1540,23 @@ const PrefUI = (() => {
     const fmt = String(t.format || '').trim();
     if (fmt) side.push(fmt.toUpperCase());
     const tags = isPending ? [] : rowTags(t);
-    const icon = t.hasCover
-      ? '<span class="lib-row-ico thumb"><span class="lib-ico-fb">♪</span><img class="lib-thumb" data-thumb="' +
-        esc(Api.thumbUrl(p, 48)) + '" alt="" onerror="ThumbMgr.onError(this)"></span>'
-      : '<span class="lib-row-ico">' + (isPending ? '…' : (bucket === 'liked' ? '♪' : (bucket === 'disliked' ? '×' : '·'))) + '</span>';
+    // 分析结果行一律渲染封面缩略图（96px 适配高分屏）：优先内嵌封面，没有内嵌封面再回退目录封面图，
+    // 两者都没有时 onCoverError 隐藏 <img> 露出底下的桶占位符，不再因 hasCover 缓存字段缺失直接显示色块。
+    const fbChar = isPending ? '…' : (bucket === 'liked' ? '♪' : (bucket === 'disliked' ? '×' : '·'));
+    let dirRef = '';
+    try {
+      if (p.indexOf('local:') === 0) {
+        const pd = p.slice(6).replace(/\/[^/]*$/, '') || '/';
+        dirRef = 'local:' + pd;
+      } else if (p.indexOf('dav:') === 0) {
+        dirRef = p.replace(/\/[^/]*$/, '');
+      }
+    } catch (_) {}
+    const folderCover = dirRef ? Api.folderCoverUrl(dirRef) : '';
+    const icon = '<span class="lib-row-ico thumb"><span class="lib-ico-fb">' + fbChar + '</span>' +
+      '<img class="lib-thumb" data-thumb="' + esc(Api.thumbUrl(p, 96)) + '"' +
+      (folderCover ? ' data-fbcover="' + esc(folderCover) + '"' : '') +
+      ' alt="" loading="lazy" onerror="ThumbMgr.onCoverError(this)"></span>';
     const tagsHtml = tags.length
       ? '<span class="pref-result-tags">' + tags.map(x => '<span class="pref-tag" data-row-tag="' + esc(x) + '" title="点击按「' + esc(x) + '」筛选">' + esc(x) + '</span>').join('') + '</span>'
       : '';
@@ -1686,7 +1699,8 @@ const PrefUI = (() => {
         detail ? voteNames(abstain, 'vc-abstain') : '<span class="pref-vote-none">—</span>');
 
     pop.classList.remove('hidden');
-    const pad = 10;
+    const satTop = Math.max(0, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sat')) || 0);
+    const pad = 10, padTop = 10 + satTop;
     const r = chip.getBoundingClientRect();
     pop.style.left = '0px';
     pop.style.top = '0px';
@@ -1700,8 +1714,8 @@ const PrefUI = (() => {
     }
     if (x + w > window.innerWidth - pad) x = window.innerWidth - pad - w;
     if (x < pad) x = pad;
-    if (y + h > window.innerHeight - pad) y = (r.top - h - 8 >= pad) ? (r.top - h - 8) : Math.max(pad, window.innerHeight - pad - h);
-    if (y < pad) y = pad;
+    if (y + h > window.innerHeight - pad) y = (r.top - h - 8 >= padTop) ? (r.top - h - 8) : Math.max(padTop, window.innerHeight - pad - h);
+    if (y < padTop) y = padTop;
     pop.style.left = Math.round(x) + 'px';
     pop.style.top = Math.round(y) + 'px';
     pop.style.visibility = '';

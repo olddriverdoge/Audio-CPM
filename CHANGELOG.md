@@ -1,5 +1,31 @@
 # 更新日志
 
+## 0.9.1（versionCode 209）
+
+- 回归：官方全量回归 API **84/84**、UI **84/84** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 386.4s）；新增 7 组 0.9.1 真点回归（含注入 32px `pointer-events:auto` 模拟安卓状态栏下的顶栏/设置弹窗/全屏选曲真点、1→2→3→4 多窗自适应与四档布局、芯片与窗口开关联动、播放封面方形与底部波形条不冲突、喜好分析内嵌/目录封面回退、AIFF 四种编码 API 与窗口/行/底条三处波形、横屏挖孔 `--sal` 与桌面多窗）及 2 组 API 回归（AIFF 四编码 160 峰值波形、无内嵌封面目录封面回退），并逐张人工复核截图。
+
+回归目标：撤销 0.9.0 手机「单主窗 + 自造迷你播放条」错误方向，回到并强化原有多窗口工作台、原「模式」底部波形条与封面体系；修复状态栏遮挡、喜好分析封面与 AIFF 波形。全部 11 个功能模块与「场景配置」原样保留。
+
+- **状态栏安全区首帧生效、弹层/全屏页不再被状态栏挡住**：
+  - 原生 `MainActivity` 清零 WebView `env(safe-area-inset-*)`，真实状态栏高度通过 `--sat`（含 `--sal`/`--sar` 横向挖孔）下发；在**最后加载的 `workbench.css` 末尾**以 `body .hdr` 权威规则取消固定 `height:37px`（改为 `height:auto; min-height:calc(37px + var(--sat,0px))`），避免 `overlays.css` 后加载或固定 `37px` 把状态栏高度吃掉。
+  - 场景栏、`.sheet-overlay`/`.sheet`（设置等弹层）、`#menu-overlay`、`#batch-confirm`、模块菜单、`treeview` 右键菜单、模型投票小浮窗 `#pref-vote-pop` 全部纳入 `--sat` 纵向边界；全屏选曲页 `.ppk-screen`（`#pref-pick-screen`）显式 `padding-top:var(--sat,0px); padding-left/right:var(--sal/--sar); height:100dvh`，顶部「取消 / 完成」按钮在真机状态栏下方直接可点。
+  - 有任一模块窗口打开时加 `body.wt-has-wins` 隐藏底层 `#scene-home` 首页卡片，不再透过半透明浮窗叠出文字残影；全部窗口关闭后自动恢复首页卡片。
+- **多窗口同屏回归（新模块 `wintiles.js` / `WinTiles`，彻底删除 `phonework.js` 与 `phone-single`）**：
+  - 手机竖屏与横屏（宽 ≤820px 或高度 ≤520 且宽 ≤1100，非 `?float=1`）进入 `body.wt-dock-on`：所有打开窗口统一由 `WinTiles` 自动排布，窗口之间互不重叠，且全部落在场景栏底与底坞（或底部播放条，取更高者）之间、并避开 `--sal`/`--sar` 横屏挖孔的安全区内；桌面宽屏保持 `WinMgr` 自由多窗不变。
+  - 四档布局记忆在 `ac2_win_tile_mode`：**自适应 `auto`（默认）**（竖屏 1 窗满铺[播放窗按封面方形居中]、2 窗上下两行、3 窗三行、4 窗 2×2 四宫格、≥5 窗两列网格；横屏并排分列）、**分层 `rows`**、**宫格 `grid`**、**自由 `free`**（自由叠放）。点击底坞右侧模式键循环切换，或在底坞 `＋` 菜单顶部四枚胶囊按钮直选。
+  - 场景切换（`scene_store.js`）恢复场景内**全部有效模块**同屏打开（不再只开场景第一个模块），并清掉上一场景遗留窗口；新从外面打开模块时自动回到「多窗总览」，点底坞芯片临时铺满当前模块（按钮变「多窗总览」再点即恢复全部同屏）。
+- **底部窗口坞与窗口严格联动、专属配色、可删除**：
+  - `#phone-module-dock` 底坞只由三段组成：左侧 `＋`（`#wt-add` 模块菜单，含四档布局胶囊 + 11 个彩色圆点模块项）、中间 `#pd-chips`（当前已打开窗口芯片 `.wt-chip[data-phone-mod]`，每个模块固定专属主题色 `--mc` 圆点/边框/底色）、右侧布局模式键（`#wt-mode`）。**没有第三块、没有 `#pd-mini` 迷你播放条、没有 `#pd-all` 旧抽屉**。
+  - 芯片与真实打开的窗口严格一一对应：无论从芯片 `×`（调 `App.closeModule`）、窗口右上角 `—`、场景切换、返回手势关闭窗口，对应芯片立即消失；再打开立即出现。同一时刻按钮数量不随历史打开次数无限增长。
+- **播放管理封面方形完整 + 底部波形条唯一原入口（不冲突）**：
+  - 撤销自造底部迷你条；底部播放条只认原「播放管理 → 左上角 模式（`#pf-view`）→ 底部 · 波形图（`.pf-view-item[data-playview="bar-wave"]`）/ 底部 · 仅歌名（`bar-title`）/ 窗口 / 悬浮」。底部波形模式沿用原生 `#player-bar`（含 `<img id="pb-wave-base">` 真实波形与 `<input type="range" id="pb-seek">` 进度调节），底坞自动抬到 `#player-bar` 正上方（`--wt-pb-h`），绝不遮挡底部 20px 热区。
+  - 用户显式打开「播放管理窗口」且当前处于底部条模式时自动切回 `window` 模式，**绝不同时出现底部条和窗口两个播放条**。
+  - `auto/rows` 模式下 `play` 窗口可用空间 ≥240px 时居中排成 `min(格宽,格高)` 正方形；`.pf-bg`（背景封面）与 `.pfx-sub`（VFX 封面层）统一 `background-size:contain; background-repeat:no-repeat; background-position:center`，漂移动画缩放上限 `scale(1)`，封面完整不裁切。
+- **喜好分析封面与 AIFF 波形补齐**：
+  - 喜好分析曲目行（`preference.js` `resultRowHtml`）统一挂载 `lib-thumb`：优先内嵌封面 `/api/thumb`，失败或无内嵌封面自动回退所在文件夹封面 `/api/folder_cover`（`ThumbMgr.onCoverError`），底层保留占位图标；缩略图正常显示，`?thumb`/`folder_cover` 接口 404 兜底走图标（不新增 console 500）。
+  - `backend/waveform.py` 新增 `_peaks_aiff` 纯 Python 直读 AIFF/AIFC（mmap 大端/小端 `sowt` 16/24/32bit PCM 逐帧抽峰，单文件约 20ms，不依赖 ffmpeg 启动开销）；`backend/aiff.py` `parse_header` 白名单补齐 `twos`/`in24`/`in32`/`fl32`/`FL32`/`fl64` 以便后端流式 WAV 重封装兼容大端整数编码；AIFF 波形缓存版本升级 `v4|`。
+  - 安卓内置 ffmpeg 构建脚本（`packaging/android/ffmpeg/build_ffmpeg_android.sh`）解码器白名单补齐 `pcm_s32be`/`pcm_f32be`（AIFF 32bit/浮点），编码器补 `pcm_s24be`；CI `.github/workflows/build-gradle.yml` 加入 AIFF/PCM 组件存在性校验。
+
 ## 0.9.0（versionCode 208）
 
 - 回归：官方全量回归 API 82/82、UI 77/77 全部 PASS（page_errors=0、console_errors=0）；另在 390×844、1280×900、844×390 三视口真实鼠标点击点遍全部 11 个功能模块与场景配置，校验手机单主窗/底部模块坞不遮挡与弹层安全视口，并人工复核模型卡、全屏选曲、投票浮窗、VFx 截图。

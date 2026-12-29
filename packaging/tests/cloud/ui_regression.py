@@ -2112,6 +2112,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 """(winMapStr) => {
                 const WM = eval('(' + winMapStr + ')');
                 const phoneSingle = document.body.classList.contains('phone-single');
+                const wtOn = document.body.classList.contains('wt-dock-on');
                 const isVis = el => { if (!el || el.classList.contains('hidden')) return false; const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 20; };
                 const ids = {};
                 Object.keys(WM).forEach(m => { const el = document.getElementById(WM[m]); if (isVis(el)) ids[m] = WM[m]; });
@@ -2123,9 +2124,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 if (bar && getComputedStyle(bar).display !== 'none') topSafe = Math.round(bar.getBoundingClientRect().bottom);
                 let bottomSafe = window.innerHeight;
                 const pb = document.getElementById('player-bar');
-                if (pb && !pb.classList.contains('hidden')) { const t = Math.round(pb.getBoundingClientRect().top); if (t > topSafe + 40) bottomSafe = Math.min(bottomSafe, t); }
+                if (isVis(pb)) { const t = Math.round(pb.getBoundingClientRect().top); if (t > topSafe + 40) bottomSafe = Math.min(bottomSafe, t); }
                 const dock = document.getElementById('phone-module-dock');
-                if (phoneSingle && dock && getComputedStyle(dock).display !== 'none') { const dt = Math.round(dock.getBoundingClientRect().top); if (dt > topSafe + 40) bottomSafe = Math.min(bottomSafe, dt); }
+                if (wtOn && isVis(dock)) { const dt = Math.round(dock.getBoundingClientRect().top); if (dt > topSafe + 40) bottomSafe = Math.min(bottomSafe, dt); }
                 const outside = [];
                 for (const x of rs) {
                   if (x.r.left < -2 || x.r.right > window.innerWidth + 2 || x.r.top < topSafe - 3 || x.r.bottom > bottomSafe + 3) {
@@ -2140,54 +2141,73 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                   if (iw > 6 && ih > 6) overlaps.push(rs[i].m + '/' + rs[j].m);
                 }
                 const dockVis = isVis(document.getElementById('phone-module-dock'));
-                return {phoneSingle, count: rs.length, mods: rs.map(x => x.m), outside, overlaps, topSafe, bottomSafe, dockVis, vw: window.innerWidth, vh: window.innerHeight};
+                const chipCount = document.querySelectorAll('#pd-chips .wt-chip').length;
+                return {phoneSingle, wtOn, count: rs.length, mods: rs.map(x => x.m), outside, overlaps, topSafe, bottomSafe, dockVis, chipCount, vw: window.innerWidth, vh: window.innerHeight};
             }""",
                 WIN_MAP_JS,
             )
             if expect_phone is True:
-                self.require(st["phoneSingle"] is True and st["dockVis"] is True,
-                             f"{label}: phone viewport must be in phone-single mode with module dock: {st}")
-                self.require(st["count"] == 1 and not st["outside"] and not st["overlaps"],
-                             f"{label}: phone single main window must show exactly 1 window inside safe viewport: {st}")
+                self.require(st["wtOn"] is True and st["phoneSingle"] is False and st["dockVis"] is True,
+                             f"{label}: phone viewport must use WinTiles wt-dock-on with dock (never phone-single): {st}")
+                self.require(st["count"] >= 1 and not st["outside"] and not st["overlaps"],
+                             f"{label}: phone open windows must be inside safe viewport and non-overlapping: {st}")
             elif expect_phone is False:
-                self.require(st["phoneSingle"] is False, f"{label}: 844px landscape should keep multi-window workbench: {st}")
+                self.require(st["phoneSingle"] is False, f"{label}: landscape should keep multi-window workbench: {st}")
                 self.require(st["count"] >= 2 and not st["overlaps"] and not st["outside"],
                              f"{label}: landscape multi-window overlap/geometry failure: {st}")
             return st
 
-        def switch_via_dock_to_different_module():
-            cur_mods = page.evaluate("App.openModules()")
-            chips = page.locator("#pd-chips .pd-chip[data-phone-mod]")
+        def focus_existing_via_chip():
+            chips = page.locator("#pd-chips .wt-chip[data-phone-mod] .wt-chip-focus")
             n = chips.count()
-            picked = None
-            for i in range(n):
-                m = chips.nth(i).get_attribute("data-phone-mod")
-                if m and m not in cur_mods:
-                    picked = m
-                    chips.nth(i).click()
-                    break
-            if picked is None and n > 0:
-                picked = chips.nth(0).get_attribute("data-phone-mod")
-                chips.nth(0).click()
-            page.wait_for_timeout(200)
+            if n == 0:
+                return None
+            picked = chips.nth(n - 1).evaluate("el => el.getAttribute('data-wt-focus')")
+            chips.nth(n - 1).click()
+            page.wait_for_timeout(320)
+            # 点「多窗总览」回到全部窗口平铺视图
+            if page.locator("#wt-mode").inner_text() == "多窗总览":
+                page.locator("#wt-mode").click()
+                page.wait_for_timeout(320)
             return picked
 
         def portrait():
             page.set_viewport_size({"width": 390, "height": 844})
-            page.wait_for_timeout(350)
-            chip = page.locator('#scene-tabs .scene-chip:not([data-scene="builtin-play"])').first
+            page.wait_for_timeout(450)
+            # 选「文件转码」(browse+task+log 多模块)验证场景全部有效模块同时同屏，不再只留第一个
+            chip = page.locator('#scene-tabs .scene-chip[data-scene="builtin-convert"]').first
+            if chip.count() == 0:
+                chip = page.locator('#scene-tabs .scene-chip:not([data-scene="builtin-play"])').first
             if chip.count() > 0 and chip.is_visible():
                 chip.click()
             else:
                 sh = page.locator('.sh-card[data-id="builtin-convert"]').first
                 if sh.count() and sh.is_visible():
                     sh.click()
-            page.wait_for_timeout(300)
-            geometry_ok("portrait scene", expect_phone=True)
-            nxt = switch_via_dock_to_different_module()
-            st2 = geometry_ok("portrait after dock switch", expect_phone=True)
-            self.require(nxt is None or nxt in st2["mods"], f"dock chip {nxt} should open its module as the single main window: {st2}")
-            return f"phone single main window OK; dock switch -> {nxt}"
+            page.wait_for_timeout(650)
+            st1 = geometry_ok("portrait multi-module scene", expect_phone=True)
+            self.require(st1["count"] >= 2 and st1["chipCount"] == st1["count"],
+                         f"portrait scene must open multiple modules simultaneously with matching chips: {st1}")
+            # 从底部 ＋ 再打开一个尚未打开的模块，验证窗口按数量增多而不是替换旧窗口
+            opened_more = False
+            if page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
+                page.locator("#wt-add").click()
+            page.wait_for_timeout(150)
+            for mod in ("library", "pref", "space", "meta"):
+                if mod not in st1["mods"]:
+                    page.locator(f'#module-menu [data-mod="{mod}"]').click()
+                    page.wait_for_timeout(450)
+                    opened_more = True
+                    break
+            if not opened_more and not page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
+                page.keyboard.press("Escape")
+            st2 = geometry_ok("portrait after adding window", expect_phone=True)
+            if opened_more:
+                self.require(st2["count"] == st1["count"] + 1 and st2["chipCount"] == st2["count"],
+                             f"opening extra module must add a window (multi-window workbench), not replace: before={st1['count']} after={st2['count']}")
+            focus_existing_via_chip()
+            st3 = geometry_ok("portrait after chip focus/overview roundtrip", expect_phone=True)
+            return f"phone WinTiles multi-window OK: scene {st1['count']} -> open more {st2['count']}, chips match"
 
         def landscape():
             page.set_viewport_size({"width": 844, "height": 390})
@@ -2210,6 +2230,315 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.locator("#ss-cancel").click()
             return "play button + overwrite button removed"
         self.check("file list play button and save-scene overwrite removed", no_play_or_overwrite)
+
+    def test_phone_091_regressions(self):
+        """0.9.1 七项真机回归：状态栏安全区、WinTiles 多窗同屏、底坞芯片联动、
+        播放封面方形/底部波形不冲突、喜好分析封面、AIFF 波形。"""
+        import httpx
+        ctx = self.browser.new_context(
+            locale="zh-CN", viewport={"width": 390, "height": 844}, device_scale_factor=1, has_touch=True
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(8000)
+        page.on("console", self._on_console)
+        page.on("pageerror", self._on_pageerror)
+        fx = self.fx
+
+        def ck(name, fn):
+            try:
+                d = fn() or ""
+                self.ok(name, str(d)[:300])
+            except Exception as exc:
+                tb = traceback.extract_tb(exc.__traceback__)
+                our = [f.lineno for f in tb if f.filename.endswith("ui_regression.py")]
+                loc = ":" + str(our[-1]) if our else ""
+                self.fail(name, f"{type(exc).__name__}{loc}: {str(exc)[:1400]}")
+
+        def geom():
+            return page.evaluate("""() => {
+              const WM = {'browse':'fw-browse','task':'fw-task','tree':'fw-tree','library':'fw-library','pref':'fw-pref','space':'fw-space','analysis':'pref-analysis','play':'play-float','audio':'audio-float','meta':'meta-float','log':'log-float'};
+              const vis = el => { if (!el || el.classList.contains('hidden')) return false; const cs = getComputedStyle(el); if (cs.display==='none'||cs.visibility==='hidden') return false; const r = el.getBoundingClientRect(); return r.width>5 && r.height>5; };
+              const open = [];
+              for (const m of ['browse','task','tree','library','pref','space','analysis','play','audio','meta','log']) {
+                const el = document.getElementById(WM[m]); if (!vis(el)) continue; const r = el.getBoundingClientRect();
+                open.push({m, x:Math.round(r.left), y:Math.round(r.top), w:Math.round(r.width), h:Math.round(r.height), r:Math.round(r.right), b:Math.round(r.bottom)});
+              }
+              const chips = [...document.querySelectorAll('#pd-chips .wt-chip')].map(c => ({m:c.getAttribute('data-phone-mod'), mc:c.style.getPropertyValue('--mc')}));
+              const dock = document.getElementById('phone-module-dock').getBoundingClientRect();
+              const pb = document.getElementById('player-bar');
+              const pbVis = vis(pb);
+              const pbr = pb.getBoundingClientRect();
+              return {open, chips, sbTop:Math.round(document.getElementById('scene-bar').getBoundingClientRect().top),
+                      sbBottom:Math.round(document.getElementById('scene-bar').getBoundingClientRect().bottom),
+                      dockTop:Math.round(dock.top), dockBottom:Math.round(dock.bottom),
+                      pbVis, pbTop:Math.round(pbr.top), wtOn:document.body.classList.contains('wt-dock-on'), mode:WinTiles.mode(), vw:innerWidth, vh:innerHeight};
+            }""")
+
+        def assert_safe(g, allow_overlap=False):
+            top_lim = g['sbBottom']
+            bot_lim = min(g['dockTop'] if g['wtOn'] else g['vh'], g['pbTop'] if g['pbVis'] else g['vh'])
+            assert g['sbTop'] >= 31, f"scene-bar under fake statusbar: {g}"
+            for w in g['open']:
+                assert w['x'] >= -2 and w['r'] <= g['vw'] + 2, f"{w['m']} out of horizontal viewport: {w}"
+                assert w['y'] >= top_lim - 3 and w['b'] <= bot_lim + 4, f"{w['m']} out of safe vertical bounds: {w} top={top_lim} bot={bot_lim}"
+            if not allow_overlap:
+                for i in range(len(g['open'])):
+                    for j in range(i + 1, len(g['open'])):
+                        a, b = g['open'][i], g['open'][j]
+                        iw = min(a['r'], b['r']) - max(a['x'], b['x'])
+                        ih = min(a['b'], b['b']) - max(a['y'], b['y'])
+                        assert not (iw > 3 and ih > 3), f"overlap {a['m']}/{b['m']}: {g['open']}"
+            assert sorted(c['m'] for c in g['chips']) == sorted(w['m'] for w in g['open']), f"chips != open windows: {g}"
+            assert len(set(c['mc'] for c in g['chips'])) == len(g['chips']), f"chip colors duplicated: {g['chips']}"
+
+        def close_all_real():
+            for _ in range(15):
+                if page.locator('#pd-chips .wt-chip .wt-chip-x').count() == 0:
+                    break
+                page.locator('#pd-chips .wt-chip .wt-chip-x').first.click()
+                page.wait_for_timeout(90)
+
+        def open_via_menu(mod):
+            if page.locator('#module-menu').evaluate("el => el.classList.contains('hidden')"):
+                page.locator('#wt-add').click()
+                page.wait_for_timeout(120)
+            page.locator(f'#module-menu [data-mod="{mod}"]').click()
+            page.wait_for_timeout(380)
+
+        try:
+            page.goto(self.base + '/?defaults=0', wait_until='load', timeout=20000)
+            page.evaluate("localStorage.clear(); localStorage.setItem('ac3_defaults_applied','1'); localStorage.setItem('ac2_win_tile_mode', JSON.stringify('auto'));")
+            page.goto(self.base + '/?defaults=0', wait_until='load', timeout=20000)
+            page.wait_for_function("typeof App !== 'undefined' && document.querySelectorAll('#scene-tabs .scene-chip').length > 0", timeout=15000)
+            page.wait_for_timeout(1000)
+            page.evaluate("""() => {
+              let sb = document.getElementById('fake-android-statusbar');
+              if (!sb) {
+                sb = document.createElement('div');
+                sb.id = 'fake-android-statusbar';
+                sb.style.cssText = 'position:fixed;left:0;right:0;top:0;height:32px;z-index:2147483647;background:rgba(20,28,40,0.95);color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 14px;font:12px sans-serif;pointer-events:auto;';
+                sb.innerHTML = '<span>09:41</span><span>5G 100%</span>';
+                document.body.appendChild(sb);
+              }
+              document.documentElement.style.setProperty('--sat', '32px');
+            }""")
+            page.wait_for_timeout(200)
+
+            def statusbar_safe():
+                b = page.locator('#btn-player-cfg').bounding_box()
+                self.require(b and b['y'] >= 32, f"settings button under statusbar: {b}")
+                page.locator('#btn-player-cfg').click()
+                page.locator('#player-sheet').wait_for(state='visible', timeout=4000)
+                srect = page.locator('#player-sheet').bounding_box()
+                self.require(srect and srect['y'] >= 32, f"settings sheet under statusbar: {srect}")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(350)
+                self.require(page.locator('#player-sheet').evaluate("el => { const o = el.closest('.sheet-overlay') || el; return el.classList.contains('hidden') || getComputedStyle(o).display === 'none' || o.classList.contains('hidden'); }"),
+                             "settings sheet still visible after real Escape")
+                self.require(page.locator('.sheet-overlay:not(.hidden)').count() == 0, "sheet backdrop still blocking screen")
+                open_via_menu('pref')
+                page.locator('#pref-model-add-btn').click()
+                page.locator('#pref-model-overlay:not(.hidden)').wait_for(state='visible', timeout=5000)
+                page.locator('#pref-model-browse-pick').click()
+                page.locator('#pref-pick-screen:not(.hidden)').wait_for(state='visible', timeout=5000)
+                page.wait_for_timeout(200)
+                cb = page.locator('#ppk-cancel').bounding_box()
+                db = page.locator('#ppk-done').bounding_box()
+                self.require(cb['y'] >= 32 and db['y'] >= 32, f"picker buttons under statusbar: {cb} {db}")
+                page.locator('#ppk-cancel').click()
+                page.wait_for_timeout(200)
+                self.require(not page.locator('#pref-pick-screen').is_visible(), "picker did not close via real cancel click")
+                if page.locator('#pref-model-overlay').is_visible():
+                    page.keyboard.press('Escape')
+                    page.wait_for_timeout(250)
+                self.require(not page.locator('#pref-model-overlay').is_visible(), "model overlay still visible after Escape")
+                # 收藏按钮文案不被窄宽度挤压成竖排
+                page.locator('#browse-seg-files').click()
+                page.wait_for_timeout(150)
+                fa_h = page.locator('#fav-add').bounding_box() if page.locator('#fav-add').is_visible() else {'height': 28}
+                self.require(fa_h and fa_h['height'] <= 32, f"fav-add button wrapped into multi-line: {fa_h}")
+                return f"settings y={srect['y']:.0f}, picker cancel/done y={cb['y']:.0f}/{db['y']:.0f}, fav-add h={fa_h['height']:.0f}"
+            ck("① 状态栏遮挡：顶栏/设置弹窗/全屏选曲页在拦截指针的状态栏下真点可达", statusbar_safe)
+
+            def multitile():
+                close_all_real()
+                g0 = geom()
+                self.require(len(g0['open']) == 0 and len(g0['chips']) == 0, f"chip x did not close all: {g0}")
+                for idx, target in enumerate((['browse'], ['browse', 'task'], ['browse', 'task', 'play'], ['browse', 'task', 'play', 'log'])):
+                    open_via_menu(target[-1])
+                    g = geom()
+                    assert_safe(g)
+                    self.require(len(g['open']) == len(target), f"expected {len(target)} open windows, got {g['open']}")
+                    if len(target) == 2:
+                        self.require(len(set(w['y'] for w in g['open'])) == 2 and len(set(w['w'] for w in g['open'])) == 1,
+                                     f"2-window not stacked rows: {g['open']}")
+                    if len(target) == 4:
+                        self.require(len(set(w['x'] for w in g['open'])) == 2 and len(set(w['y'] for w in g['open'])) == 2 and len(set(w['w'] for w in g['open'])) == 1,
+                                     f"4-window not 2x2 equal grid: {g['open']}")
+                return "1→2→3→4 auto tiling: 2 rows stacked, 4 = equal 2x2 grid, chips match 1:1"
+            ck("② 多窗自适应：随打开数量分层/四宫格同屏、不重叠、芯片一一对应", multitile)
+
+            def chip_sync_and_modes():
+                open_via_menu('meta')
+                page.locator('#mf-min').click()
+                page.wait_for_timeout(300)
+                self.require(page.locator('.wt-chip[data-phone-mod="meta"]').count() == 0, "header — did not remove chip")
+                page.locator('.wt-chip[data-phone-mod="task"] .wt-chip-focus').click()
+                page.wait_for_timeout(350)
+                tw = [w for w in geom()['open'] if w['m'] == 'task'][0]
+                self.require(tw['w'] >= 370 and tw['h'] >= 620, f"chip focus did not maximize task: {tw}")
+                self.require(page.locator('#wt-mode').inner_text() == '多窗总览', "mode button should offer 多窗总览 in focus")
+                page.locator('#wt-mode').click()
+                page.wait_for_timeout(350)
+                assert_safe(geom())
+                # 分层 / 宫格 / 自由 / 菜单胶囊回自适应
+                page.locator('#wt-mode').click()
+                page.wait_for_timeout(350)
+                gr = geom()
+                self.require(gr['mode'] == 'rows' and len(set(w['w'] for w in gr['open'])) == 1, f"rows mode failed: {gr}")
+                assert_safe(gr)
+                page.locator('#wt-mode').click()
+                page.wait_for_timeout(350)
+                assert_safe(geom())
+                page.locator('#wt-mode').click()
+                page.wait_for_timeout(350)
+                self.require(geom()['mode'] == 'free' and page.locator('#phone-module-dock').is_visible(), "free mode/dock missing")
+                page.locator('#wt-add').click()
+                page.wait_for_timeout(120)
+                page.locator('#module-menu [data-wt-mode="auto"]').click()
+                page.wait_for_timeout(350)
+                self.require(geom()['mode'] == 'auto', "menu mode pill did not switch to auto")
+                return "header — removes chip; chip focus <-> 多窗总览 works; auto/rows/grid/free/pill all verified"
+            ck("③ 底坞联动与布局切换：关窗删芯片、点芯片铺满/总览、四种布局模式", chip_sync_and_modes)
+
+            def play_square_and_bar():
+                close_all_real()
+                open_via_menu('play')
+                page.wait_for_timeout(450)
+                pw = geom()['open'][0]
+                self.require(pw['m'] == 'play' and abs(pw['w'] - pw['h']) <= 2, f"play window not square: {pw}")
+                bgsz = page.evaluate("getComputedStyle(document.getElementById('pf-bg')).backgroundSize")
+                self.require(bgsz and all(x.strip() == 'contain' for x in bgsz.split(',')), f"pf-bg not contain: {bgsz}")
+                open_via_menu('browse')
+                page.evaluate("(p) => App.browse(p)", fx['ui_album_b'])
+                page.wait_for_timeout(600)
+                page.locator('#browse-seg-files').click()
+                page.wait_for_timeout(150)
+                page.locator(f'#view1 .item.file[data-path="{fx["ui_covered"]}"]').scroll_into_view_if_needed()
+                page.locator(f'#view1 .item.file[data-path="{fx["ui_covered"]}"] .name').click()
+                page.wait_for_function(f"() => Player.current === {json.dumps(fx['ui_covered'])}", timeout=8000)
+                page.wait_for_timeout(600)
+                page.locator('#fw-browse-min').click()
+                page.wait_for_function("() => { const w = document.getElementById('play-float'); const bg = document.getElementById('pf-bg'); return w && w.classList.contains('has-cover') && bg && (bg.style.backgroundImage || '').indexOf('url(') >= 0; }", timeout=15000)
+                page.wait_for_timeout(400)
+                pw2 = geom()['open'][0]
+                self.require(abs(pw2['w'] - pw2['h']) <= 2, f"play window not square with cover: {pw2}")
+                page.locator('#pf-view').click()
+                page.wait_for_timeout(200)
+                page.locator('.pf-view-item[data-playview="bar-wave"]').click()
+                page.wait_for_timeout(600)
+                gw = geom()
+                self.require(page.locator('#play-float').evaluate("el => el.classList.contains('hidden')"), "play window not closed in bar-wave")
+                self.require(gw['pbVis'] and gw['dockBottom'] <= gw['pbTop'] + 1, f"dock/playerbar geometry wrong: {gw}")
+                hit = page.evaluate("() => { const el = document.elementFromPoint(Math.floor(innerWidth/2), innerHeight - 20); return !!(el && el.closest('#player-bar')); }")
+                self.require(hit, "bottom 20px does not hit #player-bar")
+                sk = page.locator('#pb-seek').bounding_box()
+                self.require(sk and sk['width'] > 40, f"seek range missing: {sk}")
+                page.locator('#pb-expand').click()
+                page.wait_for_timeout(500)
+                self.require(page.locator('#player-bar').evaluate("el => el.classList.contains('hidden')") and page.locator('#play-float').is_visible(),
+                             "expand did not switch back to single window component")
+                self.require(page.locator('.pd-mini').count() == 0, "legacy mini player bar exists")
+                return f"square {pw2['w']}x{pw2['h']} contain+cover; bar-wave seek {sk['width']:.0f}px, dock above bar, expand OK"
+            ck("④⑤ 播放封面与底条：窗口方形+封面contain，模式菜单底部波形不叠不冲突", play_square_and_bar)
+
+            def pref_covers():
+                page.evaluate("App.setPlayViewMode('window')")
+                try:
+                    for dkey, expect_path in (('folder_art_dir', 'folder_cover'), ('ui_album_b', 'thumb')):
+                        open_via_menu('browse')
+                        page.evaluate("(p) => App.browse(p)", fx[dkey])
+                        page.wait_for_timeout(500)
+                        page.locator('#browse-seg-pref').click()
+                        page.wait_for_function("document.querySelectorAll('.pref-result-row img.lib-thumb').length > 0", timeout=8000)
+                        # 用户真实滚轮在结果列表里向下滚动几屏，触发 IntersectionObserver 懒加载
+                        box = page.locator('#browse-pref-view').bounding_box()
+                        if box:
+                            page.mouse.move(box['x'] + min(150, box['width'] / 2), box['y'] + min(120, box['height'] / 2))
+                            for _ in range(6):
+                                page.mouse.wheel(0, 180)
+                                page.wait_for_timeout(180)
+                        page.wait_for_function(
+                            """(kind) => [...document.querySelectorAll('.pref-result-row img.lib-thumb')].some(i => i.complete && i.naturalWidth > 0 && getComputedStyle(i).display !== 'none' && (kind === 'thumb' ? (i.currentSrc || i.src).indexOf('/api/thumb') >= 0 : (i.currentSrc || i.src).indexOf('/api/folder_cover') >= 0 || (i.dataset.fbTried && i.naturalWidth > 0)))""",
+                            arg=expect_path, timeout=10000
+                        )
+                finally:
+                    if page.locator('#browse-seg-files').is_visible():
+                        page.locator('#browse-seg-files').click()
+                return "folder_cover fallback and embedded thumb both load naturalWidth>0 via real wheel scrolling"
+            ck("⑥ 喜好分析封面：无内嵌封面回退目录封面、内嵌封面直接加载均成功", pref_covers)
+
+            def aiff_all():
+                out = []
+                for k in ('aiff_s16', 'aiff_s32', 'aiff_f32', 'aiff_sowt'):
+                    d = httpx.get(self.base + '/api/waveform', params={'path': fx[k], 'buckets': 160}, timeout=15).json()
+                    pk = d.get('peaks') or []
+                    self.require(len(pk) == 160 and max(pk) > 0.5, f"{k} API peaks bad: {len(pk)}")
+                    out.append(k)
+                open_via_menu('browse')
+                page.evaluate("App.setPlayViewMode('window')")
+                page.evaluate("(p) => App.browse(p)", fx['aiff_dir'])
+                page.wait_for_timeout(500)
+                if page.locator('#browse-seg-files').is_visible():
+                    page.locator('#browse-seg-files').click()
+                    page.wait_for_timeout(150)
+                for key in ('aiff_s16', 'aiff_s32', 'aiff_f32'):
+                    pth = fx[key]
+                    row_loc = page.locator(f'#view1 .item.file[data-path="{pth}"]')
+                    row_loc.scroll_into_view_if_needed()
+                    page.wait_for_timeout(100)
+                    row_loc.locator('.name').click()
+                    page.wait_for_function(f"() => Player.current === {json.dumps(pth)}", timeout=8000)
+                    page.wait_for_function("() => { const b = document.getElementById('pf-wave-base'); return b && (b.style.backgroundImage||'').indexOf('url(') >= 0; }", timeout=10000)
+                    page.wait_for_timeout(450)
+                    self.require(page.locator(f'.item.file[data-path="{pth}"] .row-wave').count() == 1, f"row-wave missing for {key}")
+                    if page.evaluate("() => Player.isPlaying && Player.isPlaying()"):
+                        if page.locator('#pf-play').is_visible():
+                            page.locator('#pf-play').click()
+                        elif page.locator('#pb-toggle').is_visible():
+                            page.locator('#pb-toggle').click()
+                if page.locator('#browse-seg-files').is_visible():
+                    page.locator('#browse-seg-files').click()
+                    page.wait_for_timeout(150)
+                page.evaluate("App.setPlayViewMode('bar-wave')")
+                page.locator(f'#view1 .item.file[data-path="{fx["aiff_s32"]}"] .name').click()
+                page.wait_for_function("""() => { const i = document.getElementById('pb-wave-base'); return i && i.complete && i.naturalWidth > 0; }""", timeout=10000)
+                if page.evaluate("() => Player.isPlaying && Player.isPlaying()"):
+                    page.locator('#pb-toggle').click()
+                page.evaluate("App.setPlayViewMode('window')")
+                return f"API 160 peaks for {out}; win-wave + row-wave + bottom-bar img naturalWidth>0"
+            ck("⑦ AIFF 波形：四种编码接口160峰值，窗口/行内/底部三处波形真实出图", aiff_all)
+
+            def orient_and_desktop():
+                page.evaluate("App.closeAllModules(); WinTiles.setMode('auto');")
+                page.set_viewport_size({'width': 844, 'height': 390})
+                page.evaluate("document.documentElement.style.setProperty('--sat','0px'); document.documentElement.style.setProperty('--sal','44px'); document.documentElement.style.setProperty('--sar','0px');")
+                page.wait_for_timeout(500)
+                for m in ('browse', 'task', 'play'):
+                    open_via_menu(m)
+                gl = geom()
+                assert_safe(gl)
+                self.require(all(w['x'] >= 43 for w in gl['open']), f"left cutout --sal ignored: {gl['open']}")
+                page.set_viewport_size({'width': 1280, 'height': 900})
+                page.evaluate("document.documentElement.style.setProperty('--sal','0px'); document.getElementById('fake-android-statusbar').remove();")
+                page.wait_for_timeout(600)
+                gd = geom()
+                self.require(not gd['wtOn'] and page.locator('#phone-module-dock').evaluate("el => getComputedStyle(el).display === 'none'"),
+                             "desktop should not show bottom window dock")
+                return "landscape 844x390 3-window side-by-side respecting --sal; desktop 1280x900 free multi-window + dock hidden"
+            ck("② 横屏挖孔安全区多窗同屏 + 桌面宽屏保持自由多窗、不显示手机底坞", orient_and_desktop)
+        finally:
+            ctx.close()
 
     def test_mobile_layout(self):
         def run():
@@ -2596,23 +2925,26 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
 
             def open_mod(mod):
                 wid = WIN_ID[mod]
-                is_phone = page.evaluate("document.body.classList.contains('phone-single')")
-                if is_phone:
-                    chip = page.locator('#pd-chips .pd-chip[data-phone-mod="%s"]' % mod)
-                    if chip.count() > 0 and chip.first.is_visible():
-                        chip.first.click()
+                # 统一真点模块菜单（未开则开、已开则置顶），手机端再确保不被“单窗铺满”遮住
+                if page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
+                    if page.locator("#wt-add").is_visible():
+                        page.locator("#wt-add").click()
                     else:
-                        page.locator('#pd-all').click()
-                        page.locator('#module-menu [data-mod="%s"]' % mod).first.click()
-                else:
-                    # 桌面模块菜单统一是「未开则开、已开则置顶」，每次真点菜单项既能确保打开也能稳定置顶
-                    if page.locator("#module-menu").evaluate("el => el.classList.contains('hidden')"):
                         page.locator("#module-fab").click()
-                    mi = page.locator('#module-menu [data-mod="%s"]' % mod).first
-                    mi.wait_for(state="visible", timeout=5000)
-                    mi.click()
+                    page.wait_for_timeout(120)
+                mi = page.locator('#module-menu [data-mod="%s"]' % mod).first
+                mi.wait_for(state="visible", timeout=5000)
+                mi.click()
                 page.wait_for_function("wid => { const el = document.getElementById(wid); return el && !el.classList.contains('hidden'); }", arg=wid, timeout=8000)
-                page.wait_for_timeout(180)
+                page.wait_for_timeout(200)
+                is_dock = page.evaluate("document.body.classList.contains('wt-dock-on')")
+                if is_dock:
+                    # 平铺模式下若正处于其他窗口“临时铺满”，点该窗口芯片将它铺到前台方便后续操作
+                    mb_txt = page.locator("#wt-mode").inner_text()
+                    chip = page.locator('#pd-chips .wt-chip[data-phone-mod="%s"] .wt-chip-focus' % mod)
+                    if mb_txt == "多窗总览" and chip.count() and chip.first.is_visible():
+                        chip.first.click()
+                        page.wait_for_timeout(250)
 
             def browse_to(target_uri):
                 target_local = str(target_uri).replace("local:", "").rstrip("/")
@@ -3996,6 +4328,8 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.test_defaults_import()
                 self.fresh_page()
                 self.test_real_defaults_and_orientation()
+                self.fresh_page()
+                self.test_phone_091_regressions()
                 self.fresh_page()
                 self.test_mobile_layout()
                 self.fresh_page()

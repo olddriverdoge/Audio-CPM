@@ -259,6 +259,29 @@ class ApiRegression:
             return f"{len(d['peaks'])} peaks, {d['ms']} ms"
         self.check("waveform peaks and duration", waveform)
 
+        def waveform_aiff_multi():
+            out = []
+            for key in ("aiff_s16", "aiff_s32", "aiff_f32", "aiff_sowt"):
+                d = self.jget("/api/waveform", params={"path": self.fx[key], "buckets": "160"})
+                peaks = d.get("peaks") or []
+                self.require(len(peaks) == 160, f"{key}: expected 160 peaks, got {len(peaks)} ({d})")
+                self.require(int(d.get("durationMs") or 0) > 2000, f"{key}: durationMs {d.get('durationMs')}")
+                self.require(max(peaks) >= 0.6 and (max(peaks) - min(peaks)) > 0.15,
+                             f"{key}: peaks look empty/flat min={min(peaks)} max={max(peaks)}")
+                out.append(f"{key}:{d.get('ms', '?')}ms")
+            return "AIFF s16/s32/fl32/sowt all decoded: " + ", ".join(out)
+        self.check("AIFF multi-codec waveform (s16/s32/fl32/sowt)", waveform_aiff_multi)
+
+        def folder_cover_plain_track():
+            # 无内嵌封面曲目 /api/thumb 404，但 /api/folder_cover 应返回目录 cover.jpg 图
+            th = self.get("/api/thumb", params={"path": self.fx["folder_art_track"], "size": "96"})
+            self.require(th.status_code == 404, f"expected 404 embedded thumb, got {th.status_code}")
+            r = self.client.get("/api/folder_cover", params={"path": self.fx["folder_art_dir"]}, follow_redirects=True)
+            self.require(r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"),
+                         f"folder_cover fallback failed: {r.status_code} {r.headers.get('content-type')}")
+            return f"thumb 404 -> folder_cover 200 ({len(r.content)}B)"
+        self.check("folder cover fallback for track without embedded cover", folder_cover_plain_track)
+
         def stream_full():
             r = self.get("/api/stream", params={"path": self.fx["track1"]})
             self.require(r.status_code == 200, f"stream -> {r.status_code}")

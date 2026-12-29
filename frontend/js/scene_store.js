@@ -90,7 +90,7 @@ const SceneStore = (() => {
 
   function esc(s) { return Utils.escapeHtml(String(s == null ? '' : s)); }
   function tr(s) { return (typeof I18n !== 'undefined') ? I18n.t(s) : s; }
-  function modLabel(m) { const nm = (typeof PhoneWork !== 'undefined' && PhoneWork.LABELS[m]) ? PhoneWork.LABELS[m] : (LABEL[m] || m); return isChineseUi() ? nm : tr(nm); }
+  function modLabel(m) { const nm = (typeof WinTiles !== 'undefined' && WinTiles.LABELS[m]) ? WinTiles.LABELS[m] : (LABEL[m] || m); return isChineseUi() ? nm : tr(nm); }
   function isBuiltin(s) { return !!(s && String(s.id || '').indexOf('builtin-') === 0); }
 
   /* 窗口几何是 WinMgr 持久化的逻辑尺寸；scale 是该窗口自己的缩放。 */
@@ -177,10 +177,17 @@ const SceneStore = (() => {
 
   function isActiveScene(s, open) {
     const vm = validModules(s);
-    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
-      return !!(App.currentSceneId && s.id === App.currentSceneId && open.length > 0);
-    }
     return vm.length === open.length && vm.every(m => open.indexOf(m) >= 0);
+  }
+
+  function tilesActive() {
+    return typeof WinTiles !== 'undefined' && WinTiles.tiledActive();
+  }
+
+  function applyById(id) {
+    const s = all().filter(x => x.id === id)[0];
+    if (s) apply(s);
+    return !!s;
   }
 
   function renderTabs() {
@@ -216,41 +223,32 @@ const SceneStore = (() => {
 
   function apply(s) {
     if (!s) return;
-    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
-      const mods = validModules(s);
-      if (!mods.length) return;
-      try { if (App.setCanvasPan) App.setCanvasPan(0, 0, false); } catch (_) {}
-      if (typeof PhoneWork !== 'undefined' && PhoneWork.openScene) PhoneWork.openScene(mods, s.id);
-      else if (App.openModule) App.openModule(mods[0]);
-      setTimeout(render, 80);
-      return;
-    }
-    if (App.closeAllModules) App.closeAllModules();
+    App.closeAllModules();
     try { if (App.applyCanvasPan) App.applyCanvasPan(0, 0, false); } catch (_) {}
     // 内置场景只有在用户覆盖过（custom=true）时才恢复几何；默认定义永远不能
     // 覆盖用户历史保存的窗口位置/大小/scale。
     const fitted = (typeof Adaptive !== 'undefined' && s.viewport)
       ? Adaptive.fitScene(s, s.viewport, {force: false}) : s;
     const userGeometry = !isBuiltin(s) || !!s.custom;
-    if (userGeometry) {
+    // 平铺模式（手机自适应/分层/宫格）下窗口位置交给 WinTiles 按数量统一排布，
+    // 绝不把桌面保存的大尺寸几何塞进来造成遮挡或越界；自由浮窗模式仍尊重保存的几何。
+    if (userGeometry && !tilesActive()) {
       if (fitted.uiScale && App.commitUiScale) { try { App.commitUiScale(fitted.uiScale); } catch (_) {} }
       if (fitted.canvas && App.setCanvasPan) { try { App.setCanvasPan(fitted.canvas.x, fitted.canvas.y, true); } catch (_) {} }
       Object.keys(fitted.geo || {}).forEach(id => {
-        // 播放管理有自己的 ac3_geo_play-float：用户最近拖过的大小必须优先于
-        // 场景里的旧快照，否则走“听歌”快捷入口就会跳回默认尺寸。
         if (id === 'play-float') return;
         Store.set('ac3_geo_' + id, fitted.geo[id]);
       });
     }
     validModules(s).forEach(m => setTimeout(() => App.openModule(m), 0));
     setTimeout(render, 80);
-    // 只有用户自己的场景（或已覆盖过的内置场景）才落它保存的几何。
-    // 内置场景的默认定义永远不能覆盖用户历史尺寸，也不再调用 fitCurrent
-    // 去“重排所有窗口”，否则刚打开就会把用户调好的大小改回默认。
-    if (userGeometry && fitted !== s) {
+    if (tilesActive()) {
+      setTimeout(() => { try { WinTiles.layoutAll(); } catch (_) {} }, 60);
+      setTimeout(() => { try { WinTiles.layoutAll(); render(); } catch (_) {} }, 260);
+    } else if (userGeometry && fitted !== s) {
       setTimeout(() => {
         Object.keys(fitted.geo || {}).forEach(id => {
-          if (id === 'play-float') return;   // 始终使用窗口自己保存的最新几何
+          if (id === 'play-float') return;
           const g = fitted.geo[id];
           const el = document.getElementById(id);
           const ctl = el && WinMgr.find(el);
@@ -363,8 +361,8 @@ const SceneStore = (() => {
      视口变化只允许把跑出屏幕的窗口收回、或真正转屏时重排，
      绝不把用户调过的尺寸/位置覆盖成场景默认值。 */
   function fitCurrent(opts) {
-    if (typeof App !== 'undefined' && App.isPhoneSingle && App.isPhoneSingle()) {
-      if (App.placePhoneMain) App.placePhoneMain();
+    if (tilesActive()) {
+      try { WinTiles.layoutAll(); } catch (_) {}
       return true;
     }
     const force = !!(opts && opts.force);
@@ -507,5 +505,5 @@ const SceneStore = (() => {
   }
 
   return {init, render, saveCurrent, renderTabs, openSave, closeSave,
-          exportBuiltins, applyDefaults, fitCurrent};
+          exportBuiltins, applyDefaults, fitCurrent, applyById};
 })();

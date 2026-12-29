@@ -25,9 +25,9 @@
 | --- | --- | --- |
 | `header` | 数据源切换、缩放、全屏、设置入口 | 全局常驻，不承载业务状态 |
 | `scene-bar` / `scene-home` | 场景工作台：模块布局的保存/恢复 | 布局管理，不是业务入口 |
-| `player-bar` | 底部播放条：当前曲目、播放/暂停、进度、音量、喜好、展开 | 始终反映「当前播放」，与播放管理共享同一播放状态 |
-| `module-fab` / `module-menu` | 模块入口聚合（桌面/横屏多窗模式） | 展开显示全部 11 个功能模块；在桌面与多窗模式下打开/收起模块 |
-| `phone-module-dock`（`#phone-module-dock`） | 手机单主窗模式（宽 ≤820px）底部场景模块坞 | 常用模块芯片（`#pd-chips .pd-chip[data-phone-mod]`）一键切换当前唯一主工作窗；`#pd-all` 打开全模块菜单；`#pd-mini` 仅在播放时有曲目时显示迷你播放控制 |
+| `player-bar` | 底部播放条（`bar-wave` 含真实波形 `#pb-wave`/`#pb-wave-base` 与进度条 `#pb-seek`，`bar-title` 仅歌名） | **唯一**底部播放条，只由播放管理左上角「模式」控制；严禁任何模块再自造迷你播放条 |
+| `module-fab` / `module-menu`（底坞内由 `#wt-add` 打开同一菜单） | 模块入口聚合（全平台保留） | 展开显示四档布局胶囊（`.wt-mode-pill[data-wt-mode]`）与全部 11 个功能模块（`.wt-menu-item[data-mod]`，带专属色圆点） |
+| `phone-module-dock`（`#phone-module-dock`） | `wt-dock-on`（宽 ≤820px 或高 ≤520 且宽 ≤1100，非浮窗）底部窗口管理坞 | 仅 3 段：`#wt-add`（＋ 打开模块菜单）、`#pd-chips .wt-chip[data-phone-mod]`（当前已打开窗口芯片：点主体临时铺满该窗/回多窗总览，点 `×` 真关窗）、`#wt-mode`（自适应/分层/宫格/自由循环与恢复总览）。芯片与打开窗口严格一一对应，每模块独立 `--mc` 专属色。**无 `#pd-mini`、无 `#pd-all`、无任何自造播放条**。 |
 
 ### 2.2 模块清单、职责与唯一入口
 
@@ -45,10 +45,15 @@
 | 日志 | `log-float`（模块菜单 `log`） | 运行日志查看与排查 | 不承载业务配置 |
 | 喜好分析任务中心 | `pref-analysis`（模块菜单 `analysis`） | 全局分析任务视图：离线队列 + 立即分析 + 已分析文件夹 + 调度状态；停止/继续/查看/移除 | 不直接展示曲目结果（跳文件浏览内嵌视图） |
 
-**桌面多窗与手机单主窗并存（0.9.0）**：
-- 保留全部 **11 个功能模块**与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存），场景是用户组织多个模块工作流的载体，不砍模块、不砍场景。
-- `innerWidth <= 820` 且非 `?float=1` 浮窗模式时由 `PhoneWork` 进入 `body.phone-single`：**同屏只有 1 个主工作窗可见**，切换模块统一经 `PhoneWork.openMain(mod)` / 底部场景坞芯片 / `#module-menu [data-mod]` 分发，禁止模块间互相覆盖叠罗汉；主窗矩形必须落在 `WinMgr.viewportBounds()`（场景栏底与底部坞/底部播放条顶之间）内。
-- 桌面与 `844×390` 横屏（宽 >820px）保持多窗口工作台，由 `WinMgr` 统一限制在安全视口与画布内。
+**WinTiles 多窗口工作台（0.9.1 起，取代已删除的 0.9.0 `PhoneWork` / `phone-single`）**：
+- 保留全部 **11 个功能模块**与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存）。`scene_store.js` 切场景时关闭旧场景窗口并打开**该场景的全部有效模块**（不再只开第一个模块）。
+- 启用条件 `WinTiles.dockOn()`：宽 `<= 820` 或（高 `<= 520` 且宽 `<= 1100`），且非 `?float=1` / `float-mode` / `float-handoff` / `__AC2_FLOAT_MODE`；命中时 `body` 带 `wt-dock-on` 且**不带 `phone-single`**。
+- 四档布局（`localStorage ac2_win_tile_mode`）：`auto`（默认自适应：竖屏 1 窗满铺[play 方形]、2 窗上下两行、3 窗三行、4 窗 2×2 四宫格、>=5 窗两列网格；横屏最多 `min(4,n)` 列并排）、`rows`（竖屏 N 行全宽/横屏 N 列）、`grid`（>=2 窗恒 2 列宫格）、`free`（自由浮窗叠放，底坞仍可用）。
+- 所有平铺窗口位于 `WinTiles.safeArea()`（顶：场景栏底；底：`#player-bar` 可见顶边与底坞顶边中的更高者；左右含 `--sal`/`--sar`）内且互不重叠；`WinMgr.viewportBounds()` 在 `wt-dock-on` 下委托给 `WinTiles.safeArea()`；平铺分支覆盖窗口 inline `minWidth/minHeight='0'`、`maxWidth/maxHeight='none'` 防 220px 最小宽度撑破四宫格。
+- 底坞交互：点芯片 `.wt-chip-focus` 在非 `free` 模式临时铺满该模块（其余窗口保持打开在底层、芯片全部保留，右侧按钮变为「多窗总览」，再点该芯片或 `#wt-mode` 恢复全部平铺总览）；`free` 模式点芯片置顶唤醒；任何方式关窗（芯片 `×` 调 `App.closeModule`、标题栏 `—`、场景切换）经 `MutationObserver` 同步移除芯片。
+- 播放形态契约：底部条只有原 `#player-bar`，由 `#pf-view` → `.pf-view-item[data-playview]` 切换 `bar-wave`（底部波形 + `#pb-seek` 进度条）/`bar-title`/`window`/`float`。底坞在 `#player-bar` 可见时通过 `--wt-pb-h` 贴在它正上方；`#player-bar` `z-index:2147483100 !important` 高于底坞（`2147482900`）；用户显式打开播放管理窗口且处于 `bar-*` 模式时自动切回 `window`，永不双播放条并存。
+- 封面完整：播放窗口在非 VFx 展开且格尺寸 `>=240px` 时居中 `side x side` 方形；`.pf-bg` 与 `#pf-bg .pfx-sub` 一律 `background-size:contain`（保留 `api/cover` 背景图层不删），`pfx-drift`/`pfx-breath` 关键帧缩放永不超过 `scale(1)` 保证封面不裁切。
+- 安全区硬约束：`.hdr` 高度由最后加载的 `workbench.css` 末尾 `body .hdr`（`min-height:calc(37px + var(--sat,0px))`）保证，不能被 `37px` 固定高度吃掉状态栏；全屏选曲页 `.ppk-screen`（`#pref-pick-screen`）与弹层、右键菜单、`#pref-vote-pop` 均避开 `--sat`/`--sal`/`--sar`。
 
 ### 2.3 「喜好分析」三入口职责（重点，不再反复改）
 
@@ -254,3 +259,8 @@
 - **禁止假开关**：`row(opt)` 只有当 `typeof opt.change === 'function'` 时才渲染 `.vfx-switch`；「高级」分组（`data-grp="adv"`）内含计算上限与节奏下拉框，**分组头不显示开关**，只有 `.vfx-caret` 负责展开/折叠 `.vfx-group-body`。所有下拉框统一类名 `.vfx-select`。元素卡 `CoverFx.OVER_KEYS[k]` 为空直接跳过、标签信息缺失时用「全部场景」兜底，任何一张卡异常都不能阻断后续元素卡渲染。
 - **开关原地同步与 DOM 存活**：普通参数开关（`data-fx="light"`、`master`、`shim` 等）变化走 `syncAll() -> syncFxControls()` 原地同步 `checked` 与调参组件，不整表 `paintFx()` 销毁正在交互的节点；只有改变子项结构的开关（如 `shimAuto` 跟随节奏 ↔ 手动滑杆组切换）才重绘对应分组内容。
 - **VFx 与频谱/声谱互斥**：`vfxOpen()` 为真时所有 `#pf-sf-sec .pf-sf-mode` 去掉 `.active`、`#pf-vfx-btn` 保持 `.active`；点击任一频谱模式按钮或再次点击 `#pf-vfx-btn` 收起 VFx 后恢复当前谱面模式唯一高亮。VFx 打开期间暂停 10 秒闲置降暗（不隐藏 `.pf-sf-head`，不盖 `.pf-idle-guard` 拦截层）；VFx 参数区 `.pf-vfx-sec` 允许纵向滚动且最小可视高度充足，`.vfx-row` 允许换行、说明文字不截断成单行省略、参数滑杆占满整行宽度（实测轨道宽度 >140px）。
+
+## 12. 喜好分析封面回退与 AIFF 波形（0.9.1）
+
+- **喜好分析缩略图**：`preference.js` `resultRowHtml` 对所有行输出 `<img class="lib-thumb" data-thumb=".../api/thumb..." data-fbcover=".../api/folder_cover..." onerror="ThumbMgr.onCoverError(this)">` 叠在 `.lib-ico-fb` 占位符号上；`ThumbMgr.onCoverError` 先试目录封面（回退一次），再失败才隐藏 `<img>` 露出占位图标。内嵌封面曲目走 `/api/thumb`，无内嵌封面曲目走 `/api/folder_cover?path=<目录>`。
+- **AIFF / AIFC 波形与播放**：`/api/waveform` 对 `.aif/.aiff/.aifc` 优先用 `waveform.py` `_peaks_aiff`（mmap 纯 Python 直读 `sowt` 小端及 `NONE`/`twos`/`in24`/`in32` 大端 16/24/32bit PCM，抽 160~512 峰值，约 20ms，缓存戳 `v4|`），失败再走 ffmpeg 兜底；`aiff.py` `parse_header` 支持 `NONE/sowt/twos/in24/in32/fl32/FL32` 使后端 WAV 流式重封装正常供 Chromium 播放。播放后窗口 `#pf-wave-base`、正在播放行 `.row-wave`、底部条 `#pb-wave-base` 三处均渲染真实波形。

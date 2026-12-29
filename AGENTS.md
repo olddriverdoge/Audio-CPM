@@ -10,7 +10,7 @@
   - `backend/preference.py`：个人喜好模型、池、投票与选曲来源（`model_sources`）的核心状态机；`backend/routers/preference_api.py` 是薄 HTTP 映射层。
   - `backend/jobs_core.py` / `jobs`：转码、重命名、元数据、封面批处理任务；`backend/storage/`：本地 + WebDAV 存储源；`backend/meta.py`：mutagen 标签读写（AIFF 走纯 Python）；`backend/ffmpeg.py` / `ffbin.py`：ffmpeg 封装与定位；`backend/native_bridge.py`：网页 ↔ 安卓原生桥接（含控制串行锁与状态单飞）。
 - `frontend/`：`index.html` + `css/`（11 个样式表）+ `js/`（45 个经典脚本），按序加载、IIFE 命名空间、无前端构建步骤。
-  - 模块注册与总入口在 `app.js`（`MODULE_REGISTRY` + `App.openModule` / `openModules`）；窗口布局与尺寸约束在 `winmgr.js`（`WinMgr.viewportBounds` 安全视口）；窄屏单主窗与底部场景坞在 `phonework.js`（`PhoneWork`）；场景配置在 `scene_store.js` / `defaults.js`。
+  - 模块注册与总入口在 `app.js`（`MODULE_REGISTRY` + `App.openModule` / `openModules`）；窗口布局与尺寸约束在 `winmgr.js`（`WinMgr.viewportBounds` 安全视口，在非浮窗窄屏委托 `WinTiles.safeArea()`）；手机/横屏自适应多窗与底部窗口坞在 `wintiles.js`（`WinTiles`；`phonework.js` 与 `phone-single` 已于 0.9.1 删除，严禁复活）；场景配置在 `scene_store.js` / `defaults.js`（场景恢复打开全部有效模块）。
   - 个人喜好 UI 在 `preference.js` / `preference.css`；播放条与原生桥在 `player.js`；播放管理面板与 VFx 切换在 `playpanel.js`；VFx 控件面板在 `vfxpanel.js`；动效参数状态在 `coverfx.js`。
 - 安卓原生层：`packaging/android/app/src/main/java/com/github/olddriverdoge/audiocpm/`（`PlaybackService.java`、`AudioCpmBridge.java`、`AaudioAudioSink.java`、`FloatingPlayService.java`）与 C++ `packaging/android/app/src/main/cpp/aaudio_sink.cpp`（AAudio 输出）。
 
@@ -25,7 +25,8 @@
 4. **播放可靠性铁律（详见 `docs/UI-DESIGN.md` 第 11 节）**：
    - 用户「暂停」是最高优先级意图：任何慢回调、迟到网络响应、状态轮询快照、flush/写缓冲都不得撤销用户暂停或让原生播放器自行 `requestStart`。
    - 通知栏按钮 PendingIntent 遵循 Media3 `ACTION_MEDIA_BUTTON` + `ACTION_DOWN` `KeyEvent` 协议；服务不被 `START_STICKY` 重投播放；`MediaMetadataRetriever` 不在主线程同步读文件；AAudio 写缓冲限时限量让出锁。
-5. **保留全部 11 个功能模块与「场景配置」**：窄屏用「同屏 1 个主工作窗 + 底部场景模块坞」整理信息密度，不删模块、不删场景配置能力。
+5. **保留全部 11 个功能模块与「场景配置」，窄屏默认多窗同屏而非单主窗（0.9.1 契约）**：窄屏（宽 ≤820px 或高 ≤520 且宽 ≤1100，非 `?float=1`）由 `WinTiles`（`body.wt-dock-on`）把全部已打开窗口自动平铺为分层/宫格（默认 `auto`：2 窗两行、4 窗四宫格，可切 `rows/grid/free`）。禁止再写 `phone-single` 强制只开一个窗、禁止删掉用户模块或场景能力；底部窗口坞芯片与当前真实打开的窗口严格一一对应（关窗即删芯片、带 `×` 关闭），每模块专属 `--mc` 颜色；**严禁自造第三块播放条**——底部播放条只有 `#player-bar`，由播放管理左上角「模式」（`#pf-view` → `bar-wave`/`bar-title`/`window`）控制，底坞在底条可见时自动贴到其上方（`--wt-pb-h`）；播放窗口方形与 `.pf-bg`/`contain` 封面完整不可破坏。
+6. **原生安全区首帧生效**：`MainActivity` 清零 WebView `env(safe-area-inset-*)` 并下发 `--sat`/`--sal`/`--sar`；`.hdr` 必须在最后加载的 `workbench.css` 末尾以 `body .hdr` 保持 `height:auto; min-height:calc(37px + var(--sat,0px))`，严禁固定 `height:37px`；全屏页（如 `.ppk-screen`）、弹层、右键菜单、投票浮窗一律避开 `--sat`/`--sal`/`--sar`。
 
 ## 3. 改动定位与编辑纪律
 
@@ -44,7 +45,7 @@
    - 要求 `API` 与 `UI` 全 PASS、`page_errors == 0`、`console_errors` 无新增异常。新增/修改功能必须同步新增或更新官方断言（主不变量写进 `api_regression.py`，用户可见交互写进 `ui_regression.py`）。
 3. **亲手真点全功能巡检（禁止冒充点击）**：
    - 用 Playwright `page.locator(...).click()` / `fill` / 键盘真实操作，**禁止 `force=True`、禁止在 `page.evaluate` 里直接 `.click()` 或调用内部业务函数冒充用户点击**。
-   - 至少在 `390×844`（手机竖屏，验证单主窗与场景坞）、`1280×900`（桌面多窗）、`844×390`（横屏多窗）三视口逐个点开**全部 11 个模块 + 场景配置**，执行核心交互。
+   - 至少在 `390×844`（手机竖屏，验证 WinTiles 多窗平铺与底坞联动）、`1280×900`（桌面自由多窗）、`844×390`（横屏多窗）三视口逐个点开**全部 11 个模块 + 场景配置**，执行核心交互；并在注入顶部 32px 带 `pointer-events:auto` 的真实状态栏遮罩下真点验证顶部按钮、设置弹窗、全屏选曲按钮不被挡住。
    - 每一步断言：工作窗/弹窗矩形在视口安全边界内、`document.elementFromPoint` 命中目标本身（不被浮层/置顶模块挡住）、操作后状态与数据真实改变、全程零 `pageerror`。
    - **截图后用看图工具亲自查看**文字是否挤压/截断、徽标颜色区分度、按钮是否重叠、用户是否能一眼看懂当前哪个是主模型、当前播放状态是什么。
 4. **诚实标注验证层级**：云端 Linux VM 无 Android 模拟器/真机时，通知栏实体按键、AAudio 实机出声与功耗只能做到源码/协议/编译层验证 + Web 端桥接与状态逻辑验证，交付说明里必须明确列出「需用户在 Android 真机复核的项」，绝不声称已在 Android 真机点过。

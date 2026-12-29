@@ -188,6 +188,28 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "genre": "Test Genre",
     })
 
+    # AIFF / AIFF-C 多编码素材（振幅包络变化明显，便于验证真实波形峰值而非全平）
+    aiff_dir = api / "aiff"
+    aiff_dir.mkdir(parents=True, exist_ok=True)
+    aiff_specs = [
+        ("s16", aiff_dir / "AIFF 16bit BE.aif", "pcm_s16be"),
+        ("s32", aiff_dir / "AIFF 32bit BE.aif", "pcm_s32be"),
+        ("f32", aiff_dir / "AIFC float32.aif", "pcm_f32be"),
+        ("sowt", aiff_dir / "AIFC sowt LE.aiff", "pcm_s16le"),
+    ]
+    for _k, _p, _codec in aiff_specs:
+        _ffmpeg(
+            ffmpeg, "-f", "lavfi", "-i",
+            "aevalsrc='0.5*sin(2*PI*330*t)*(0.3+0.7*abs(sin(2*PI*2.5*t)))':s=44100:d=2.4",
+            "-c:a", _codec, str(_p),
+        )
+
+    # 无内嵌封面、但所在目录有 cover.jpg 的曲目目录：验证前端目录封面二次回退
+    art_plain_dir = ui / "Folder Art Set"
+    art_plain_dir.mkdir(parents=True, exist_ok=True)
+    _tone(ffmpeg, art_plain_dir / "Folder Art Plain.flac", 392, 2.5, {"title": "Folder Art Plain", "artist": "Art Test"})
+    shutil.copy2(cover, art_plain_dir / "cover.jpg")
+
     return {
         "root": str(root),
         "api_root": f"local:{api}",
@@ -232,4 +254,11 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "ui_lib_nested": f"local:{lib_child / 'Nested Three.flac'}",
         "ui_lib_long_dir": f"local:{lib_long}",
         "ui_lib_long_meta": f"local:{long_meta}",
+        "aiff_dir": f"local:{aiff_dir}",
+        "aiff_s16": f"local:{aiff_dir / 'AIFF 16bit BE.aif'}",
+        "aiff_s32": f"local:{aiff_dir / 'AIFF 32bit BE.aif'}",
+        "aiff_f32": f"local:{aiff_dir / 'AIFC float32.aif'}",
+        "aiff_sowt": f"local:{aiff_dir / 'AIFC sowt LE.aiff'}",
+        "folder_art_dir": f"local:{art_plain_dir}",
+        "folder_art_track": f"local:{art_plain_dir / 'Folder Art Plain.flac'}",
     }

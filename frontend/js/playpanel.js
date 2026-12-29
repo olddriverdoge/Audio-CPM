@@ -768,14 +768,16 @@ function createPlayPanel() {
       if (!queueCollapsed) { queueCollapsed = true; Store.set('ac3_play_queue_collapsed', true); paintQueueState(); }
       // 默认 440px 窗口放不下几行效果选项：展开 VFx 时自动撑高，并同步上移 top 保证完整落在视口内
       try {
-        if (vfxSavedHeight === null) vfxSavedHeight = win.style.height || '';
-        const r = win.getBoundingClientRect();
-        const targetH = Math.min(600, Math.max(0, window.innerHeight - 170));
-        if (targetH >= 420 && r.height < targetH - 16) {
-          const maxTop = Math.max(64, window.innerHeight - targetH - 84);
-          win.style.height = targetH + 'px';
-          win.style.bottom = 'auto';
-          win.style.top = Math.max(64, Math.min(r.top, maxTop)) + 'px';
+        if (!(typeof WinTiles !== 'undefined' && WinTiles.tiledActive())) {
+          if (vfxSavedHeight === null) vfxSavedHeight = win.style.height || '';
+          const r = win.getBoundingClientRect();
+          const targetH = Math.min(600, Math.max(0, window.innerHeight - 170));
+          if (targetH >= 420 && r.height < targetH - 16) {
+            const maxTop = Math.max(64, window.innerHeight - targetH - 84);
+            win.style.height = targetH + 'px';
+            win.style.bottom = 'auto';
+            win.style.top = Math.max(64, Math.min(r.top, maxTop)) + 'px';
+          }
         }
       } catch (_) {}
     } else if (!vfxOpen() && vfxSavedHeight !== null) {
@@ -803,7 +805,7 @@ function createPlayPanel() {
     win.classList.toggle('pf-vfx-open', open);
     // 桌面多窗模式下刚展开 VFx 时，若窗口偏矮（默认 484px）自动给到舒适高度，避免参数区只露两行
     if (open && !lastVfxOpenState &&
-        !document.body.classList.contains('phone-single') &&
+        !(typeof WinTiles !== 'undefined' && WinTiles.tiledActive()) &&
         !document.body.classList.contains('float-mode') && !window.__AC2_FLOAT_MODE) {
       const wr = win.getBoundingClientRect();
       const bar = document.getElementById('modbar') || document.getElementById('scene-bar');

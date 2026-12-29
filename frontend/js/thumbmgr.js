@@ -29,5 +29,15 @@ const ThumbMgr = (() => {
     img.dataset.failed = '1';
     img.style.display = 'none';
   }
-  return {attach, detach, onError};
+  /* 内嵌封面加载失败时先回退一次所在目录封面（data-fbcover），再失败才隐藏显示 ♪ 占位 */
+  function onCoverError(img) {
+    const fb = img.getAttribute('data-fbcover') || '';
+    if (fb && !img.dataset.fbTried) {
+      img.dataset.fbTried = '1';
+      img.src = fb;
+      return;
+    }
+    onError(img);
+  }
+  return {attach, detach, onError, onCoverError};
 })();

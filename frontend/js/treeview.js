@@ -233,8 +233,9 @@ function createTreeView(opts) {
       '<div class="ctx-item" data-cmd="mkdir">新建子文件夹</div>' +
       '<div class="ctx-item" data-cmd="rename">重命名</div>' +
       '<div class="ctx-item danger" data-cmd="rmdir">删除文件夹</div>';
-    menu.style.left = Math.min(x, window.innerWidth - 180) + 'px';
-    menu.style.top = Math.min(y, window.innerHeight - 140) + 'px';
+    const sat = Math.max(0, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sat')) || 0);
+    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - 180)) + 'px';
+    menu.style.top = Math.max(sat + 8, Math.min(y, window.innerHeight - 140)) + 'px';
     overlay.classList.remove('hidden');
   }
   function hideMenu() {

@@ -48,6 +48,12 @@ const WinMgr = (() => {
 
   /* 首次打开模块时的可视落位参考（之后位置由大画布坐标记忆） */
   function viewportBounds() {
+    if (typeof WinTiles !== 'undefined' && WinTiles.safeArea) {
+      try {
+        const s = WinTiles.safeArea();
+        return {left: s.left, top: s.top, right: s.right, bottom: s.bottom};
+      } catch (_) {}
+    }
     const vw = window.innerWidth, vh = window.innerHeight;
     const bar = document.getElementById('modbar') || document.getElementById('scene-bar');
     const hdr = document.getElementById('app-hdr');
@@ -55,12 +61,12 @@ const WinMgr = (() => {
     const top = (topEl ? Math.round(topEl.getBoundingClientRect().bottom) : 0) + GAP;
     const pb = document.getElementById('player-bar');
     let bottom = vh - 6;
-    if (pb && !pb.classList.contains('hidden')) {
+    if (pb && !pb.classList.contains('hidden') && getComputedStyle(pb).display !== 'none') {
       const t = Math.round(pb.getBoundingClientRect().top);
       if (t > top + 40) bottom = Math.min(bottom, t - GAP);
     }
     const dock = document.getElementById('phone-module-dock');
-    if (dock && document.body.classList.contains('phone-single')) {
+    if (dock && getComputedStyle(dock).display !== 'none' && document.body.classList.contains('wt-dock-on')) {
       const dt = Math.round(dock.getBoundingClientRect().top);
       if (dt > top + 40) bottom = Math.min(bottom, dt - GAP);
     }

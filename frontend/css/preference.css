@@ -745,8 +745,10 @@ button.pref-danger-solid{background:rgba(220,38,38,.9)!important; color:#fff!imp
 
 /* ==================== 全屏独立选曲页（文件夹歌单 + 全选本页 + 单首微调） ==================== */
 .ppk-screen{
-  position:fixed; inset:0; z-index:2147483400; background:#0c121c; color:#e2e8f0;
-  display:flex; flex-direction:column; padding-top:env(safe-area-inset-top, 0px);
+  position:fixed; left:0; right:0; top:0; bottom:0; height:100dvh; z-index:2147483400; background:#0c121c; color:#e2e8f0;
+  display:flex; flex-direction:column; padding-top:var(--sat, 0px);
+  padding-left:var(--sal, 0px); padding-right:var(--sar, 0px);
+  padding-bottom:env(safe-area-inset-bottom, 0px); box-sizing:border-box;
 }
 .ppk-screen.hidden{display:none}
 .ppk-top{display:flex; align-items:center; gap:10px; padding:10px 12px; background:#121b2b; border-bottom:1px solid rgba(148,163,184,.2); flex:0 0 auto}

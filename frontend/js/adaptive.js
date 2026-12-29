@@ -32,7 +32,7 @@ const Adaptive = (() => {
       if (t > top + 40) bottom = Math.min(bottom, t - GAP);
     }
     const dock = document.getElementById('phone-module-dock');
-    if (dock && document.body.classList.contains('phone-single')) {
+    if (dock && getComputedStyle(dock).display !== 'none' && document.body.classList.contains('wt-dock-on')) {
       const dt = Math.round(dock.getBoundingClientRect().top);
       if (dt > top + 40) bottom = Math.min(bottom, dt - GAP);
     }

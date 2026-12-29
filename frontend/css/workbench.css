@@ -86,7 +86,8 @@
   .play-float.hidden{display:none}
   /* 封面背景：高清铺满（不虚化），只保留轻微亮度压暗和底部渐变保证文字可读。
      不再用低透明度 + 严重模糊，避免工作台底色透上来把封面糊成一片。 */
-  .pf-bg{position:absolute;inset:0;z-index:0;background-position:center;background-size:cover;
+  .pf-bg{position:absolute;inset:0;z-index:0;background-position:center;background-size:contain;background-repeat:no-repeat;
+    background-color:#0b1018;
     /* 没有封面时的底图：暗蓝玻璃而不是纯黑，声谱透明区域至少有层次。 */
     background-image:radial-gradient(120% 85% at 72% 108%,var(--accent-15) 0%,transparent 58%),
       linear-gradient(150deg,var(--panel4) 0%,var(--panel3) 58%,var(--panel3) 100%);
@@ -779,60 +780,80 @@ body.play-view-bar-wave #player-bar #pb-toggle svg{width:16px;height:16px}
 .batch-confirm-actions button{min-width:88px;min-height:34px;padding:4px 12px}
 
 
-/* ================= 0.9.0 手机单主窗 · 场景模块栏 · 分组模块坞 ================= */
-.phone-dock{display:none}
-body.phone-single #phone-module-dock{display:flex;flex-direction:column;position:fixed;left:0;right:0;
-  z-index:2147482900;background:#0d1420;border-top:1px solid var(--border,#263248);
-  box-shadow:0 -6px 22px rgba(0,0,0,.42);padding-bottom:env(safe-area-inset-bottom,0px)}
-#scene-home.phone-covered{visibility:hidden;pointer-events:none}
-body.phone-single #module-fab{display:none !important}
+/* ================= 手机/窄屏多窗工作台 · 底部窗口坞 =================
+ * 底坞与当前打开的窗口一一对应：每个模块独立配色 + 短标签 + × 关闭，
+ * 没有自造的无波形迷你播放条；底部播放条出现时底坞自动抬到其上方。 */
+.wt-dock{display:none}
+body.wt-dock-on #phone-module-dock{display:flex;align-items:center;gap:6px;position:fixed;left:0;right:0;
+  bottom:var(--wt-pb-h,0px);height:50px;padding:5px 8px;box-sizing:border-box;
+  z-index:2147482900;background:#0d1420;border-top:1px solid #263248;
+  box-shadow:0 -4px 16px rgba(0,0,0,.36);transition:bottom .18s ease}
+body.wt-dock-on.has-player .app{height:100vh;height:100dvh}
+.wt-add{flex:0 0 38px;width:38px;height:38px;border-radius:10px;padding:0;font-size:20px;line-height:1;
+  background:#172338;color:#7dd3fc;border:1px solid #2f4a70;font-family:inherit;font-weight:700;cursor:pointer}
+.wt-chips{flex:1 1 auto;display:flex;align-items:center;gap:6px;overflow-x:auto;min-width:0;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.wt-chips::-webkit-scrollbar{display:none}
+.wt-chip{flex:0 0 auto;display:inline-flex;align-items:stretch;height:36px;border-radius:9px;
+  border:1px solid rgba(96,165,250,.5);overflow:hidden;transition:box-shadow .15s,border-color .15s}
+.wt-chip.on{box-shadow:0 0 0 1.5px var(--mc),0 2px 10px rgba(0,0,0,.35)}
+.wt-chip-focus{display:inline-flex;align-items:center;gap:5px;padding:0 6px 0 9px;
+  background:transparent;border:0;color:#e5edf8;font-size:13px;font-weight:500;font-family:inherit;
+  cursor:pointer;white-space:nowrap}
+.wt-chip.on .wt-chip-focus{color:#ffffff;font-weight:700}
+.wt-chip.on .wt-dot{box-shadow:0 0 7px currentColor}
+.wt-chip-x{width:30px;min-width:30px;padding:0;background:rgba(0,0,0,.2);border:0;
+  border-left:1px solid rgba(255,255,255,.09);color:#cbd5e1;font-size:16px;line-height:1;
+  cursor:pointer;font-family:inherit}
+.wt-chip-x:active{background:rgba(239,68,68,.35);color:#fff}
+.wt-mode-btn{flex:0 0 auto;height:38px;padding:0 10px;border-radius:10px;border:1px solid #3b82f6;
+  background:#152640;color:#7dd3fc;font-size:12px;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap}
 
-.pd-mini{display:flex;align-items:center;gap:6px;padding:5px 10px;border-bottom:1px solid rgba(38,50,72,.75);min-height:44px}
-.pd-mini-main{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;background:none;border:none;color:#e5edf8;
-  font-family:inherit;font-size:14px;font-weight:600;text-align:left;padding:6px 4px;cursor:pointer}
-.pd-mini-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.pd-dot{width:8px;height:8px;border-radius:50%;background:#94a3b8;flex:0 0 auto}
-.pd-dot.playing{background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.65)}
-.pd-btn{flex:0 0 auto;width:40px;height:36px;border-radius:8px;border:1px solid var(--border,#263248);
-  background:#182234;color:#e5edf8;font-size:15px;font-family:inherit;cursor:pointer}
-.pd-btn:active{background:#22324b}
-.pd-play-btn{background:#1d4ed8;border-color:#3b82f6;color:#fff;font-weight:700}
-
-.pd-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;min-height:50px}
-.pd-chips{display:flex;align-items:center;gap:6px;overflow-x:auto;flex:1 1 auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}
-.pd-chips::-webkit-scrollbar{display:none}
-.pd-chip{flex:0 0 auto;height:36px;padding:0 14px;border-radius:999px;border:1px solid #2b3a55;
-  background:#162031;color:#cbd5e1;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;white-space:nowrap}
-.pd-chip.on{background:#0ea5e9;color:#06131f;border-color:#38bdf8;box-shadow:0 2px 10px rgba(14,165,233,.28)}
-.pd-all-btn{flex:0 0 auto;height:36px;padding:0 12px;border-radius:9px;border:1px solid #3b82f6;background:#152640;
-  color:#7dd3fc;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap}
-
-/* 分组模块坞：手机为底部上拉面板，宽屏为右下分组浮层 */
-.module-menu{padding:10px;gap:8px;border-radius:14px;border:1px solid #2b3a55;background:#0f1726;
-  box-shadow:0 12px 36px rgba(0,0,0,.6);max-height:64vh;overflow-y:auto}
+/* 模块坞：顶部放窗口布局四选一，下面 2 列彩色点模块列表 */
+.module-menu{padding:12px;gap:6px;border-radius:14px;border:1px solid #2b3a55;background:#0f1726;
+  box-shadow:0 12px 36px rgba(0,0,0,.6);max-height:72vh;overflow-y:auto;z-index:2147483050}
 .module-menu.hidden{display:none}
-.module-group{display:flex;flex-direction:column;gap:6px}
-.module-group-title{font-size:12px;color:#7dd3fc;font-weight:700;letter-spacing:.5px;padding:2px 2px 0}
-.module-group-items{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+body.wt-dock-on #module-menu{left:8px;right:8px;top:auto !important;
+  bottom:calc(var(--wt-pb-h,0px) + 56px);width:auto;max-width:480px;margin:0 auto;
+  max-height:calc(100dvh - var(--sat,0px) - var(--wt-pb-h,0px) - 150px);z-index:2147483050}
+body:not(.wt-dock-on) #module-menu{top:106px;right:10px;bottom:auto;max-height:calc(100dvh - var(--sat,0px) - 124px)}
+.wt-menu-sec{font-size:12px;color:#94a3b8;font-weight:600;margin:4px 2px 4px}
+.wt-mode-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.wt-mode-pill{flex:1 1 22%;min-width:68px;height:34px;border-radius:8px;border:1px solid #2b3a55;
+  background:#182336;color:#cbd5e1;font-size:13px;font-weight:600;font-family:inherit;cursor:pointer}
+.wt-mode-pill.on{color:#38bdf8;border-color:#0ea5e9;background:#0c2d48}
+.wt-menu-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .module-item{min-width:0;width:100%;text-align:left;padding:10px 12px;border-radius:9px;border:1px solid #2a3750;
   background:#182336;color:#e5edf8;font-size:14px;font-weight:500;font-family:inherit;cursor:pointer;
   box-shadow:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.module-item.on{color:#38bdf8;border-color:#0ea5e9;background:#0c2d48}
+.wt-menu-item{display:flex;align-items:center;gap:8px}
+.wt-menu-item.on{color:#7dd3fc;border-color:#38bdf8;background:#12283d}
+.wt-dot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;display:inline-block}
 .module-jump-item{border-style:dashed;color:#a5f3fc}
-body.phone-single #module-menu{left:8px;right:8px;width:auto;max-width:none;padding:12px;z-index:2147482950}
-body.phone-single .module-item{padding:11px 10px;font-size:14px}
 
-.favbar{display:flex;flex-direction:row;align-items:center;gap:6px;padding:2px 10px;min-height:0}
-.favbar .fav-add{flex:0 0 auto;height:26px;padding:0 10px;font-size:12px;line-height:24px}
+.favbar{display:flex;flex-direction:row;align-items:center;flex-wrap:nowrap;gap:6px;padding:2px 10px;min-height:0}
+.favbar .fav-add{flex:0 0 auto;width:auto;min-width:30px;height:26px;padding:0 10px;font-size:12px;line-height:24px;white-space:nowrap}
 .favbar .fav-scroll{display:flex;flex-direction:row;align-items:center;overflow-x:auto;gap:4px;min-width:0;flex:1 1 auto}
-body.phone-single #fav-bar{display:flex;flex-direction:row;align-items:center;gap:6px;padding:2px 10px;min-height:0}
-body.phone-single #fav-bar .fav-add{flex:0 0 auto;width:28px;height:26px;padding:0;line-height:24px;font-size:16px}
-body.phone-single #fav-bar .fav-scroll{display:flex;flex-direction:row;overflow-x:auto;gap:4px;min-width:0;flex:1 1 auto}
-body.phone-single #fav-bar .fav-chip{flex:0 0 auto;padding:2px 8px;font-size:12px}
+body.wt-dock-on #fav-bar{display:flex;flex-direction:row;align-items:center;flex-wrap:nowrap;gap:6px;padding:2px 10px;min-height:0}
+body.wt-dock-on #fav-bar .fav-add{flex:0 0 auto;width:auto;min-width:30px;height:26px;padding:0 10px;line-height:24px;font-size:12px;white-space:nowrap}
+body.wt-dock-on #fav-bar .fav-scroll{display:flex;flex-direction:row;overflow-x:auto;gap:4px;min-width:0;flex:1 1 auto}
+body.wt-dock-on #fav-bar .fav-chip{flex:0 0 auto;padding:2px 8px;font-size:12px}
 
-/* 模块坞入口收进顶部场景栏行内：彻底避免右下悬浮 ＋ 压住窗口按钮/滑杆 */
+/* 模块坞入口在顶部场景栏行内：手机与桌面都保留，不再隐藏顶栏 ＋ */
 .scene-bar #module-fab{position:static !important;left:auto !important;right:auto !important;top:auto !important;bottom:auto !important;
   flex:0 0 auto;width:32px;height:30px;border-radius:8px;padding:0;font-size:18px;line-height:28px;display:inline-flex;
   align-items:center;justify-content:center;transform:none !important;box-shadow:none}
-body.phone-single .scene-bar #module-fab{display:none !important}
-body:not(.phone-single) #module-menu{top:74px;right:10px;bottom:auto;max-height:calc(100vh - 88px)}
+
+/* ---------- 原生安全区首帧生效 + 首页残影屏蔽（放在 workbench.css 末尾避免被 shorthand 覆盖） ----------
+   MainActivity 清零 WebView env(safe-area-inset-*) 并下发 --sat/--sal/--sar；.hdr 不能再用固定 height 吃掉状态栏高度。 */
+body .hdr{height:auto;min-height:calc(37px + var(--sat,0px));padding-top:calc(5px + var(--sat,0px));
+  padding-left:calc(10px + var(--sal,0px));padding-right:calc(10px + var(--sar,0px));box-sizing:border-box}
+body.app-mode .hdr{padding-top:calc(5px + var(--sat,0px))}
+body .sheet-overlay{padding-top:calc(var(--sat,0px) + 8px);padding-left:var(--sal,0px);
+  padding-right:var(--sar,0px);box-sizing:border-box}
+body .sheet{max-height:calc(100dvh - var(--sat,0px) - 28px)}
+body #menu-overlay{padding-top:var(--sat,0px)}
+body #batch-confirm{padding-top:calc(var(--sat,0px) + 12px);box-sizing:border-box}
+.modal img{max-height:calc(100dvh - var(--sat,0px) - 16px)}
+/* 任一工作台窗口打开时隐藏首页场景卡片（.scene-home 半透明窗口下不再叠影）；全关窗口后自动恢复 */
+body.wt-has-wins #scene-home{display:none !important}

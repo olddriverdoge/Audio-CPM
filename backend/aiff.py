@@ -99,7 +99,7 @@ def parse_header(path):
         comp_s = comp.decode('ascii', 'ignore')
     except Exception:
         comp_s = ''
-    if comp_s not in ('NONE', 'sowt', 'fl32', 'FL32', 'fl64'):
+    if comp_s not in ('NONE', 'sowt', 'twos', 'in24', 'in32', 'fl32', 'FL32', 'fl64'):
         raise AiffError('压缩类型 %s 不支持' % (comp_s or '?'))
     if comp_s == 'fl64':
         raise AiffError('64-bit float AIFF 不支持')

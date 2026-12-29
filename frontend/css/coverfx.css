@@ -19,10 +19,13 @@
   will-change: transform, opacity;
 }
 
-/* 主体层：清晰小图，极缓视差 + 轻微缩放 */
+/* 主体层：完整封面不裁切（contain，scale≤1 + 微幅位移保证不越出封面完整边界） */
 #pf-bg .pfx-sub {
-  transform: scale(var(--pfx-scale, 1.06));
-  filter: saturate(1.05) contrast(1.02);
+  inset: 0;
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  transform: scale(1);
 }
 
 /* 光晕层：96px 模糊图放大，做呼吸式明暗 */
@@ -54,13 +57,13 @@
 }
 
 @keyframes pfx-drift {
-  from { transform: scale(var(--pfx-scale, 1.06)) translate3d(calc(var(--pfx-amp, 4) * -0.35%), calc(var(--pfx-amp, 4) * -0.2%), 0); }
-  to   { transform: scale(var(--pfx-scale, 1.06)) translate3d(calc(var(--pfx-amp, 4) * 0.35%), calc(var(--pfx-amp, 4) * 0.2%), 0); }
+  from { transform: scale(1) translate3d(-0.4%, -0.3%, 0); }
+  to   { transform: scale(1) translate3d(0.4%, 0.3%, 0); }
 }
 
 @keyframes pfx-breath {
-  from { transform: scale(var(--pfx-scale, 1.06)); }
-  to   { transform: scale(calc(var(--pfx-scale, 1.06) + 0.03)); }
+  from { transform: scale(0.99); }
+  to   { transform: scale(1); }
 }
 
 @keyframes pfx-glow {

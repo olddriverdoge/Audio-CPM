@@ -582,8 +582,7 @@ const App = (() => {
     const quiet = !!(opts && opts.quiet);
     /* 底部简约纯标题 / 底部波形图模式下，底部播放条就是当前播放界面，
        点歌起播时不能再自动展开工作台内的播放管理窗口；只有窗口模式才自动拉起。 */
-    if (!quiet && Player.current && Player.current === path && playViewMode() === 'window' &&
-        !(typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle())) {
+    if (!quiet && Player.current && Player.current === path && playViewMode() === 'window') {
       /* 起播只拉起播放管理；频谱/声谱默认收起，用户自己点才展开（VFX 自动生效） */
       openModule('play');
     }
@@ -1000,17 +999,33 @@ const App = (() => {
     });
   }
   function closeAllModules() {
-    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.closeAll(); syncMods(); return; }
-    Object.keys(MODULE_REGISTRY).forEach(k => toggleModule(k));
+    Object.keys(MODULE_REGISTRY).forEach(k => closeModule(k));
+    syncMods();
+    if (typeof WinTiles !== 'undefined') WinTiles.scheduleLayout(0);
+  }
+  /* 用户主动从模块坞/菜单点开「播放管理」窗口时：若正处于底部标题/波形条模式，
+     切回窗口模式（关掉底部条再开窗口），绝不两个播放条同屏叠着。 */
+  function ensureWindowPlayMode() {
+    if (playViewMode() === 'window') return;
+    Store.set(PLAY_VIEW_KEY, 'window');
+    applyPlayViewClasses('window');
+    try { if (typeof Player !== 'undefined' && Player.syncBar) Player.syncBar(); } catch (_) {}
+    try { document.dispatchEvent(new CustomEvent('ac2:playview', {detail: {mode: 'window'}})); } catch (_) {}
   }
   function openModule(name) {
     const m = MODULE_REGISTRY[name];
     if (!m) return;
-    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(name); return; }
     const win = document.getElementById(m.win);
     if (!win) return;
-    if (win.classList.contains('hidden')) toggleModule(name);
+    const wasHidden = win.classList.contains('hidden');
+    if (wasHidden) {
+      if (name === 'play') ensureWindowPlayMode();
+      if (m.fw) m.fw.open();
+      else { const fab = document.getElementById(m.fab); if (fab) fab.click(); }
+    }
     try { WinMgr.raise(win); } catch (_) {}
+    setTimeout(syncMods, 0);
+    if (typeof WinTiles !== 'undefined' && wasHidden) WinTiles.scheduleLayout(0);
   }
   function wakeModule(name) {
     const m = MODULE_REGISTRY[name];
@@ -1019,30 +1034,20 @@ const App = (() => {
   function closeModule(name) {
     const m = MODULE_REGISTRY[name];
     if (!m) return;
-    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) {
-      try { PhoneWork.closeAll(); } catch (_) {}
-      syncMods();
-      return;
-    }
+    const win = document.getElementById(m.win);
+    if (win && win.classList.contains('hidden')) return;
     if (m.fw) m.fw.close();
     else { const btn = document.getElementById(m.min); if (btn) btn.click(); }
     setTimeout(syncMods, 0);
+    if (typeof WinTiles !== 'undefined') WinTiles.scheduleLayout(0);
   }
   function toggleModule(name) {
     const m = MODULE_REGISTRY[name];
     if (!m) return;
-    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(name); setTimeout(syncMods, 0); return; }
     const win = document.getElementById(m.win);
     if (!win) return;
-    const open = !win.classList.contains('hidden');
-    if (open) {
-      if (m.fw) m.fw.close();
-      else { const btn = document.getElementById(m.min); if (btn) btn.click(); }
-    } else {
-      if (m.fw) m.fw.open();
-      else { const fab = document.getElementById(m.fab); if (fab) fab.click(); }
-    }
-    setTimeout(syncMods, 0);
+    if (!win.classList.contains('hidden')) closeModule(name);
+    else openModule(name);
   }
   function initMods() {
     fwBrowse = createFloatWin({
@@ -1113,31 +1118,31 @@ const App = (() => {
        档位由 NavHub 按"当前还能退多少"动态生成，手势跨档震动、松手执行所在档；
        系统返回键每次消费一档。记忆（滚动/层级）由模块的 back 负责。 */
     if (typeof NavHub !== 'undefined') {
-      NavHub.register({name: 'browse', el: document.body, priority: 0,
+      NavHub.register({name: 'browse', el: document.getElementById('fw-browse'), priority: 0,
         label: '返回上级',
-        canBack: () => (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle() && !PhoneWork.isMainVisible('browse')) ? false : canBack(), back: () => back()});
+        canBack: () => canBack(), back: () => back()});
       NavHub.register({name: 'library', el: document.getElementById('fw-library'), priority: 30,
         title: '曲库', exitLabel: '关闭曲库',
         label: () => (fwLibrary && fwLibrary.backLabel) ? fwLibrary.backLabel() : '返回',
         canBack: () => !!(fwLibrary && fwLibrary.canBack && fwLibrary.canBack()),
         back: () => { if (fwLibrary && fwLibrary.back) fwLibrary.back(); },
-        exit: () => { if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) PhoneWork.openMain('browse'); else if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
+        exit: () => { if (fwLibrary && fwLibrary.close) fwLibrary.close(); }});
       NavHub.register({name: 'play', el: document.getElementById('play-float'), priority: 40,
         title: '播放管理', exitLabel: '关闭播放管理', label: '返回上级',
         canBack: () => !!(playPanel && playPanel.canBack && playPanel.canBack()),
         back: () => { if (playPanel && playPanel.back) playPanel.back(); },
-        exit: () => { if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) PhoneWork.openMain('browse'); else if (playPanel && playPanel.close) playPanel.close(); }});
+        exit: () => { if (playPanel && playPanel.close) playPanel.close(); }});
     }
 
-    /* 右下角模块坞：＋ 展开纵向按钮，10 秒无操作收回 */
-    const MODULE_LABEL = (typeof PhoneWork !== 'undefined') ? PhoneWork.LABELS : {
+    /* 右下角模块坞：＋ 展开模块菜单（含窗口布局切换） */
+    const MODULE_LABEL = (typeof WinTiles !== 'undefined') ? WinTiles.LABELS : {
       browse: '文件浏览', task: '批处理', tree: '目标目录', library: '曲库', play: '播放管理',
       audio: '音频输出', pref: '个人喜好模型', analysis: '分析任务', space: '空间管理', meta: '元数据', log: '日志'
     };
     const fab = document.getElementById('module-fab');
     const menu = document.getElementById('module-menu');
     if (menu) {
-      if (typeof PhoneWork !== 'undefined') PhoneWork.renderMenu(menu);
+      if (typeof WinTiles !== 'undefined') WinTiles.renderMenu(menu);
       else menu.innerHTML = Object.keys(MODULE_REGISTRY).map(k =>
         '<button type="button" class="module-item" data-mod="' + k + '">' +
         (MODULE_LABEL[k] || k) + '</button>').join('');
@@ -1155,8 +1160,16 @@ const App = (() => {
     }
     function openModuleMenu() {
       if (!menu) return;
+      if (!document.body.classList.contains('wt-dock-on')) {
+        const sb = document.getElementById('scene-bar') || document.getElementById('app-hdr');
+        const b = sb ? Math.round(sb.getBoundingClientRect().bottom) : 74;
+        menu.style.top = (b + 6) + 'px';
+      } else {
+        menu.style.top = '';
+      }
       menu.classList.remove('hidden');
       if (fab) fab.classList.add('on');
+      if (typeof WinTiles !== 'undefined') WinTiles.refreshMenu();
       bumpModuleMenu();
     }
     if (fab) fab.addEventListener('click', () => {
@@ -1177,10 +1190,10 @@ const App = (() => {
         }
         const b = e.target.closest('[data-mod]');
         if (!b) return;
-        if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()) { PhoneWork.openMain(b.dataset.mod); closeModuleMenu(); return; }
         openModule(b.dataset.mod);
         wakeModule(b.dataset.mod);
         closeModuleMenu();
+        if (typeof WinTiles !== 'undefined') WinTiles.refreshMenu();
       });
     }
     // 任何浮窗自己收起时（点它的 — 按钮）同步开关状态
@@ -1189,8 +1202,9 @@ const App = (() => {
       const w = document.getElementById(m.win);
       if (w) obs.observe(w, {attributes: true, attributeFilter: ['class']});
     });
-    if (typeof PhoneWork !== 'undefined') {
-      try { PhoneWork.init(MODULE_REGISTRY, {closeMenu: closeModuleMenu, openMenu: openModuleMenu}); } catch (e) { try { console.error('PhoneWork init', e); } catch (_) {} }
+    if (typeof WinTiles !== 'undefined') {
+      try { WinTiles.init(MODULE_REGISTRY, {closeMenu: closeModuleMenu, openMenu: openModuleMenu}); }
+      catch (e) { try { console.error('WinTiles init', e); } catch (_) {} }
     }
     syncMods();
     // 启动停在场景预设页：由卡片决定要摆哪几个模块
@@ -1416,12 +1430,13 @@ const App = (() => {
     /* 先加载浏览目录，目标目录树放后台（WebDAV 下不再拖住播放/元数据） */
     const last = Store.get(K.lastPath, '') || (await defaultRoot());
     await browse(last);
-    // 手机窄屏首屏不空停在场景卡片页：自动进入默认「听歌」场景并直接打开文件浏览主窗
-    if (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle() &&
-        !document.querySelector('.fw-win:not(.hidden), .play-float:not(.hidden)')) {
+    // 手机窄屏首屏不空停在场景卡片页：默认进入「听歌」场景（文件浏览 + 播放管理同屏上下分层）
+    if (typeof WinTiles !== 'undefined' && WinTiles.isNarrow() &&
+        !document.querySelector('.fw-win:not(.hidden), .play-float:not(.hidden)') &&
+        typeof SceneStore !== 'undefined' && SceneStore.applyById) {
       try {
-        PhoneWork.openScene(['browse', 'play'], 'builtin-listen');
-        if (typeof SceneStore !== 'undefined') setTimeout(() => SceneStore.render(), 80);
+        applyPhoneListDefault();
+        SceneStore.applyById('builtin-listen');
       } catch (_) {}
     }
     if (typeof Sources !== 'undefined') Sources.syncPick(last);
@@ -1505,7 +1520,7 @@ const App = (() => {
     freezeForFloat, thawAfterFloat, get floatHandoff() { return floatHandoff; },
     playPanel: () => playPanel,
     libraryPanel: () => fwLibrary,
-    openModule, wakeModule, openModules, closeAllModules, openMod: openModule, openMeta,
+    openModule, closeModule, toggleModule, wakeModule, openModules, closeAllModules, openMod: openModule, openMeta,
     openCoverEditor: path => { if (typeof TaskRunner !== 'undefined') TaskRunner.openCoverEditor(path); },
     setUiScale, previewUiScale, commitUiScale, currentUiScale, setCanvasPan, applyCanvasPan, canvasPan, addTargetCurrent, addFavCurrent, addFavorite,
     playbackQueueList: () => {
@@ -1523,11 +1538,9 @@ const App = (() => {
     back, canBack,
     get path() { return currentPath; },
     playViewMode, setPlayViewMode, applyPlayViewClasses,
-    get currentSceneId() { return (typeof PhoneWork !== 'undefined') ? PhoneWork.sceneId() : null; },
-    isPhoneSingle: () => (typeof PhoneWork !== 'undefined' && PhoneWork.isPhoneSingle()),
-    placePhoneMain: () => { if (typeof PhoneWork !== 'undefined') PhoneWork.placeMain(); },
+    get currentSceneId() { return null; },
+    isPhoneSingle: () => false,
     applyPhoneListDefault,
-    arrangeMulti: mods => { if (typeof PhoneWork !== 'undefined') PhoneWork.arrangeMulti(mods); },
     selection: () => (bv ? bv.selected() : []),
     currentParent: () => currentParent,
     directories: () => (bv ? bv.dirs() : []),

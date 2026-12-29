@@ -9,7 +9,9 @@
 import array
 import hashlib
 import json
+import mmap
 import os
+import struct
 import threading
 import time
 from typing import Dict, List, Optional
@@ -176,11 +178,87 @@ def _peaks_native(path: str, buckets: int) -> Optional[List[float]]:
                 pass
 
 
+def _peaks_aiff(path: str, buckets: int) -> list:
+    """纯 Python 直读 AIFF / AIFC PCM 峰值（返回未归一化峰值，交给上层统一 _norm）。
+    支持 NONE（大端 8/16/24/32bit）、sowt（小端 16/24/32bit）、fl32/FL32（大端 float32）。
+    用 mmap 按桶等距抽样（每桶最多 64 个采样帧），不依赖裁剪版 ffmpeg 或 MediaCodec 白名单。"""
+    from .aiff import parse_header
+    info = parse_header(path)
+    comp = info.get('compression') or 'NONE'
+    ch = max(1, int(info.get('channels') or 1))
+    bits = int(info.get('bits') or 16)
+    is_float = comp in ('fl32', 'FL32')
+    sb = 4 if is_float else (1 if bits == 8 else bits // 8)
+    if sb < 1 or sb > 4:
+        raise ValueError('unsupported AIFF bits: %s' % bits)
+    frame_bytes = sb * ch
+    data_start = int(info['data_offset'])
+    data_size = min(int(info['data_size']), os.path.getsize(path) - data_start)
+    if data_size <= frame_bytes * 2:
+        return []
+    total_frames = data_size // frame_bytes
+    bucket_frames = max(1, total_frames // buckets)
+    s16be = struct.Struct('>h')
+    s16le = struct.Struct('<h')
+    s32be = struct.Struct('>i')
+    s32le = struct.Struct('<i')
+    f32be = struct.Struct('>f')
+    little = (comp == 'sowt')
+
+    def peak_at(mv, off):
+        if is_float:
+            v = f32be.unpack_from(mv, off)[0]
+            return min(1.0, abs(v)) if v == v else 0.0
+        if sb == 1:
+            b = mv[off]
+            v = b if b < 128 else b - 256
+            return abs(v) / 128.0
+        if sb == 2:
+            v = (s16le if little else s16be).unpack_from(mv, off)[0]
+            return abs(v) / 32768.0
+        if sb == 3:
+            if little:
+                v = mv[off] | (mv[off + 1] << 8) | (mv[off + 2] << 16)
+            else:
+                v = (mv[off] << 16) | (mv[off + 1] << 8) | mv[off + 2]
+            if v & 0x800000:
+                v -= 0x1000000
+            return abs(v) / 8388608.0
+        v = (s32le if little else s32be).unpack_from(mv, off)[0]
+        return abs(v) / 2147483648.0
+
+    peaks = [0.0] * buckets
+    with open(path, 'rb') as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        mv = None
+        try:
+            mv = memoryview(mm)
+            data_end = data_start + data_size
+            for i in range(buckets):
+                b0 = data_start + i * bucket_frames * frame_bytes
+                b1 = min(data_end, data_start + min(total_frames, (i + 1) * bucket_frames) * frame_bytes)
+                if b1 <= b0:
+                    break
+                span = max(1, (b1 - b0) // frame_bytes)
+                step = max(frame_bytes, (span // 64) * frame_bytes)
+                p = 0.0
+                for off in range(b0, b1 - sb * ch + 1, step):
+                    a = peak_at(mv, off)
+                    if a > p:
+                        p = a
+                peaks[i] = p
+        finally:
+            if mv is not None:
+                mv.release()
+            mm.close()
+    return peaks
+
+
 def compute_wave_peaks(path: str, buckets: int = 160) -> list:
     buckets = max(32, min(400, int(buckets or 160)))
     try:
         st = os.stat(path)
-        stamp = f"v3|{path}|{st.st_mtime_ns}|{st.st_size}|{buckets}"
+        stamp = f"v4|{path}|{st.st_mtime_ns}|{st.st_size}|{buckets}"
     except OSError:
         return []
     key = hashlib.md5(stamp.encode('utf-8', 'ignore')).hexdigest()
@@ -204,9 +282,17 @@ def compute_wave_peaks(path: str, buckets: int = 160) -> list:
 
     ext = os.path.splitext(path)[1].lower()
     peaks = None
-    # MediaCodec 原生路径优先：不起子进程、硬件/系统解码器，旧 p4a 版的"秒出波形"就是这条；
-    # ffmpeg 作为兜底（支持 APE/DSD 等 MediaCodec 不认的格式）。
-    if native_provider is not None:
+    # AIFF / AIFC 优先纯 Python 直读：裁剪版 ffmpeg 与部分机型 MediaCodec 常缺 pcm_s32be / pcm_f32be，
+    # 直读 PCM 不受外部解码器白名单限制；纯 Python 失败再依次回退原生桥、ffmpeg、Java 桥。
+    if ext in ('.aif', '.aiff', '.aifc'):
+        try:
+            got = _peaks_aiff(path, buckets)
+            if got:
+                peaks = got
+        except Exception as e:
+            _log('waveform aiff python fail %s: %s' % (os.path.basename(path), e))
+            peaks = None
+    if not peaks and native_provider is not None:
         tn = time.perf_counter()
         try:
             peaks = native_provider(path, buckets)
@@ -217,16 +303,16 @@ def compute_wave_peaks(path: str, buckets: int = 160) -> list:
             _log('waveform native %s %.0fms' % (os.path.basename(path), (time.perf_counter() - tn) * 1000))
         else:
             peaks = None
-    if peaks is None and ffbin.available():
+    if not peaks and ffbin.available():
         got = _peaks_ffmpeg(path, buckets)
         if got:
             peaks = got
-    if peaks is None and ext == '.wav':
+    if not peaks and ext == '.wav':
         # 纯 Python 只适合短 WAV（ffmpeg 不可用时兜底）
         peaks = _peaks_wave_pcm(path, buckets)
-    if peaks is None:
+    if not peaks:
         peaks = _peaks_native(path, buckets)
-    if peaks is None:
+    if not peaks:
         peaks = _peaks_ffmpeg(path, buckets)
     if not peaks:
         return []
