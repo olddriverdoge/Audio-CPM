@@ -3426,6 +3426,8 @@ class PreferenceStore:
                     return 0
                 models_meta = [{"id": m["id"], "name": m.get("name") or "", "kind": m.get("kind") or "main"}
                                for m in models]
+                active_ver = next((str(m.get("version") or "") for m in models
+                                   if (m.get("kind") or "main") == "main"), "")
                 new_vsig = self._voting_signature()
                 updated_rows = 0
                 fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]]]]] = {}
@@ -3507,9 +3509,13 @@ class PreferenceStore:
                         data["modelCount"] = len(models)
                         data["votingModels"] = models_meta
                         data["votingSignature"] = new_vsig
+                        if active_ver:
+                            data["modelVersion"] = active_ver
                         data = self._reconcile_votes_payload(data)
-                        data["voteRefreshNeeded"] = bool(incomplete)
-                        data["stale"] = bool(incomplete)
+                        # 目录级不因个别缺特征行标旧模型：已刷新行就是新权重结果；
+                        # 缺特征行自身已带 voteNeedsRefresh，由文件徽标 tooltip 单独提示。
+                        data["voteRefreshNeeded"] = False
+                        data["stale"] = False
                         conn.execute("UPDATE analysis_cache SET result=?, updated_at=? WHERE cache_key=?",
                                      (json.dumps(data, ensure_ascii=False), time.time(), cr["cache_key"]))
                         updated_rows += 1
@@ -3533,6 +3539,8 @@ class PreferenceStore:
                             job["modelCount"] = len(models)
                             job["votingModels"] = models_meta
                             job["votingSignature"] = new_vsig
+                            if active_ver:
+                                job["modelVersion"] = active_ver
                             job["voteRefreshNeeded"] = bool(pending_refresh)
                         except Exception:
                             pass
@@ -6354,6 +6362,7 @@ class PreferenceStore:
                         "voteDetail": x.get("voteDetail") if isinstance(x.get("voteDetail"), list) else [],
                         "title": x.get("title") or "",
                         "artist": x.get("artist") or "",
+                        "voteNeedsRefresh": bool(x.get("voteNeedsRefresh")),
                         "pending": False,
                     }
         if len(store) > 48:
@@ -6414,7 +6423,7 @@ class PreferenceStore:
                         if not info:
                             continue
                         item = dict(info)
-                        item["stale"] = bool(not active_id or mid != active_id)
+                        item["stale"] = bool(info.get("voteNeedsRefresh")) or bool(not active_id or mid != active_id)
                         item["modelId"] = mid
                         item["updatedAt"] = up
                         if inherited:
