@@ -1578,6 +1578,7 @@ class PreferenceStore:
         self._voter_ctx_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._rescore_lock = threading.RLock()
         self._rescore_running = False
+        self._rescore_pending = False
         self._legacy_upgrade_scheduled = False
         self._snap_cache: Dict[str, Dict[str, Any]] = {}
         _init_db()
@@ -3401,7 +3402,14 @@ class PreferenceStore:
         }
 
     def _rescore_cached_rows_fast(self) -> int:
-        """不重解码音频，仅用 SQLite 里按指纹缓存的声学+神经音色特征，按当前已发布模型集合与严格度重算所有缓存行。"""
+        """不重解码音频，仅用 SQLite 里按指纹缓存的声学+神经音色特征，按当前已发布模型集合与严格度重算所有缓存行。
+
+        设计要点（0.10.4 起）：
+        - 权重/票数变化后历史分析结果自动重评，用户不需要手动「重新分析」；
+        - 逐条降级：某一行缺缓存特征（已删除/解码失败）时只保留该行旧值并标 voteNeedsRefresh，
+          绝不让整份目录缓存被跳过（旧实现一处缺特征整份目录永远不刷新，表现就是「重训后还是原来的不喜欢」）；
+        - 已带 pending 占位行原样保留，不覆盖。
+        """
         with self._rescore_lock:
             try:
                 self._voter_ctx_cache.clear()
@@ -3411,18 +3419,21 @@ class PreferenceStore:
                 with self._lock:
                     jobs_snapshot = list(self._jobs.values())
                 models = self._voting_models()
-                vctx_list = self._prepare_voter_ctx(models) if models else []
+                if not models:
+                    return 0
+                vctx_list = self._prepare_voter_ctx(models)
+                if not vctx_list:
+                    return 0
                 models_meta = [{"id": m["id"], "name": m.get("name") or "", "kind": m.get("kind") or "main"}
                                for m in models]
                 new_vsig = self._voting_signature()
                 updated_rows = 0
                 fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]]]]] = {}
 
-                incomplete = False
-
                 def rescore_item(it):
+                    """返回 (行, 是否因缺缓存特征而无法重评)。"""
                     if not isinstance(it, dict) or it.get("pending"):
-                        return it
+                        return it, False
                     fp = str(it.get("fingerprint") or "")
                     np = _norm_local_file(it.get("path") or "")
                     if not fp and np and os.path.isfile(np):
@@ -3431,9 +3442,7 @@ class PreferenceStore:
                         except Exception:
                             fp = ""
                     if not fp:
-                        incomplete = True
-                        return it
-                    nonlocal conn, incomplete
+                        return it, True
                     if fp not in fp_rep_cache:
                         got = self._get_embedding(conn, fp)
                         vec = got[0] if got else None
@@ -3444,16 +3453,17 @@ class PreferenceStore:
                         else:
                             fp_rep_cache[fp] = (pref_models.build_rep(vec or [], prof, sem), vec or [], prof, sem)
                     cached = fp_rep_cache[fp]
-                    if not cached or not vctx_list:
-                        incomplete = True
-                        return it
+                    if not cached:
+                        return it, True
                     rep, vec, prof, sem = cached
                     agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
                     out = dict(it)
                     out.update(agg)
                     out["fingerprint"] = fp
-                    out["predictedRating"] = out.get("predictedRating") or round(out.get("likeScore", 0) / 20.0, 2)
-                    return out
+                    out["predictedRating"] = round(out.get("likeScore", 0) / 20.0, 2)
+                    out["voteNeedsRefresh"] = False
+                    out["voteRefreshNeeded"] = False
+                    return out, False
 
                 with _conn() as conn:
                     crows = conn.execute(
@@ -3465,7 +3475,6 @@ class PreferenceStore:
                             continue
                         if not isinstance(data, dict):
                             continue
-                        # 重训后也使用缓存特征重新评分；不重新解码音频。
                         incomplete = False
                         items = []
                         seen_p = set()
@@ -3477,8 +3486,14 @@ class PreferenceStore:
                                 if key in seen_p:
                                     continue
                                 seen_p.add(key)
-                                items.append(rescore_item(x))
-                        if not items or incomplete:
+                                nx, miss = rescore_item(x)
+                                if miss:
+                                    incomplete = True
+                                    nx = dict(nx)
+                                    nx["voteNeedsRefresh"] = True
+                                    nx["voteRefreshNeeded"] = True
+                                items.append(nx)
+                        if not items:
                             continue
                         liked = sorted([x for x in items if x.get("bucket") == "liked"],
                                        key=lambda x: (x.get("likeScore") or 0, x.get("predictedRating") or 0), reverse=True)
@@ -3492,32 +3507,35 @@ class PreferenceStore:
                         data["modelCount"] = len(models)
                         data["votingModels"] = models_meta
                         data["votingSignature"] = new_vsig
-                        data["voteRefreshNeeded"] = False
                         data = self._reconcile_votes_payload(data)
-                        for r in data["liked"] + data["disliked"] + data["uncertain"]:
-                            if not r.get("pending"):
-                                r["voteRefreshNeeded"] = False
-                        data["voteRefreshNeeded"] = False
-                        data["stale"] = False
+                        data["voteRefreshNeeded"] = bool(incomplete)
+                        data["stale"] = bool(incomplete)
                         conn.execute("UPDATE analysis_cache SET result=?, updated_at=? WHERE cache_key=?",
                                      (json.dumps(data, ensure_ascii=False), time.time(), cr["cache_key"]))
                         updated_rows += 1
 
-                # 同步刷新内存中正在展示的任务对象，避免前端轮询旧 job 又拿到旧票
-                for job in jobs_snapshot:
-                    if not isinstance(job, dict) or not isinstance(job.get("items"), list):
-                        continue
-                    if job.get("status") not in ("done", "stopped"):
-                        continue
-                    try:
-                        new_items = [rescore_item(x) for x in job["items"]]
-                        job["items"] = new_items
-                        job["modelIds"] = [int(m["id"]) for m in models]
-                        job["modelCount"] = len(models)
-                        job["votingModels"] = models_meta
-                        job["votingSignature"] = new_vsig
-                    except Exception:
-                        pass
+                    # 同步刷新内存中正在展示的任务对象，避免前端轮询旧 job 又拿到旧票
+                    for job in jobs_snapshot:
+                        if not isinstance(job, dict) or not isinstance(job.get("items"), list):
+                            continue
+                        if job.get("status") not in ("done", "stopped"):
+                            continue
+                        try:
+                            new_items = []
+                            pending_refresh = False
+                            for x in job["items"]:
+                                nx, miss = rescore_item(x)
+                                if miss:
+                                    pending_refresh = True
+                                new_items.append(nx)
+                            job["items"] = new_items
+                            job["modelIds"] = [int(m["id"]) for m in models]
+                            job["modelCount"] = len(models)
+                            job["votingModels"] = models_meta
+                            job["votingSignature"] = new_vsig
+                            job["voteRefreshNeeded"] = bool(pending_refresh)
+                        except Exception:
+                            pass
                 self._cache_maps = {}
                 return updated_rows
             except Exception as e:
@@ -3525,17 +3543,26 @@ class PreferenceStore:
                 return 0
 
     def _rescore_cached_rows_async(self) -> None:
+        """后台重评；若正在重评时再次触发（例如连续重训/切严格度），排队再跑一轮，绝不静默丢请求。"""
         with self._rescore_lock:
             if self._rescore_running:
+                self._rescore_pending = True
                 return
             self._rescore_running = True
 
         def _run():
             try:
-                self._rescore_cached_rows_fast()
-            finally:
+                while True:
+                    self._rescore_cached_rows_fast()
+                    with self._rescore_lock:
+                        if not self._rescore_pending:
+                            self._rescore_running = False
+                            return
+                        self._rescore_pending = False
+            except Exception:
                 with self._rescore_lock:
                     self._rescore_running = False
+                    self._rescore_pending = False
         threading.Thread(target=_run, daemon=True).start()
 
     def _schedule_legacy_upgrade(self) -> None:
@@ -3756,17 +3783,21 @@ class PreferenceStore:
                 done_msg = "「%s」训练完成，已开启风格推荐（风格参考 %d 首%s）" % (
                     name or "模型", int(meta.get("refCount") or 0),
                     ("，剔除冲突差评 %d 首" % int(meta.get("conflictCount"))) if int(meta.get("conflictCount") or 0) else "")
+            # 权重更新后清理投票上下文，并立刻用已缓存的特征重评历史分析缓存；
+            # 必须在训练态置 done 之前完成，前端看到“训练完成”时刷新拿到的就是新分数而不是旧标签。
+            try:
+                self._voter_ctx_cache.clear()
+            except Exception:
+                pass
+            try:
+                self._rescore_cached_rows_fast()
+            except Exception as e:
+                _log("rescore after train failed: %s" % e)
             self._train_state.update({
                 "running": False, "phase": "done", "message": done_msg,
                 "done": done_units, "total": max(done_units, done_units), "error": "",
                 "modelId": mid, "finishedAt": time.time(),
             })
-            # 权重更新后清理投票上下文，并使用已缓存的特征刷新历史评分。
-            try:
-                self._voter_ctx_cache.clear()
-            except Exception:
-                pass
-            self._rescore_cached_rows_async()
         except Exception as e:
             _log("model train failed (%s): %s" % (mid, e))
             self._train_state.update({

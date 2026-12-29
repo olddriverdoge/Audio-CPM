@@ -1714,7 +1714,7 @@ class ApiRegression:
 
         self.check("offline analysis task can stop as paused and resume", offline_task_stop_and_resume)
 
-        def history_survives_retrain_and_marks_stale():
+        def history_survives_retrain_and_rescore():
             st0 = self.jget("/api/preference/state")
             m0 = st0.get("model") or {}
             d = self.jpost("/api/preference/train", {"force": True})
@@ -1738,15 +1738,63 @@ class ApiRegression:
             state = cache.get("state") or {}
             self.require(cache.get("hit") is True and state.get("cached") is True,
                          f"history cache deleted after retrain: {cache}")
-            self.require(state.get("stale") is True and int(state.get("cachedModelId") or 0) == int(m0.get("id") or 0),
-                         f"old-model fallback should be stale with original model id: {state.get('stale')}, {state.get('cachedModelId')} vs {m0.get('id')}")
+            # 0.10.4：重训完成前已用缓存特征同步重评历史分析，缓存直接是新权重结果，不再留旧标签等用户手动重新分析
+            self.require(state.get("stale") is False and state.get("voteRefreshNeeded") in (False, None),
+                         f"retrained weights should re-score cached history instead of leaving it stale: "
+                         f"stale={state.get('stale')} voteRefreshNeeded={state.get('voteRefreshNeeded')}")
+            self.require(int(state.get("cachedModelId") or 0) == int(m1.get("id") or 0),
+                         f"cached history should stay bound to the retrained model: {state.get('cachedModelId')} vs {m1.get('id')}")
+            vers = {(v.get("id"), v.get("ver")) for b in ("liked", "disliked", "uncertain")
+                    for x in (state.get(b) or []) for v in (x.get("voteDetail") or []) if isinstance(v, dict)}
+            self.require(any(int(vid or 0) == int(m1["id"]) and str(ver or "") == str(m1.get("version") or "")
+                             for vid, ver in vers),
+                         f"cached rows should carry the new model version votes after rescore: {vers} vs {m1.get('version')}")
             tree = self.jget("/api/preference/analysis_folders")
             api_node = _find_tree_node_by_dir(tree.get("tree") or [], fx["pref_dir"])
-            self.require(api_node and api_node.get("cached") is True and api_node.get("stale") is True,
-                         f"tree node should be marked stale after retrain: {api_node}")
-            return f"same model {m0.get('id')} retrained in place ({m1.get('name')}); old analysis kept and marked stale"
+            self.require(api_node and api_node.get("cached") is True and api_node.get("stale") is False,
+                         f"tree node should not be marked stale after auto rescore: {api_node}")
+            return f"same model {m0.get('id')} retrained in place ({m1.get('name')}); history auto re-scored with new weights"
 
-        self.check("training keeps analysis history and marks old-model results stale", history_survives_retrain_and_marks_stale)
+        self.check("training re-scores cached analysis history with new weights (no stale labels)", history_survives_retrain_and_rescore)
+
+        def restarred_track_re_scored_after_retrain():
+            """用户场景：某曲被模型判成不喜欢 → 补上打星 → 重训 → 不手动重新分析，缓存标签也应刷新成喜欢。"""
+            cache = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["pref_dir"], "includeSubdirs": "1"})
+            st0 = cache.get("state") or {}
+            disliked0 = [x for x in (st0.get("disliked") or []) if not x.get("pending")]
+            self.require(len(disliked0) >= 1, f"need a disliked cached row first: {st0.get('counts')}")
+            pick = next((x for x in disliked0 if "Dislike High" in str(x.get("title") or x.get("name") or x.get("path") or "")),
+                        disliked0[0])
+            p0 = self.local_path(pick.get("path") or "")
+            old_ds = pick.get("dislikeScore")
+            d = self.jpost("/api/preference/feedback", {
+                "path": pick.get("path"), "action": "like", "rating": 5, "source": "api_test"})
+            self.require(d.get("ok") is True, f"restar disliked track failed: {d}")
+            d = self.jpost("/api/preference/train", {"force": True})
+            self.require(d.get("ok") is True and d.get("started") is True, f"retrain after restar failed: {d}")
+            deadline = time.time() + 45
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.1)
+            self.require(t.get("phase") == "done", f"retrain after restar failed: {t}")
+            # 训练 done 返回时重评已完成：直接读缓存，不调用 analyze
+            cache2 = self.jget("/api/preference/analysis_cache", params={
+                "dir": fx["pref_dir"], "includeSubdirs": "1"})
+            st1 = cache2.get("state") or {}
+            row = next((x for b in ("liked", "disliked", "uncertain") for x in (st1.get(b) or [])
+                        if self.local_path(x.get("path") or "") == p0), None)
+            self.require(row is not None, f"restarred track vanished from cached analysis: {st1.get('counts')}")
+            self.require(row.get("bucket") == "liked",
+                         f"restarred track should be re-scored as liked after retrain, got bucket={row.get('bucket')} "
+                         f"like={row.get('likeScore')} dislike={row.get('dislikeScore')} (was dislike={old_ds})")
+            self.require(st1.get("stale") is False, f"cache should not be stale right after retrain: {st1.get('stale')}")
+            return f"restarred {os.path.basename(p0)} flipped disliked→liked in cached analysis (likeScore={row.get('likeScore')})"
+
+        self.check("re-starring a disliked track refreshes cached analysis after retrain", restarred_track_re_scored_after_retrain)
 
         def auto_train_follows_same_gate():
             for ref, rating in ((fx["pref_like_a"], 4), (fx["pref_like_b"], 3)):
@@ -1755,7 +1803,13 @@ class ApiRegression:
                 self.require(d.get("ok") is True, f"new feedback before auto train: {d}")
             st = self.jpost("/api/preference/settings", {"auto_train": True, "auto_threshold": 2})
             self.require(st.get("ok") is True and st["auto"]["enabled"] is True, f"auto settings: {st}")
-            add = self.jpost("/api/preference/offline/add", {"dir": fx["ui_pref_dir"], "includeSubdirs": True})
+            # 用一份从未分析过的目录副本入队：重训会自动重评已有缓存，已分析目录不再需要重复入队
+            auto_src = Path(self.local_path(fx["ui_pref_dir"]))
+            auto_dir = auto_src.parent / "Auto Gate Queue"
+            if auto_dir.exists():
+                shutil.rmtree(auto_dir)
+            shutil.copytree(auto_src, auto_dir)
+            add = self.jpost("/api/preference/offline/add", {"dir": f"local:{auto_dir}", "includeSubdirs": True})
             self.require(add.get("ok") is True and add.get("id"), f"auto gate add: {add}")
             chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": False, "percent": 99}})
             self.require((chk.get("tick") or {}).get("eligible") is False and
