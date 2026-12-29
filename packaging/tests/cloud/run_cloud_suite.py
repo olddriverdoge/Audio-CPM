@@ -271,6 +271,16 @@ def main() -> int:
             if api["failed"]:
                 exit_code = 1
 
+            from runtime_capi_regression import run_runtime_capi
+            rt = run_runtime_capi()
+            report["runtime_capi"] = rt
+            print(f"RUNTIME-CAPI: {rt['passed']} passed, {rt['failed']} failed")
+            for item in rt["results"]:
+                if not item["ok"]:
+                    print(f"  FAIL {item['name']}: {item['detail']}")
+            if rt["failed"]:
+                exit_code = 1
+
         if not args.no_ui:
             try:
                 from ui_regression import run_ui

@@ -434,16 +434,24 @@ class _CApiEngine:
     def __init__(self, so_path: str, model_path: str):
         from .tflite_capi import TFLiteCInterpreter
         self._c = TFLiteCInterpreter(so_path, model_path, input_len=FRAME_SAMPLES, num_threads=2)
-        sizes = self._c.output_shapes_floats()
+        # 优先按静态最后一维定位（YAMNet 频谱输出 [T,64] 的 dim0 是动态帧数，不能用总字节数判断）
+        dims = self._c.output_last_dims()
         score_i = emb_i = None
-        for i, n in enumerate(sizes):
+        for i, n in enumerate(dims):
             if n == TAG_COUNT and score_i is None:
                 score_i = i
             elif n == SEMANTIC_EMB_DIM and emb_i is None:
                 emb_i = i
         if score_i is None or emb_i is None:
+            sizes = self._c.output_shapes_floats()
+            for i, n in enumerate(sizes):
+                if n == TAG_COUNT and score_i is None:
+                    score_i = i
+                elif n == SEMANTIC_EMB_DIM and emb_i is None:
+                    emb_i = i
+        if score_i is None or emb_i is None:
             self._c.close()
-            raise RuntimeError('外置 YAMNet 模型输出形状异常: %s' % sizes)
+            raise RuntimeError('外置 YAMNet 模型输出形状异常: dims=%s floats=%s' % (dims, sizes))
         self._score_i, self._emb_i = score_i, emb_i
 
     def invoke_frame(self, floats_list):

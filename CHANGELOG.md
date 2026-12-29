@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.10.2（versionCode 214）
+
+- 本版修复 0.10.1 真机依赖中心反馈：**YAMNet「音乐语义与音色引擎」已安装（18.6MB）却显示「运行异常 · 可修复」，运行自检报 `TfLiteTensorCopyToBuffer 失败：1`**，导致模型训练 / 喜好分析 / 子模型风格挑歌全部不可用。FFmpeg 与依赖下载/中转路径正常。
+- **根因（Android 专属 ctypes C-API 路径，云端 Python 引擎路径看不见）**：
+  - 真机走 `backend/tflite_capi.py` 的 ctypes 直调 `libtflite.so`（TFLite 2.16.1 C API）。YAMNet 模型输入是变长波形 `[-1]`，**频谱输出 `[T,64]` 是动态形状张量**：`TfLiteInterpreterAllocateTensors` 后 dim0 只是占位下限 1 帧（256 字节），真正 `Invoke` 时由频谱算子按 15600 采样重算为 96 帧（24576 字节）。
+  - 旧封装在 Allocate 后把三个输出的 `TfLiteTensorByteSize` 缓存死，Invoke 后仍拿旧字节数（256）调 `TfLiteTensorCopyToBuffer`，而 TFLite `c_api.cc` 对该调用做 `tensor->bytes != output_data_size → kTfLiteError(1)` 校验，于是稳定失败（前两个 521/1024 静态输出正常，第 3 个动态频谱输出必错）。云端回归用的是 `ai_edge_litert` Python 引擎（每次 invoke 后动态查 shape），所以完全没暴露。
+- **修复**：
+  - `backend/tflite_capi.py`：去掉输出字节数缓存。每次 `Invoke` 后重新 `TfLiteInterpreterGetOutputTensor` 取指针、`TfLiteTensorByteSize` 取当前实际字节数（缓存字段只作最近一次观测值供展示），按实际字节数分配 `c_char` 缓冲复制再转 float 列表；错误信息补充输出序号与字节数。新增可选绑定的 `TfLiteTensorNumDims` / `TfLiteTensorDim` 与 `output_last_dims()`（按静态最后一维定位输出，不再依赖会随动态帧数变化的总元素个数）。
+  - `backend/semantic.py` `_CApiEngine`：优先按 `output_last_dims()` 的最后一维（521 / 1024）定位分数与嵌入输出，取不到时再退回总元素数匹配；失败报错带 `dims/floats` 现场。
+  - `backend/deps.py`：`verify_package()` 对「文件完整但 installed.json 残留 `runtimeReady=False`」的已安装包（旧版缺陷留下的异常标记）现场重探一次并写回自愈（带 20s 冷却，失败不反复加载引擎；`require_or_error` 复用同一 `_mark_runtime_ready`）。**升级 0.10.2 后无需重新下载 15MB YAMNet 包**，打开依赖中心即自动恢复「已安装 · 就绪」。
+- **回归补盲（这类「云端路径≠真机路径」缺口不能再漏）**：
+  - 新增 `packaging/tests/cloud/runtime_capi_regression.py` 并接入 `run_cloud_suite.py`（共 5 项）：用契约级假 C 库复刻「Allocate 后输出字节数小、Invoke 后变大、`CopyToBuffer` 字节数不符返回 1」的 TFLite 语义，跑真实 `TFLiteCInterpreter` 与 Android `_CApiEngine` + `semantic.self_test()` 整链（旧代码在此必挂）；校验真实 YAMNet 模型的动态频谱契约（allocate `[1,64]` → invoke `[96,64]`）；校验 `deps.verify_package` 残留异常标记自愈与失败分支冷却；若提供宿主可用的同版 TFLite 2.16.1 C 库（`AC2_TEST_TFLITE_C_SO`）还会拿真实 `.so` 跑 ctypes 封装并与 `ai_edge_litert` 输出逐元素比对。
+- **验证**：从 TensorFlow v2.16.1 源码构建的官方 TFLite C 库（x86_64，与设备端 arm64 `libtflite.so` 同版本同源）实跑红绿对照——**旧 `tflite_capi.py` 稳定复现 `TfLiteTensorCopyToBuffer 失败：1`**，修复版通过且与 `ai_edge_litert` 输出逐元素比对 `max|Δscore|=5.1e-05`、`max|Δemb|=9.6e-05`；Android 分支 `_CApiEngine` 与 `semantic.self_test()` 返回「模型与推理运行时自检通过」，与云端 Python 引擎同一输入对比 `max|Δscore|=1.4e-09`、`max|Δemb|=8.9e-05`；用「旧包残留 `runtimeReady=False`」的已安装目录跑 `deps.verify_package('yamnet')`，现场重探后自动写回 `runtimeReady=True`（无需重下 15MB 包）。官方云端全量回归 **API 87/87、RUNTIME-CAPI 5/5、UI 96/96** 全部通过（`page_errors=0`、`console_errors=0`）。云端无 Android 真机，升级安装后请在手机上打开依赖中心确认 YAMNet 卡片已自动变为「已安装 · 就绪」，再试一次模型训练或喜好分析。
+
 ## 0.10.1（versionCode 213）
 
 - 本版针对 0.10.0 真机实测反馈的三个核心体验问题做根因级修复：**宫格布局优先上下分屏、依赖中心下载卡排队与 GitHub 直连失败自动切中转、真机原生播放播到结尾不自动连播下一首**。

@@ -94,10 +94,15 @@ class TFLiteCInterpreter:
             self.close()
             raise TFLiteCError('输入张量字节数异常：期望 %d，实际 %d' % (input_len * 4, self.input_bytes))
 
+        # 输出张量字节数不能在 Allocate 后缓存死：YAMNet 的频谱输出是动态形状张量，
+        # Allocate 时 dim0 只是占位下限（1 帧），Invoke 里由频谱算子按实际输入长度重算为
+        # 96 帧，tensor->bytes 随之从 256 变成 24576；再拿旧字节数调 TfLiteTensorCopyToBuffer
+        # 会因 bytes 不匹配直接返回 kTfLiteError(1)。所以每次 Invoke 后都重新取指针和字节数。
+        n_out = int(lib.TfLiteInterpreterGetOutputTensorCount(interp_p))
+        self._out_count = max(0, n_out)
         self._out_ptrs = []
         self._out_sizes = []
-        n_out = int(lib.TfLiteInterpreterGetOutputTensorCount(interp_p))
-        for i in range(n_out):
+        for i in range(self._out_count):
             p = lib.TfLiteInterpreterGetOutputTensor(interp_p, i)
             self._out_ptrs.append(p)
             self._out_sizes.append(int(lib.TfLiteTensorByteSize(p)) if p else 0)
@@ -137,9 +142,32 @@ class TFLiteCInterpreter:
                 raise TFLiteCError('TFLite 运行库缺少符号 %s' % name)
             fn.restype = res
             fn.argtypes = args
+        # 维度查询符号（用于按静态最后一维定位输出，避免动态维影响）；旧版运行库可能没有，按可选绑定
+        for name, (res, args) in (('TfLiteTensorNumDims', (c_ip, [c_vp])),
+                                  ('TfLiteTensorDim', (c_ip, [c_vp, c_ip]))):
+            fn = getattr(lib, name, None)
+            if fn is not None:
+                fn.restype = res
+                fn.argtypes = args
 
     def output_shapes_floats(self) -> list:
+        """各输出最近一次观测到的 float 元素个数（会随动态输出帧数变化）。"""
         return [sz // 4 for sz in self._out_sizes]
+
+    def output_last_dims(self) -> list:
+        """各输出张量的最后一维长度（静态特征维，如 521 / 1024；拿不到时为 0）。"""
+        dims = []
+        nd_fn = getattr(self._lib, 'TfLiteTensorNumDims', None)
+        dm_fn = getattr(self._lib, 'TfLiteTensorDim', None)
+        for i in range(self._out_count):
+            p = self._lib.TfLiteInterpreterGetOutputTensor(self._interp, i)
+            last = 0
+            if p and nd_fn is not None and dm_fn is not None:
+                n = int(nd_fn(p))
+                if n >= 1:
+                    last = int(dm_fn(p, n - 1))
+            dims.append(last)
+        return dims
 
     def invoke(self, floats) -> list:
         """输入长度必须等于初始化 input_len 的 float 序列；返回各输出 float 列表。"""
@@ -157,14 +185,28 @@ class TFLiteCInterpreter:
         if st != _TF_OK:
             raise TFLiteCError('TfLiteInterpreterInvoke 失败：%d' % st)
         outs = []
-        for p, sz in zip(self._out_ptrs, self._out_sizes):
-            cnt = sz // 4
-            arr = array('f', [0.0]) * cnt
-            view = (ctypes.c_float * cnt).from_buffer(arr)
-            st = self._lib.TfLiteTensorCopyToBuffer(p, view, sz)
+        for i in range(self._out_count):
+            # Invoke 后重新取指针与字节数：动态输出张量的 dims/bytes/数据缓冲在 Invoke 里才会确定
+            p = self._lib.TfLiteInterpreterGetOutputTensor(self._interp, i)
+            if not p:
+                raise TFLiteCError('获取第 %d 个输出张量指针失败' % i)
+            sz = int(self._lib.TfLiteTensorByteSize(p))
+            self._out_ptrs[i] = p
+            self._out_sizes[i] = sz
+            if sz <= 0:
+                outs.append([])
+                continue
+            buf = (ctypes.c_char * sz)()
+            st = self._lib.TfLiteTensorCopyToBuffer(p, buf, sz)
             if st != _TF_OK:
-                raise TFLiteCError('TfLiteTensorCopyToBuffer 失败：%d' % st)
-            outs.append(list(arr))
+                raise TFLiteCError('TfLiteTensorCopyToBuffer 失败：%d（输出 %d，字节数 %d）'
+                                   % (st, i, sz))
+            arr = array('f')
+            raw = buf.raw
+            if len(raw) % 4:
+                raw = raw[:len(raw) - (len(raw) % 4)]
+            arr.frombytes(raw)
+            outs.append(arr.tolist())
         return outs
 
     def close(self) -> None:

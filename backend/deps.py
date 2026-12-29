@@ -81,6 +81,8 @@ _LOCK = threading.RLock()
 _STATE: dict = {}          # id -> progress dict（仅作 UI 进度展示，不作为并发锁判定依据）
 _INFLIGHT: set = set()     # 正在真实执行安装任务的包 id 集合（并发防重的唯一真源）
 _STATUS_CACHE: dict = {}   # id -> (ts, status_dict)
+_RUNTIME_REPROBE: dict = {}  # id -> 上次自动重探时间戳（运行期异常标记残留时现场重探，带冷却防止轮询反复加载引擎）
+_RUNTIME_REPROBE_COOLDOWN = 20.0
 _REMOTE_MANIFEST = None
 _REMOTE_FETCH_AT = 0.0
 _REMOTE_ERROR = ''
@@ -301,6 +303,26 @@ def installed_file(pid: str, rel_path: str) -> str:
     return ''
 
 
+def _mark_runtime_ready(pid: str, note: str) -> None:
+    """把已安装包 installed.json 的运行期自检标记写回就绪，并清掉对应状态缓存。"""
+    pdir = _installed_dir(pid)
+    ip = os.path.join(pdir, 'installed.json')
+    im = _read_json_file(ip)
+    if not im:
+        return
+    im['runtimeReady'] = True
+    im['runtimeNote'] = note or im.get('runtimeNote') or ''
+    try:
+        with open(ip + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(im, f, ensure_ascii=False, indent=2)
+        os.replace(ip + '.tmp', ip)
+    except Exception:
+        pass
+    with _LOCK:
+        _STATUS_CACHE.pop(pid, None)
+        _RUNTIME_REPROBE.pop(pid, None)
+
+
 def verify_package(pid: str, force: bool = False, do_hash: bool = True) -> dict:
     """巡检单个依赖当前状态；带 10 秒缓存避免高频轮询重复哈希大文件。"""
     pkgs = catalog()
@@ -393,6 +415,23 @@ def verify_package(pid: str, force: bool = False, do_hash: bool = True) -> dict:
     })
     if st['versionMismatch'] and integrity == 'ok':
         st['statusLabel'] = '已安装（新版本可更新）'
+    # 文件完整但 installed.json 残留 runtimeReady=False（例如旧版运行期缺陷导致的自检失败标记）：
+    # 升级到修复版后无需重下整包，这里现场重探一次，通过即写回自愈；未通过带冷却，避免状态轮询反复加载引擎。
+    if installed and integrity == 'ok' and not st['runtimeReady']:
+        t_now = time.time()
+        with _LOCK:
+            last_try = float(_RUNTIME_REPROBE.get(pid) or 0.0)
+        if t_now - last_try >= _RUNTIME_REPROBE_COOLDOWN:
+            with _LOCK:
+                _RUNTIME_REPROBE[pid] = t_now
+            ok_rt, note_rt = _post_install_runtime_probe(pid)
+            if ok_rt:
+                _mark_runtime_ready(pid, note_rt)
+                st['runtimeReady'] = True
+                st['runtimeNote'] = note_rt
+                st['statusLabel'] = status_label
+            else:
+                st['runtimeNote'] = note_rt
     with _LOCK:
         st['progress'] = _progress_for(pid)
         _STATUS_CACHE[pid] = (now, {k: v for k, v in st.items() if k != 'progress'})
@@ -817,15 +856,7 @@ def require_or_error(ids: list, feature_label: str = '当前功能') -> dict:
         if v.get('installed') and v.get('integrity') == 'ok' and not v.get('runtimeReady', True):
             ok_rt, note_rt = _post_install_runtime_probe(pid)
             if ok_rt:
-                pdir = _installed_dir(pid)
-                im = _read_json_file(os.path.join(pdir, 'installed.json'))
-                im['runtimeReady'] = True
-                im['runtimeNote'] = note_rt
-                with open(os.path.join(pdir, 'installed.json') + '.tmp', 'w', encoding='utf-8') as f:
-                    json.dump(im, f, ensure_ascii=False, indent=2)
-                os.replace(os.path.join(pdir, 'installed.json') + '.tmp', os.path.join(pdir, 'installed.json'))
-                with _LOCK:
-                    _STATUS_CACHE.pop(pid, None)
+                _mark_runtime_ready(pid, note_rt)
                 v['runtimeReady'] = True
                 v['runtimeNote'] = note_rt
         if not v.get('installed') or not v.get('runtimeReady', True):
