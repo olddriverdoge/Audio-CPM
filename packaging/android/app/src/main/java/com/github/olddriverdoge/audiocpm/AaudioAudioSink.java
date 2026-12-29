@@ -43,6 +43,8 @@ public final class AaudioAudioSink implements AudioSink {
     private long nativeHandle;
     private boolean nativeActive;
     private boolean ended;
+    private boolean eosQueued;
+    private long lastReturnedPositionUs = C.TIME_UNSET;
     private boolean released;
     private int preferredDeviceId;
     private float currentVolume = 1.0f;
@@ -188,11 +190,27 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized long getCurrentPositionUs(boolean sourceEnded) {
         if (!nativeActive) return fallback.getCurrentPositionUs(sourceEnded);
-        long pos = nativePositionUs(nativeHandle);
-        if (pos < 0 || startMediaTimeUs == C.TIME_UNSET) return CURRENT_POSITION_NOT_SET;
-        // AAudio 的 framesRead 是“本次 open/seek 后已经播掉的相对帧”，
-        // 必须叠加这一段的起始媒体时间；否则 seek 到 1:30 后进度会从 0 重新走。
-        return startMediaTimeUs + pos;
+        if (nativeHandle == 0 || startMediaTimeUs == C.TIME_UNSET) return CURRENT_POSITION_NOT_SET;
+        // 与 DefaultAudioSink 同一契约：
+        // 1) 位置 = 本段起始媒体时间 + 本段内硬件已消费帧对应的时长（baseFrames 每次换段都会重新锚定）；
+        // 2) 位置绝不能超过已写入 AAudio 的数据对应的媒体时长（避免硬件预读把进度推到未播放区域）；
+        // 3) sourceEnded=true 时对齐到本段已写入音频末尾，让 ExoPlayer 完成 finishedRendering 判停并切下一首。
+        long posRel = nativePositionUs(nativeHandle);
+        if (posRel < 0) posRel = 0;
+        long writtenFrames = nativeWrittenSinceAnchor(nativeHandle);
+        long rate = Math.max(1, sRate);
+        long writtenUs = writtenFrames < 0 ? 0 : (writtenFrames * 1000000L / rate);
+        long segEndUs = startMediaTimeUs + writtenUs;
+        long posUs = startMediaTimeUs + posRel;
+        if (posUs > segEndUs) posUs = segEndUs;
+        if (sourceEnded && eosQueued && ended) {
+            posUs = segEndUs;
+        }
+        if (lastReturnedPositionUs != C.TIME_UNSET && posUs < lastReturnedPositionUs) {
+            posUs = lastReturnedPositionUs;
+        }
+        lastReturnedPositionUs = posUs;
+        return posUs;
     }
 
     @Override
@@ -210,6 +228,8 @@ public final class AaudioAudioSink implements AudioSink {
         sInputChannels = inputFormat == null ? 0 : inputFormat.channelCount;
         sInputEncoding = inputFormat == null ? 0 : inputFormat.pcmEncoding;
         ended = false;
+        eosQueued = false;
+        lastReturnedPositionUs = C.TIME_UNSET;
         released = false;
         if (nativeHandle != 0) {
             nativeClose(nativeHandle);
@@ -335,8 +355,18 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized void handleDiscontinuity() {
         if (nativeActive) {
-            // 不 flush 硬件流，但媒体时间基准要跟着下一个 buffer 的 presentationTimeUs 重新锚定。
+            // ExoPlayer 歌单相邻曲目无缝接续时调的是 handleDiscontinuity 而非 flush！
+            // 必须同时清掉上一段的结束状态（eosQueued / ended）并重置媒体时间锚点，
+            // 否则下一首一开播 isEnded() 就是 true、且位置叠加旧曲目已读帧而瞬间跳穿整个列表。
+            if (eosQueued) {
+                // 上一段已 queueEndOfStream（pipeline.inputEnded=true），不清的话后续输入会被 pipeline 静默吞掉。
+                try { pipeline.flush(); } catch (Throwable ignored) {}
+            }
             startMediaTimeUs = C.TIME_UNSET;
+            lastReturnedPositionUs = C.TIME_UNSET;
+            ended = false;
+            eosQueued = false;
+            // 不 flush 硬件流以保留 gapless 听感；位置基准改在下一次 handleBuffer 锚定时对齐当前硬件帧。
         } else {
             fallback.handleDiscontinuity();
         }
@@ -348,6 +378,8 @@ public final class AaudioAudioSink implements AudioSink {
         if (!nativeActive) return fallback.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount);
         if (startMediaTimeUs == C.TIME_UNSET && presentationTimeUs != C.TIME_UNSET) {
             startMediaTimeUs = Math.max(0, presentationTimeUs);
+            lastReturnedPositionUs = C.TIME_UNSET;
+            try { nativeReanchor(nativeHandle); } catch (Throwable ignored) {}
         }
         try {
             int guard = 0;
@@ -409,18 +441,25 @@ public final class AaudioAudioSink implements AudioSink {
     @Override
     public synchronized void playToEndOfStream() throws WriteException {
         if (!nativeActive) { fallback.playToEndOfStream(); return; }
-        pipeline.queueEndOfStream();
+        if (!eosQueued) {
+            pipeline.queueEndOfStream();
+            eosQueued = true;
+        }
+        // 尽力把管线输出排进 AAudio；若硬件缓冲满导致本轮没排完，剩余部分由 isEnded() 每次轮询继续排空，
+        // 绝不能像旧版那样无条件 ended=true 把还在管线里的尾音截断。
         drainPipeline();
-        ended = true;
     }
 
     @Override
     public synchronized boolean isEnded() {
         if (!nativeActive) return fallback.isEnded();
-        if (ended) {
-            try { drainPipeline(); } catch (Throwable ignored) {}
-        }
-        return ended && !pipeline.getOutput().hasRemaining();
+        if (!eosQueued) return false;
+        try { drainPipeline(); } catch (Throwable ignored) {}
+        if (!pipeline.isEnded()) return false;
+        // pipeline 全部排空后，还要等 AAudio 硬件队列里的剩余帧也真正播完（与 DefaultAudioSink isEnded 一致）。
+        int pending = nativeHandle != 0 ? nativePendingFrames(nativeHandle) : 0;
+        ended = pending <= 0;
+        return ended;
     }
 
     @Override
@@ -505,6 +544,8 @@ public final class AaudioAudioSink implements AudioSink {
             sDevice = sExclusive ? "AAudio exclusive" : "AAudio shared";
             sError = "";
             nativeClose(oldHandle);
+            startMediaTimeUs = C.TIME_UNSET;
+            lastReturnedPositionUs = C.TIME_UNSET;
             Log.i(TAG, "AAudio device switched to " + id + " " + ar + "Hz/" + ac + "ch");
         } catch (Throwable t) {
             sError = String.valueOf(t);
@@ -554,7 +595,9 @@ public final class AaudioAudioSink implements AudioSink {
             try { pipeline.flush(); } catch (Throwable ignored) {}
             // seek/flush 后第一帧会带新的 presentationTimeUs，进度基准重新锚定。
             startMediaTimeUs = C.TIME_UNSET;
+            lastReturnedPositionUs = C.TIME_UNSET;
             ended = false;
+            eosQueued = false;
         } else {
             fallback.flush();
         }
@@ -573,6 +616,8 @@ public final class AaudioAudioSink implements AudioSink {
         try { pipeline.reset(); } catch (Throwable ignored) {}
         pipeline = newPipeline();
         ended = false;
+        eosQueued = false;
+        lastReturnedPositionUs = C.TIME_UNSET;
         fallback.reset();
     }
 
@@ -597,6 +642,8 @@ public final class AaudioAudioSink implements AudioSink {
     private static native void nativeClose(long handle);
     private static native int nativeWrite(long handle, ByteBuffer buffer, int bytes);
     private static native long nativePositionUs(long handle);
+    private static native void nativeReanchor(long handle);
+    private static native long nativeWrittenSinceAnchor(long handle);
     private static native void nativeSetVolume(long handle, float volume);
     private static native int nativeGetSampleRate(long handle);
     private static native int nativeGetChannels(long handle);

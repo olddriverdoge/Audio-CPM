@@ -350,13 +350,13 @@ function createBrowseView(cfg) {
       if (act === 'play') {
         e.preventDefault();
         e.stopPropagation();
-        PlayMgr.play(path);
+        PlayMgr.play(path, 0, {contextPaths: visibleFiles().map(f => f.path)});
         return;
       }
       if (act === 'modal') {
         // 整理页：点磁贴=播放/按位置跳转；处理页：正在播放的再点=暂停
         if (cfg.clickPlays) { if (cfg.onRowClick) cfg.onRowClick(path, e, actEl); return; }
-        if (path && Player.current === path) { PlayMgr.play(path); return; }
+        if (path && Player.current === path) { PlayMgr.play(path, 0, {contextPaths: visibleFiles().map(f => f.path)}); return; }
         const img = actEl.querySelector('img');
         if (img && img.style.display !== 'none' && img.getAttribute('src')) {
           Utils.openModal(img.src);
@@ -368,7 +368,7 @@ function createBrowseView(cfg) {
     if (anyFile && cfg.onRowClick) { cfg.onRowClick(anyFile.dataset.path, e, anyFile); return; }
     const curTile = t.closest('.tile[data-path]');
     if (curTile && curTile.dataset.path && curTile.dataset.path === Player.current) {
-      PlayMgr.play(curTile.dataset.path);  // 网格：点磁贴空白也算再次点击
+      PlayMgr.play(curTile.dataset.path, 0, {contextPaths: visibleFiles().map(f => f.path)});  // 网格：点磁贴空白也算再次点击
       return;
     }
     const dirEl = t.closest('[data-dir-path]');

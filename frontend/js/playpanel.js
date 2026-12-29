@@ -660,7 +660,7 @@ function createPlayPanel() {
     if (!Player.current) {
       const list = (typeof App !== 'undefined' && App.playbackQueueList) ? App.playbackQueueList() : [];
       if (!list.length) { Utils.toast(tr('播放列表暂无音频'), 'warn'); return; }
-      PlayMgr.play(list[0].path, 0, {quiet: true});
+      PlayMgr.play(list[0].path, 0, {quiet: true, contextPaths: list});
       return;
     }
     Player.toggle();

@@ -2290,11 +2290,68 @@ class ApiRegression:
 
         self.check("cache policy configurable from space management", cache_policy_configurable)
 
+    def test_deps_center(self):
+        """覆盖真实 HTTP /api/deps/install 与 install_missing（0.10.0 曾因只测 install_sync 漏掉队列自锁）。"""
+        def _wait_dep(pid: str, timeout: float = 30.0):
+            deadline = time.time() + timeout
+            last = {}
+            while time.time() < deadline:
+                st = self.jget("/api/deps/status")
+                item = (st.get("byId") or {}).get(pid) or {}
+                prog = item.get("progress") or {}
+                last = {"installed": item.get("installed"), "phase": prog.get("phase"),
+                        "running": prog.get("running"), "message": prog.get("message"), "error": prog.get("error")}
+                if not prog.get("running") and prog.get("phase") in ("done", "error", "idle"):
+                    return last
+                time.sleep(0.1)
+            raise AssertionError(f"deps {pid} did not settle within {timeout}s: {last}")
+
+        def deps_async_install():
+            r = self.jpost("/api/deps/refresh_manifest", {})
+            self.require(r.get("manifestOk") is True, f"refresh deps manifest failed: {r}")
+            st0 = self.jget("/api/deps/status")
+            self.require("ac2_test_dep_a" in (st0.get("byId") or {}), "test dep A missing from remote catalog")
+            start = self.jpost("/api/deps/install", {"id": "ac2_test_dep_a"})
+            self.require(start.get("ok") is True, f"/api/deps/install rejected: {start}")
+            fin = _wait_dep("ac2_test_dep_a")
+            self.require(fin["phase"] == "done" and fin["installed"] is True and fin["running"] is False,
+                         f"async install did not complete (queue deadlock regression?): {fin}")
+            # 幂等保护：内置 exoplayer 不可下载且立即返回明确错误，不产生 running 残留
+            bi = self.jpost("/api/deps/install", {"id": "exoplayer"})
+            self.require(bi.get("ok") is False and "内置" in str(bi.get("error") or ""), f"builtin install should refuse cleanly: {bi}")
+            return f"/api/deps/install reached done (progress seen), builtin guard={bi.get('error')}"
+
+        def deps_failover_on_bad_sha():
+            start = self.jpost("/api/deps/install", {"id": "ac2_test_dep_bad"})
+            self.require(start.get("ok") is True, f"failover install start failed: {start}")
+            fin = _wait_dep("ac2_test_dep_bad")
+            self.require(fin["phase"] == "done" and fin["installed"] is True and fin["running"] is False,
+                         f"did not fail over from tampered primary to mirror: {fin}")
+            return "primary SHA mismatch auto-switched to mirror and installed cleanly"
+
+        def deps_install_missing_http():
+            un = self.jpost("/api/deps/uninstall", {"id": "ac2_test_dep_b"})
+            self.require(un.get("ok") is True, f"uninstall test dep B failed: {un}")
+            r = self.jpost("/api/deps/install_missing", {})
+            self.require(r.get("ok") is True and "ac2_test_dep_b" in (r.get("queued") or []),
+                         f"install_missing did not queue missing test dep B: {r.get('queued')}")
+            fin = _wait_dep("ac2_test_dep_b")
+            self.require(fin["phase"] == "done" and fin["installed"] is True and fin["running"] is False,
+                         f"install_missing left queued item undownloaded: {fin}")
+            for pid in ("ac2_test_dep_a", "ac2_test_dep_b", "ac2_test_dep_bad"):
+                self.jpost("/api/deps/uninstall", {"id": pid})
+            return f"install_missing queued={r.get('queued')} and completed to installed=True"
+
+        self.check("deps center async /api/deps/install completes without queue deadlock", deps_async_install)
+        self.check("deps center auto-switches to mirror on SHA-256 mismatch", deps_failover_on_bad_sha)
+        self.check("deps center /api/deps/install_missing downloads queued packages", deps_install_missing_http)
+
     def run(self):
         self.test_static_and_capabilities()
         self.test_browse_and_metadata()
         self.test_library()
         self.test_preference()
+        self.test_deps_center()
         self.test_space_management()
         self.test_media()
         self.test_filesystem()

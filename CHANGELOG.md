@@ -1,5 +1,36 @@
 # 更新日志
 
+## 0.10.1（versionCode 213）
+
+- 本版针对 0.10.0 真机实测反馈的三个核心体验问题做根因级修复：**宫格布局优先上下分屏、依赖中心下载卡排队与 GitHub 直连失败自动切中转、真机原生播放播到结尾不自动连播下一首**。
+
+- **1. 宫格（`grid`）竖屏优先上下分屏，不再把 2 个窗口挤成左右两窄列（`frontend/js/wintiles.js`）**：
+  - 原 `computeLayout` 的 `grid` 分支在 `n>=2` 时硬编码 `cols=2`，导致竖屏开 2 个窗口排成左右各半宽的一条窄列。
+  - 改为：竖屏 `1` 个满铺（播放管理取方形）、`2` 个上下两栏全宽（优先上下分屏，与自适应一致）、`3` 个上中下三层全宽、`4` 个经典 `2×2` 四宫格、`5` 个及以上 `2` 列多行宫格；横屏 `2–4` 个左右并排、更多 `4` 列多行。
+  - 布局说明文案与 toast 同步改为「宫格（竖屏 2–3 个优先上下分屏，4 个起方格；横屏并排）」，不再写名不副实的「两列四宫格网格」。
+
+- **2. 依赖中心下载卡在「排队准备下载…」自杀式根因拔除 + GitHub 直连失败自动中转（`backend/deps.py`、`deps_api.py`、`frontend/js/deps.js`）**：
+  - **卡排队真凶（与下载地址无关）**：原 `start_install(pid)` 先把 `_STATE[pid]['running']=True, phase='queued'` 再启动后台线程调 `install_sync(pid)`，而 `install_sync` 第一行判断 `if cur.get('running'): return {'ok': True, 'alreadyRunning': True, ...}`——后台线程一进来就撞见自己刚写的 `running=True`，把自己误判成「别的任务正在下载」直接返回！从不发任何 HTTP 请求，也永不复位 `running=False`；`start_install_missing()` 同理整队自杀。API 返回 `ok:True` 弹出「开始下载」toast，前端按钮全部 `disabled`，只能杀进程重启后端才能清掉。
+  - **修复架构**：引入 `_INFLIGHT` 集合作为「正在执行安装」的唯一并发互斥真源，`_STATE['running']` 仅作 UI 进度展示，绝不当互斥锁。`start_install`/`start_install_missing` 先原子认领 `_INFLIGHT` 再调 `install_sync(pid, _claimed=True)`；外部同步直调 `install_sync(pid)`（含 `/api/deps/install_sync`）自行认领 `_INFLIGHT`。所有正常/异常/早退路径在 `finally` 块**内部**第一行调 `_finish_inflight(pid)` 释放认领并强制复位 `running=False`；`status()` 对 `running=True` 但不在 `_INFLIGHT` 的残留状态自动标记中断可重试（自愈旧状态）。下载中禁止误点卸载。「一键补齐」的缺失判定与前端卡片完全对齐（含运行自检未就绪/完整性异常包）。
+  - **GitHub 直连优先 + 自动中转**：`manifest.json` 拉取与依赖 zip 下载都先生成有序候选线路——默认第 1 条 `GitHub 直连`，第 2/3 条自动追加实测可用的公共中转前缀 `https://gh-proxy.com/`、`https://ghproxy.net/`（可用环境变量 `AC2_DEPS_RELAYS` 自定义或设 `off` 关闭；非 `github.com` 的自定义地址只走原地址；包内可选 `mirrors` 列表亦支持）。
+  - **换线触发条件与防低速滴漏**：连接超时收紧至 7s、读空闲超时 18s，并内置 20 秒窗口最低 80KB 的低速看门狗；遇到连接失败、HTTP 错误（如 502/403）、返回大小与官方不符、SHA-256 校验不符或低速超时，自动删除 `.part` 残片并切换下一条线路重试（中转返回 HTML 假包或篡改字节会被 SHA-256 严格拦截并换下一线路，绝不安装）。
+  - **用户可见的线路与进度**：卡片徽章区分「排队准备中…」「下载中 N%」「校验安装中…」，进度条文字实时显示当前线路（如 `GitHub 直连：4.2 / 14.9 MB（3.1 MB/s）` 或 `直连不通，已切换中转 gh-proxy.com…`）和下载速度；全部线路失败才给出按线路列明的汇总失败原因并恢复按钮可点。「刷新远端清单」toast 和顶部说明同步显示清单来源（GitHub 直连或具体中转域名）。
+
+- **3. 真机播放到结尾不自动下一首：打通原生 ExoPlayer + 自研 AAudio Sink 真实通道（`AaudioAudioSink.java`、`aaudio_sink.cpp`）+ 前端队列/状态机加固**：
+  - 说明：0.10.0 的连播验证主要跑在 Linux 网页 `<audio>` 通道，而真机默认走原生 ExoPlayer + 自研 `AaudioAudioSink`（AAudio C++ 直通）通道，审计 Media3 1.5.1 官方源码后确认自研 Sink 违反了 3 个关键契约：
+    1. **`handleDiscontinuity()`（歌单相邻曲目无缝起播时 ExoPlayer 调它而非 `flush()`）状态不重置**：上一首 `playToEndOfStream()` 置了 `ended=true` 且位置锚点没重置，第 2 首一开播 `isEnded()` 就是 `true`、`positionUs` 带着第 1 首播放帧数直接越过第 2 首自身 `durationUs`，ExoPlayer 直接跳过或状态机卡死。现 `handleDiscontinuity` 在需要时安全 `pipeline.flush()`（清 pipeline `inputEnded` 防后续 PCM 被静默吞掉）、重置 `eosQueued/ended/lastReturnedPositionUs`、把位置锚点推迟到新段首个 buffer 的 `presentationTimeUs` 并调 `nativeReanchor` 对齐硬件已写帧基准（保留硬件流以支持 gapless）。
+    2. **曲末假排空**：原 `playToEndOfStream()` 排不干净就把 `ended` 置 true，`isEnded()` 只看 Java 缓冲不看 AAudio 硬件未播帧，导致尾音截断/提前误报结束。现 `isEnded()` 必须 `eosQueued && pipeline.isEnded() && nativePendingFrames(handle) <= 0` 才为 true；`getCurrentPositionUs` 按 `writtenSinceAnchor` 上限钳制并单调递增，sourceEnded 时才对齐段末位置。
+    3. **C++ 暂停态丢数据与误报空缓冲**：`nativeWrite` 原在 `paused` 时 `return bytes` 丢弃预缓冲 PCM 却谎报已消费；`nativePendingFrames` 在暂停时直接返回 0。现暂停态写入 AAudio 缓冲但不 `requestStart`（保留预缓冲不吞音），`nativePendingFrames` 如实返回硬件缓冲余量（修复暂停恢复卡顿与位置漂移）。
+  - **前端连播断链次级根因同步拔除**：
+    - `rememberSessionQueue` 在 `contextPaths` 缺失/不含当前曲时原会保留**不含当前曲**的旧会话队列导致 `hifiQueue` 找不到当前曲下标退回单曲播放；现只接受包含当前曲的队列或当前浏览列表，绝不保留与当前曲无关的旧队列。文件行点击、浏览列表播放按钮/磁贴/模态、播放面板起播全部显式传 `contextPaths`。
+    - `player.js` 原生 `STATE_ENDED`（`playbackState===4`）兜底统一交给 `App.autoplayNext()`（内部按 `order/all/one/shuffle` 语义推进，不再硬限定 `order`），按曲目去重并在确认未播放/未手动暂停后触发；`autoplayNext` 增加 `Player.queueList()` 原生队列步进兜底（应对 WebView 后台重建 `sessionQueuePaths` 丢失场景）；`adoptNative` 补 `refreshRemoteQueue()`；`pauseWebSilently` 保护窗由 450ms 放宽到 1500ms 防慢机误标用户暂停。
+
+- **回归用例补盲（防止此类问题再次漏网）**：
+  - `packaging/tests/cloud/run_cloud_suite.py` + `api_regression.py`：原测试只查 `/api/deps/status`、脚本只直调 `install_sync`，从没测过 UI 真正调用的 `/api/deps/install` 与 `/api/deps/install_missing`——这正是 0.10.0 自锁能全绿发布的漏洞。现新增本地测试依赖源与 **3 个真实 HTTP 级回归**（异步 `/api/deps/install` 不卡队列直至 `done` 且内置包拒绝下载、SHA-256 损坏自动换备用线路安装成功、`/api/deps/install_missing` 入队后真实下载完成）。
+  - `ui_regression.py` 新增 `grid` 宫格竖屏排布断言（2/3 窗全宽纵向分层、4 窗 2×2 且不压安全区）。
+  - 原生 `AaudioAudioSink` 通过「真实未改动的 Java 源码 + 真实 C++ `aaudio_sink.cpp` 编译成 JVM 类与 `.so` + 模拟 AAudio 硬件 DAC 时钟」做红绿对照仿真：0.10.0 原版复现尾音截断与第 2 首开场即结束且位置串上一首，修复版 6 种场景（首发、`handleDiscontinuity` 无缝连切、`flush` 切歌、暂停恢复、非零起始 PTS 偏移）曲末位置误差 **0 微秒**且硬件无残留未播帧。
+  - 云端官方全量回归 API **87/87**、UI **96/96** 全部 PASS（另含真手指触屏宫格多窗/依赖按钮点击截图目检与网页 `<audio>` 顺序连播 4 首及列表循环回绕发声走表验证）。真机喇叭听感、独占 USB DAC 与通知栏连播建议用户在真机上做最终复核。
+
 ## 0.10.0（versionCode 212）
 
 - 回归：官方全量回归 API **84/84**、UI **95/95** 全部 PASS（`console_errors=0`、`page_errors=0`，耗时 509.9s），另附 9/9 真实触屏 + 真实 WAV 音频自然连播端到端冒烟通过。

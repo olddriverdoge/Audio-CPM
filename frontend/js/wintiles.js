@@ -50,7 +50,7 @@ const WinTiles = (() => {
   const MODE_DESC = {
     auto: '自适应（按打开数量自动满铺/分层/宫格）',
     rows: '上下分层（竖屏等高分行、横屏左右分栏）',
-    grid: '宫格（两列四宫格网格）',
+    grid: '宫格（竖屏 2–3 个优先上下分屏，4 个起方格；横屏并排）',
     free: '自由浮窗（自由拖动、叠放、点选置顶）'
   };
 
@@ -223,8 +223,16 @@ const WinTiles = (() => {
                                      : {x: s.left, y: s.top, w: s.w, h: s.h};
         return [Object.assign({mod: mods[0]}, r)];
       }
-      const rows = Math.ceil(n / 2);
-      return gridCells(mods, s, 2, rows, portrait);
+      if (!portrait) {
+        // 横屏宽扁：2–4 个左右并排一栏，5 个以上 4 列多行
+        const cols = Math.min(4, n);
+        return gridCells(mods, s, cols, Math.ceil(n / cols), false);
+      }
+      // 竖屏优先上下分屏（与自适应一致）：2 个上下两栏、3 个上中下三层全宽，避免 2 个窗左右挤成窄条
+      if (n === 2) return gridCells(mods, s, 1, 2, true);      // 上下两栏（play 保持方形）
+      if (n === 3) return gridCells(mods, s, 1, 3, false);     // 上中下三层全宽
+      if (n === 4) return gridCells(mods, s, 2, 2, true);      // 4 个为经典四宫格 2×2
+      return gridCells(mods, s, 2, Math.ceil(n / 2), false);   // 5 个起 2 列宫格网格
     }
     // auto 自适应
     if (n === 1) {

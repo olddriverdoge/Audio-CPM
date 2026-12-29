@@ -557,7 +557,7 @@ const App = (() => {
     const rect = box ? box.getBoundingClientRect() : null;
     const ratio = rect && rect.width > 0 ? Math.max(0, Math.min(0.999, (e.clientX - rect.left) / rect.width)) : 0;
     if (path === Player.current) { Player.seekRatio(ratio); return; }
-    PlayMgr.play(path, ratio);
+    PlayMgr.play(path, ratio, {contextPaths: playbackList().map(f => f.path)});
   }
 
   function refreshColumns() { if (bv) bv.render(); }
@@ -650,14 +650,19 @@ const App = (() => {
   }
   function rememberSessionQueue(path, contextPaths) {
     if (Array.isArray(contextPaths) && contextPaths.length) {
-      setSessionQueue(contextPaths);
-      return sessionQueuePaths.slice();
+      const clean = cleanQueuePaths(contextPaths);
+      if (clean.some(p => sameTrackP(p, path))) {
+        setSessionQueue(clean);
+        return sessionQueuePaths.slice();
+      }
     }
     const bl = playbackList().map(f => f.path);
     if (path && bl.some(p => sameTrackP(p, path))) {
       setSessionQueue(bl);
-    } else if (!sessionQueuePaths.length && path && path.indexOf('dav:') !== 0) {
-      sessionQueuePaths = [String(path)];
+    } else if (!path || !sessionQueuePaths.some(p => sameTrackP(p, path))) {
+      // 关键：如果新点的这首既不在浏览目录列表里、也不在旧会话队列里，
+      // 绝不能保留“不含当前曲”的旧队列（否则 hifiQueue 找不到当前曲返回 null，原生退化成单曲队列！）。
+      sessionQueuePaths = path && path.indexOf('dav:') !== 0 ? [String(path)] : [];
     }
     return sessionQueuePaths.slice();
   }
@@ -903,6 +908,21 @@ const App = (() => {
       if (sameTrackP(next, cur) && Player.replay) { Player.replay(); return true; }
       PlayMgr.play(next, 0, {quiet: true, contextPaths: list});
       return true;
+    }
+    // 原生队列兜底：当 WebView 在后台被系统回收重建、sessionQueuePaths 丢失，或列表刚刷新导致 JS 上下文
+    // 找不到当前曲时，直接按原生 ExoPlayer 当前真实播放列表（remoteQueue）步进下一首，绝不无声停在末尾。
+    if (cur) {
+      try {
+        const nq = (Player.queueList ? Player.queueList() : []).filter(Boolean);
+        const ni = nq.findIndex(p => sameTrackP(p, cur));
+        if (ni >= 0 && nq.length > 1) {
+          const nn = nq[ni + 1] || ((m === 'all') ? nq[0] : null);
+          if (nn && !(sameTrackP(nn, cur) && nq.length === 1)) {
+            PlayMgr.play(nn, 0, {quiet: true, contextPaths: nq});
+            return true;
+          }
+        }
+      } catch (_) {}
     }
     // 顺序模式播到当前队列末尾：仅当当前曲属于正在浏览的文件夹时，延续“进入下一个兄弟目录”的习惯；
     // 从曲库/喜好分析/歌单起的队列播完即停，不乱跳进无关浏览目录。

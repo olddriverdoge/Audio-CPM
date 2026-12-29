@@ -23,6 +23,7 @@ struct Sink {
     int format = 0;
     int bytesPerFrame = 2;
     std::atomic<int64_t> baseFrames{0};
+    std::atomic<int64_t> anchorWritten{0};
     std::atomic<bool> playing{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> closed{false};
@@ -138,6 +139,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeOpen(
     sink->format = actualFmt;
     sink->bytesPerFrame = bytesForFormat(actualFmt) * actualCh;
     sink->baseFrames.store(0);
+    sink->anchorWritten.store(0);
     sink->playing.store(false);
     sink->paused.store(false);
     sink->closed.store(false);
@@ -234,14 +236,35 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeFlush(JNIEnv *, jcl
     }
     // flush 完成即把基准锚定到当前 framesRead，新起播后位置从 0 相对增长。
     s->baseFrames.store(AAudioStream_getFramesRead(s->stream));
+    s->anchorWritten.store(AAudioStream_getFramesWritten(s->stream));
     s->playing.store(false);
     s->paused.store(true);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeReanchor(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    if (!s || s->closed.load()) return;
+    // 换段锚点（首帧 buffer 到达或 handleDiscontinuity 后重新起段）必须同时重置读/写两个基准，
+    // 否则下一首歌的位置会把上一首歌累计的帧数一起算进去，直接越过曲目末尾。
+    s->baseFrames.store(AAudioStream_getFramesRead(s->stream));
+    s->anchorWritten.store(AAudioStream_getFramesWritten(s->stream));
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrittenSinceAnchor(JNIEnv *, jclass, jlong handle) {
+    Sink *s = sinkOf(handle);
+    if (!s || s->closed.load()) return -1;
+    int64_t written = AAudioStream_getFramesWritten(s->stream);
+    int64_t base = s->anchorWritten.load();
+    int64_t rel = written - base;
+    return rel < 0 ? 0 : rel;
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativePendingFrames(JNIEnv *, jclass, jlong handle) {
     Sink *s = sinkOf(handle);
-    if (!s || s->closed.load() || s->paused.load()) return 0;
+    if (!s || s->closed.load()) return 0;
     int64_t written = AAudioStream_getFramesWritten(s->stream);
     int64_t read = AAudioStream_getFramesRead(s->stream);
     int64_t pending = written - read;
@@ -284,11 +307,9 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
 
     int frames = bytes / s->bytesPerFrame;
     if (frames <= 0) return 0;
-    // 暂停期间 ExoPlayer 仍可能补一帧 preroll：直接消费丢弃，绝不阻塞、绝不 start，
-    // 让 Java 端 handleBuffer 能在毫秒级释放 AudioSink 锁，pause 立即生效。
-    if (s->paused.load()) return bytes;
-    // 注意：预缓冲（play() 之前的 preroll）照常写入 AAudio 缓冲但绝不在这里 requestStart，
-    // 由随后的 nativeStart（AudioSink.play()）统一拉起硬件流。
+    // 暂停态（play() 之前的 preroll）照常把 PCM 写入 AAudio 缓冲但绝不在这里 requestStart；
+    // 下面循环只用 10ms 超时非阻塞写、写满即返回部分字节数，不会长时间占锁。
+    // 旧实现在这里直接 return bytes 谎报消费却丢弃 PCM，导致起播/恢复时吞掉开头一段音频并造成位置漂移。
     int64_t total = 0;
 
     if (std::fabs(s->volume - 1.0f) > 0.001f) {
@@ -362,7 +383,7 @@ Java_com_github_olddriverdoge_audiocpm_AaudioAudioSink_nativeWrite(
     // 绝不再占着 AudioSink 锁阻塞数秒，从而保证 pause/flush 随时能抢进锁。
     const int maxChunkFrames = std::max(64, s->sampleRate / 50); // 20ms
     while (total < frames) {
-        if (s->paused.load() || s->closed.load()) break;
+        if (s->closed.load()) break;
         int want = (int)std::min<int64_t>(maxChunkFrames, frames - total);
         int64_t n = AAudioStream_write(s->stream, src + total * s->bytesPerFrame, want, 10000000LL);
         if (n < 0) {

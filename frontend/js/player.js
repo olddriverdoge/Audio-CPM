@@ -61,8 +61,9 @@ const Player = (() => {
   }
 
   function pauseWebSilently() {
-    // audio 'pause' 事件是异步派发的，用时间窗忽略本次代码触发的 pause 事件
-    webPauseGuardUntil = Date.now() + 450;
+    // audio 'pause' 事件是异步派发的，用时间窗忽略本次代码触发的 pause 事件；
+    // 慢手机/切歌 await 后端 stop 时事件派发可能超过 450ms，放宽到 1500ms 防误判为用户主动暂停。
+    webPauseGuardUntil = Date.now() + 1500;
     try { audio.pause(); } catch (_) {}
   }
 
@@ -174,6 +175,7 @@ const Player = (() => {
     try { syncBar(); } catch (_) {}
     // 原生队列切歌同步只刷新界面信息（含自动切歌、通知栏切歌），一律 quiet，禁止弹出播放管理窗口抢占当前 focusMod。
     try { if (typeof App !== 'undefined' && App.onPlayed) App.onPlayed(p, {quiet: true}); } catch (_) {}
+    refreshRemoteQueue();
   }
 
   async function refreshRemoteQueue() {
@@ -283,15 +285,16 @@ const Player = (() => {
           hifiPlaying = !!s.playing;
           hifiWantPlay = (typeof s.playWhenReady === 'boolean') ? s.playWhenReady : hifiPlaying;
         }
-        // ExoPlayer STATE_ENDED=4：只有原生队列真正播到最后一首停止时才会进入（REPEAT_ALL/ONE 原生自行处理不进 ENDED）。
-        // 此时再交给 App.autoplayNext 处理跨兄弟目录续播（仅限浏览上下文）或正常收尾。
+        // ExoPlayer STATE_ENDED=4：原生队列真正播完进入 ENDED。
+        // 不限定 playMode==='order'：App.autoplayNext 内部自己会区分顺序/列表循环/随机/单曲循环，
+        // 统一委托它能保证即使原生队列因单首回退等原因只给了一首，也能继续推进到下一首而不是卡死不动。
         const ended = Number(s.playbackState) === 4;
         if (ended && s.path) {
           const ref = 'local:' + s.path;
+          if (s.path && pathKey(ref) !== pathKey(cur)) adoptNative(ref);
           if (hifiEndedPath !== ref) {
             hifiEndedPath = ref;
-            if (typeof App !== 'undefined' && App.playMode && App.playMode() === 'order'
-                && !userPaused) {
+            if (typeof App !== 'undefined' && App.autoplayNext && !userPaused) {
               setTimeout(() => {
                 try { if (!userPaused && !hifiPlaying) App.autoplayNext(); } catch (_) {}
               }, 120);

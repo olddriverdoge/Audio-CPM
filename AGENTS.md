@@ -40,6 +40,8 @@
    - 播放顺序模式（`ac2_play_mode`：`order/all/one/shuffle`，出厂默认 `order`）与音频输出通道（`ac3_audio_out_mode`：`web/system`）**严格分键**，严禁共用同一 localStorage 键互相覆盖；`contextPaths` 传入 `contextPaths` 一律为路径字符串数组（文件对象先 `.map(f => f.path)`）。
    - 传给原生 Java `play`/`setQueue` 的路径必须是真实文件系统路径而非 `local:` 存储 URI：`native_bridge.py` 与 `AudioCpmBridge.localFsPath` 双层剥除 `local:` 前缀，任何新增原生播放桥调用都必须复用 `_local_fs_path`。
    - 测试短音频（fixture `Track One.flac` 2s）会自然播完并触发真实连播：凡是断言「手动评价固定曲目」的用例，必须先 `Player.pause()` 固定 `Player.current`，严禁假设 `Player.current` 停留在前一个测试的曲目。
+   - **依赖安装并发与中转铁律（0.10.1）**：`_INFLIGHT` 集合是下载安装并发互斥的唯一真源，`_STATE[pid]['running']` 仅作 UI 展示，**严禁**再在 `install_sync` 开头用 `_STATE['running']` 做互斥判断（0.10.0 曾因此把后台线程自己刚写的 `queued/running=True` 当成已有任务直接 return，永久卡「排队准备下载…」）。后台入口必须 `start_install` 先 `_claim_install(pid)` 再 `install_sync(pid, _claimed=True)`，释放必须放在 `try/finally` 的 **`finally` 块内部**（不能放在 `finally` 块外面，否则 `try` 内的 `return` 会让它永远执行不到）。下载默认 GitHub 直连优先、失败/超时/低速/SHA 不符自动切中转（`_DEFAULT_RELAY_PREFIXES`，`AC2_DEPS_RELAYS` 可覆盖），SHA-256 与大小强校验不可绕过；修改依赖下载后必须跑真实 HTTP `/api/deps/install` 与 `/api/deps/install_missing` 回归（`api_regression.py` 已内置本地依赖源，严禁只直调 `install_sync` 充数）。
+   - **原生 AAudio Sink 连播契约（0.10.1）**：歌单相邻曲目无缝起播时 ExoPlayer 调 `handleDiscontinuity()` 而非 `flush()`，其中必须重置 `eosQueued/ended/lastReturnedPositionUs`、按需 flush Java pipeline 并在下一首个 buffer 时 `nativeReanchor` 对齐硬件写帧基准，否则第 2 首开场即 `isEnded=true` 位置串上一首；`isEnded()` 必须同时满足 Java pipeline 排干与 `nativePendingFrames==0`；C++ `nativeWrite` 在暂停态不得丢弃字节。宫格 `grid` 在竖屏必须 2–3 个优先上下分层、4 个 2×2（`docs/UI-DESIGN.md` 第 2 节）。
 
 ## 3. 改动定位与编辑纪律
 

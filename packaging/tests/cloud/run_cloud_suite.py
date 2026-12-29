@@ -73,8 +73,82 @@ def start_update_feed():
         }],
     }
 
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+
+    # 依赖中心真实 HTTP 下载/中转/一键补齐测试物料（本地小 zip，不访问公网 GitHub）
+    import hashlib
+    import io
+    import zipfile
+
+    def _mk_pkg_zip(pid: str):
+        data = (f"payload-for-{pid}\n").encode("utf-8")
+        meta = json.dumps({
+            "id": pid, "version": "1.0.0",
+            "files": [{"path": "data.txt", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}],
+        }).encode("utf-8")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("pkg.json", meta)
+            zf.writestr("data.txt", data)
+            zf.writestr("pad.bin", b"x" * (96 * 1024))
+        zb = buf.getvalue()
+        return zb, hashlib.sha256(zb).hexdigest()
+
+    za, sha_a = _mk_pkg_zip("ac2_test_dep_a")
+    zb, sha_b = _mk_pkg_zip("ac2_test_dep_b")
+    zbad, sha_bad = _mk_pkg_zip("ac2_test_dep_bad")
+    zbad_tampered = bytes([zbad[0] ^ 0xFF]) + zbad[1:]
+
+    deps_manifest = {
+        "version": 1,
+        "assetBase": base + "/deps-test/",
+        "packages": {
+            "ac2_test_dep_a": {
+                "name": "回归测试依赖A", "version": "1.0.0", "url": base + "/deps-test/dep_a.zip",
+                "size": len(za), "sha256": sha_a, "files": [{"path": "data.txt"}], "category": "codec",
+            },
+            "ac2_test_dep_b": {
+                "name": "回归测试依赖B", "version": "1.0.0", "url": base + "/deps-test/dep_b.zip",
+                "size": len(zb), "sha256": sha_b, "files": [{"path": "data.txt"}], "category": "codec",
+            },
+            "ac2_test_dep_bad": {
+                "name": "回归测试换线包", "version": "1.0.0", "url": base + "/deps-test/dep_bad_tampered.zip",
+                "mirrors": [base + "/deps-test/dep_bad_good.zip"],
+                "size": len(zbad), "sha256": sha_bad, "files": [{"path": "data.txt"}], "category": "codec",
+            },
+        },
+    }
+    zip_routes = {
+        "/deps-test/dep_a.zip": za,
+        "/deps-test/dep_b.zip": zb,
+        "/deps-test/dep_bad_tampered.zip": zbad_tampered,
+        "/deps-test/dep_bad_good.zip": zbad,
+    }
+    manifest_body = json.dumps(deps_manifest, ensure_ascii=False).encode("utf-8")
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/deps-test/manifest.json"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(manifest_body)))
+                self.end_headers()
+                self.wfile.write(manifest_body)
+                return
+            path_only = self.path.split("?", 1)[0]
+            if path_only in zip_routes:
+                zb_body = zip_routes[path_only]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(zb_body)))
+                self.end_headers()
+                self.wfile.write(zb_body)
+                return
+            if self.path.startswith("/deps-test/"):
+                self.send_response(404)
+                self.end_headers()
+                return
             data = release if self.path.startswith("/release.json") else test
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
@@ -86,11 +160,10 @@ def start_update_feed():
         def log_message(self, *args):
             pass
 
-    port = free_port()
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
-    return srv, f"http://127.0.0.1:{port}"
+    return srv, base
 
 
 def wait_backend(base: str, proc: subprocess.Popen, timeout: float = 30.0):
@@ -176,6 +249,8 @@ def main() -> int:
         "AC2_UPDATE_RELEASE_FEED": feed_base + "/release.json",
         "AC2_UPDATE_TEST_FEED": feed_base + "/test.json",
         "AC2_UPDATE_CACHE_TTL": "600",
+        # 依赖中心测试清单指向本地 feed，覆盖真实 HTTP /api/deps/install 与 install_missing 而不依赖公网。
+        "AC2_DEPS_MANIFEST_URL": feed_base + "/deps-test/manifest.json",
     })
     log_handle = open(server_log, "w", encoding="utf-8")
     try:

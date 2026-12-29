@@ -62,7 +62,12 @@ const DepsCenter = (() => {
 
   function cardBadge(it) {
     const p = it.progress || {};
-    if (p.running) return '<span class="deps-badge warn">下载/安装中 ' + Number(p.percent || 0) + '%</span>';
+    if (p.running) {
+      const ph = p.phase;
+      if (ph === 'queued') return '<span class="deps-badge warn">排队准备中…</span>';
+      if (ph === 'download') return '<span class="deps-badge warn">下载中 ' + Number(p.percent || 0) + '%</span>';
+      return '<span class="deps-badge warn">校验安装中…</span>';
+    }
     if (it.builtin) return '<span class="deps-badge builtin">内置核心</span>';
     if (it.installed && it.integrity === 'ok' && it.runtimeReady !== false) {
       return it.versionMismatch
@@ -96,7 +101,8 @@ const DepsCenter = (() => {
       '<div class="deps-summary">音乐 AI 引擎：' + (yamOk ? '<span style="color:#4ade80">已就绪</span>' : '<span style="color:#f87171">未就绪</span>') +
       '　·　FFmpeg：' + (ffm && (ffm.installed || (ffm.progress || {}).phase === 'done') ? '<span style="color:#4ade80">已安装</span>' : '<span style="color:#fbbf24">未下载</span>') + '</div>' +
       '<div style="font-size:11.5px;color:#94a3b8">已安装外置包占用 ' + fmtMB(totalBytes) + ' MB · 安装包保持轻量，不预装这些大包</div>' +
-      '<div class="deps-bucket-line">存储桶：GitHub Releases · 标签 deps-latest · 强制 SHA-256 校验</div>' +
+      '<div class="deps-bucket-line">存储桶：GitHub Releases · 标签 deps-latest · 优先 GitHub 直连，不通自动切中转 · 强制 SHA-256 校验' +
+      (st.remoteFetched && st.remoteSource ? ('<br>远端清单来源：' + esc(st.remoteSource)) : '') + '</div>' +
       '<div class="deps-toolbar">' +
       '<button type="button" class="deps-btn primary" data-deps-top="install_missing"' + ((!miss.length || anyRunning) ? ' disabled' : '') + '>一键补齐缺失' + (miss.length ? '（' + miss.length + '）' : '') + '</button>' +
       '<button type="button" class="deps-btn" data-deps-top="refresh_manifest"' + (anyRunning ? ' disabled' : '') + '>刷新远端清单</button>' +
@@ -117,7 +123,8 @@ const DepsCenter = (() => {
       if (it.builtin) {
         acts = '<span class="deps-sub" style="color:#7dd3fc">随 APK 内置提供 · 无需下载</span>';
       } else if (p.running) {
-        acts = '<button type="button" class="deps-btn" disabled>正在下载安装…</button>';
+        const btnTxt = p.phase === 'queued' ? '排队中…' : (p.phase === 'download' ? '下载中 ' + Number(p.percent || 0) + '%' : '安装中…');
+        acts = '<button type="button" class="deps-btn" disabled>' + btnTxt + '</button>';
       } else {
         if (!it.installed) {
           acts += '<button type="button" class="deps-btn primary" data-deps-act="install" data-id="' + esc(it.id) + '">下载安装</button>';
@@ -186,7 +193,7 @@ const DepsCenter = (() => {
       const r = await Api.depsInstall(id);
       if (!r || !r.ok) { Utils.toast((r && r.error) || '无法启动下载', 'err'); return; }
       if (r.state) st = r.state;
-      Utils.toast('开始下载依赖包（可在卡片上看进度）');
+      Utils.toast('已开始下载（优先 GitHub 直连，不通自动切换中转，卡片上看线路和速度）');
       render();
       clearTimeout(pollTimer);
       pollTimer = setTimeout(() => refresh(false), 500);
@@ -224,12 +231,14 @@ const DepsCenter = (() => {
                 const r = await Api.depsInstallMissing();
                 if (r && r.state) st = r.state;
                 const q = (r && r.queued) || [];
-                Utils.toast(q.length ? ('已加入下载队列：' + q.length + ' 个依赖包') : '当前没有缺失的依赖包');
+                Utils.toast(q.length ? ('已加入下载队列：' + q.length + ' 个依赖包，自动直连/中转下载') : (r && r.queued && !r.queued.length ? '相关依赖已在安装中或已就绪' : '当前没有缺失的依赖包'));
                 render();
+                clearTimeout(pollTimer);
+                pollTimer = setTimeout(() => refresh(false), 500);
               } else if (act === 'refresh_manifest') {
                 top.disabled = true;
                 const r = await Api.depsRefreshManifest();
-                Utils.toast(r && r.manifestOk ? '远端依赖清单已同步' : ('使用内置清单（' + ((r && (r.manifestError || r.error)) || '离线') + '）'), r && r.manifestOk ? '' : 'warn');
+                Utils.toast(r && r.manifestOk ? ('远端依赖清单已同步（' + (r.source || (r.state && r.state.remoteSource) || 'GitHub 直连') + '）') : ('使用内置清单（' + ((r && (r.manifestError || r.error)) || '离线') + '）'), r && r.manifestOk ? '' : 'warn');
                 await refresh(true);
               } else if (act === 'recheck') {
                 await refresh(true);

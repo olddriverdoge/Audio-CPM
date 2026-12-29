@@ -4,8 +4,8 @@
 职责：
 - 管理全部外置依赖（YAMNet 语义与神经音色引擎含 TFLite C 运行时、FFmpeg 解码器等），
   ExoPlayer 等核心原生运行库作为内置项如实展示并说明为什么不热插拔；
-- 存储桶：仓库自身 GitHub Release（固定 tag `deps-latest`），默认只走 GitHub 官方域名与
-  Releases 直链（不占 GitHub API 匿名限流，不依赖第三方镜像）；
+- 存储桶：仓库自身 GitHub Release（固定 tag `deps-latest`），默认优先 GitHub 官方直连；
+  直连连接超时/断流/低速滴漏/校验不过时，自动切换经实测的公共中转线路（SHA-256 强校验防篡改）；
 - 下载：httpx 流式落盘，实时记录进度；下载完成强制校验文件大小 + SHA-256；
 - 安装：逐成员路径安全检查（防 zip-slip/符号链接）→ 临时目录解压并逐文件校验 SHA-256 →
   同分区原子目录切换，失败自动回滚旧版本，绝不把半成品标为已安装；
@@ -78,12 +78,17 @@ def _load_builtin_manifest() -> dict:
 
 
 _LOCK = threading.RLock()
-_STATE: dict = {}          # id -> progress dict
+_STATE: dict = {}          # id -> progress dict（仅作 UI 进度展示，不作为并发锁判定依据）
+_INFLIGHT: set = set()     # 正在真实执行安装任务的包 id 集合（并发防重的唯一真源）
 _STATUS_CACHE: dict = {}   # id -> (ts, status_dict)
 _REMOTE_MANIFEST = None
 _REMOTE_FETCH_AT = 0.0
 _REMOTE_ERROR = ''
+_REMOTE_SOURCE = ''
 _MAX_ZIP_UNCOMPRESSED = 512 * 1024 * 1024  # 512MB 防爆上限
+# 2026-12 实测可达且响应字节与 GitHub 官方逐字节一致的中转前缀（仅对 https://github.com/ 直链生效）；
+# 可通过环境变量 AC2_DEPS_RELAYS（逗号分隔前缀；设为 off/none 可关闭中转）覆盖。
+_DEFAULT_RELAY_PREFIXES = ('https://gh-proxy.com/', 'https://ghproxy.net/')
 
 
 def deps_root() -> str:
@@ -133,40 +138,75 @@ def _asset_base() -> str:
     return DEFAULT_ASSET_BASE
 
 
+def _relay_prefixes() -> list:
+    raw = os.environ.get('AC2_DEPS_RELAYS')
+    if raw is not None:
+        s = raw.strip().lower()
+        if s in ('off', 'none', '0', 'false', '-'):
+            return []
+        out = []
+        for part in raw.split(','):
+            p = part.strip()
+            if p.startswith('http://') or p.startswith('https://'):
+                out.append(p if p.endswith('/') else p + '/')
+        return out
+    return list(_DEFAULT_RELAY_PREFIXES)
+
+
+def _url_candidates(url: str) -> list:
+    """返回 [(来源说明标签, 候选URL), ...]：非 github.com 直链（如本地测试服务/自定义CDN）只走原地址。"""
+    u = str(url or '').strip()
+    if not u:
+        return []
+    if not (u.startswith('https://github.com/') or u.startswith('http://github.com/')):
+        return [('直连', u)]
+    cands = [('GitHub 直连', u)]
+    for p in _relay_prefixes():
+        host = p.split('://', 1)[-1].split('/', 1)[0] or p
+        cands.append(('中转 %s' % host, p + u))
+    return cands
+
+
 def fetch_remote_manifest(force: bool = False) -> dict:
-    """拉取 GitHub Release 上的 manifest.json（直链，不走 API 限流）；失败保留上次可用结果。"""
-    global _REMOTE_MANIFEST, _REMOTE_FETCH_AT, _REMOTE_ERROR
+    """拉取 GitHub Release 上的 manifest.json：优先直连，失败自动尝试中转；失败保留上次可用结果。"""
+    global _REMOTE_MANIFEST, _REMOTE_FETCH_AT, _REMOTE_ERROR, _REMOTE_SOURCE
     now = time.time()
     with _LOCK:
         if not force and _REMOTE_MANIFEST is not None and now - _REMOTE_FETCH_AT < 300:
             return {'ok': True, 'cached': True, 'manifest': _REMOTE_MANIFEST}
         url = _remote_manifest_url()
-    try:
-        import httpx
-        with httpx.Client(timeout=httpx.Timeout(12.0, connect=8.0), follow_redirects=True,
-                          headers={'User-Agent': 'Audio-CPM-Deps'}) as cli:
-            r = cli.get(url)
-            r.raise_for_status()
-            data = r.json()
-        if not isinstance(data, dict) or not isinstance(data.get('packages'), dict):
-            raise ValueError('manifest 格式无效')
-        clean_pkgs = {}
-        for pid, p in data['packages'].items():
-            if not _ID_RE.match(str(pid or '')):
-                continue
-            clean_pkgs[pid] = _clean_pkg_entry(pid, p)
-        data = dict(data)
-        data['packages'] = clean_pkgs
-        with _LOCK:
-            _REMOTE_MANIFEST = data
-            _REMOTE_FETCH_AT = time.time()
-            _REMOTE_ERROR = ''
-            _STATUS_CACHE.clear()
-        return {'ok': True, 'manifest': data}
-    except Exception as e:
-        with _LOCK:
-            _REMOTE_ERROR = str(e)[:200]
-        return {'ok': False, 'error': _REMOTE_ERROR, 'manifest': _REMOTE_MANIFEST}
+    cands = _url_candidates(url)
+    errs = []
+    import httpx
+    for label, cu in cands:
+        try:
+            with httpx.Client(timeout=httpx.Timeout(10.0, connect=6.0, read=8.0), follow_redirects=True,
+                              headers={'User-Agent': 'Audio-CPM-Deps'}) as cli:
+                r = cli.get(cu)
+                r.raise_for_status()
+                data = r.json()
+            if not isinstance(data, dict) or not isinstance(data.get('packages'), dict):
+                raise ValueError('manifest 格式无效')
+            clean_pkgs = {}
+            for pid, p in data['packages'].items():
+                if not _ID_RE.match(str(pid or '')):
+                    continue
+                clean_pkgs[pid] = _clean_pkg_entry(pid, p)
+            data = dict(data)
+            data['packages'] = clean_pkgs
+            with _LOCK:
+                _REMOTE_MANIFEST = data
+                _REMOTE_FETCH_AT = time.time()
+                _REMOTE_ERROR = ''
+                _REMOTE_SOURCE = label
+                _STATUS_CACHE.clear()
+            return {'ok': True, 'manifest': data, 'source': label}
+        except Exception as e:
+            errs.append('%s：%s' % (label, str(e)[:90]))
+    with _LOCK:
+        _REMOTE_ERROR = '；'.join(errs)[:240]
+        has_cache = _REMOTE_MANIFEST is not None
+    return {'ok': False, 'error': _REMOTE_ERROR, 'manifest': _REMOTE_MANIFEST, 'cachedAvailable': has_cache}
 
 
 _EXOPLAYER_BUILTIN = {
@@ -294,7 +334,7 @@ def verify_package(pid: str, force: bool = False, do_hash: bool = True) -> dict:
             'missingFiles': [], 'corruptFiles': [], 'runtimeReady': True,
         })
         with _LOCK:
-            st['progress'] = dict(_STATE.get(pid) or _idle_progress(pid))
+            st['progress'] = _progress_for(pid)
             _STATUS_CACHE[pid] = (now, {k: v for k, v in st.items() if k != 'progress'})
         return st
 
@@ -354,14 +394,31 @@ def verify_package(pid: str, force: bool = False, do_hash: bool = True) -> dict:
     if st['versionMismatch'] and integrity == 'ok':
         st['statusLabel'] = '已安装（新版本可更新）'
     with _LOCK:
-        st['progress'] = dict(_STATE.get(pid) or _idle_progress(pid))
+        st['progress'] = _progress_for(pid)
         _STATUS_CACHE[pid] = (now, {k: v for k, v in st.items() if k != 'progress'})
     return st
 
 
 def _idle_progress(pid: str) -> dict:
     return {'running': False, 'phase': 'idle', 'percent': 0, 'downloaded': 0,
-            'total': 0, 'message': '', 'error': '', 'startedAt': 0, 'finishedAt': 0}
+            'total': 0, 'message': '', 'error': '', 'startedAt': 0, 'finishedAt': 0,
+            'source': '', 'speedBps': 0}
+
+
+def _progress_for(pid: str) -> dict:
+    """读取展示进度并自愈残留的 running=True（例如旧版自锁或线程异常退出后 pid 不在 _INFLIGHT）。"""
+    with _LOCK:
+        cur = dict(_STATE.get(pid) or _idle_progress(pid))
+        if cur.get('running') and pid not in _INFLIGHT:
+            cur['running'] = False
+            if cur.get('phase') in ('queued', 'download', 'verify', 'install'):
+                cur['phase'] = 'error'
+                msg = cur.get('message') or ''
+                err = '下载任务已中断（未在运行），可直接重新点击下载'
+                cur['error'] = err
+                cur['message'] = '安装失败：' + err
+            _STATE[pid] = dict(cur)
+    return cur
 
 
 def _set_progress(pid: str, **kw) -> None:
@@ -403,6 +460,7 @@ def status(force: bool = False, do_hash: bool = True) -> dict:
         'yamnetReady': bool(not required_ai or required_ai[0]['installed']),
         'totalInstalledBytes': total_installed_bytes,
         'remoteFetched': _REMOTE_MANIFEST is not None,
+        'remoteSource': _REMOTE_SOURCE,
         'remoteError': _REMOTE_ERROR,
         'android': is_android(),
     }
@@ -445,15 +503,131 @@ def safe_extract_zip(zip_path: str, dest_root: str) -> str:
     return dest_root
 
 
-def install_sync(pid: str) -> dict:
-    """同步下载+校验+原子安装；供后台线程或测试直接调用。"""
+def _claim_install(pid: str) -> bool:
+    """原子认领某个依赖的安装执行权（并发防重唯一入口，杜绝 running 状态自锁）。"""
+    with _LOCK:
+        if pid in _INFLIGHT:
+            return False
+        _INFLIGHT.add(pid)
+        return True
+
+
+def _download_with_failover(pkg: dict, pid: str, part_path: str, url: str,
+                            total_expected: int, exp_sha: str) -> str:
+    """按 GitHub 直连 -> 中转1 -> 中转2 顺序自动尝试下载；逐次校验大小+SHA-256，返回最终 SHA-256。
+
+    每条线路均带：连接超时 7s、读空闲超时 18s、低速看门狗（20 秒内下载不足 80KB 判为死速自动换线）。
+    任何线路失败或校验不符都会删除 .part 残片并切换下一条线路，全部失败才抛出汇总错误。
+    """
+    import httpx
+    extra = [str(u).strip() for u in (pkg.get('mirrors') or []) if str(u or '').strip().startswith('http')]
+    if extra:
+        cands = [('线路 1（%s）' % ('GitHub 直连' if str(url).startswith('https://github.com/') else '直连'), url)]
+        for i, mu in enumerate(extra, start=2):
+            cands.append(('线路 %d（备用）' % i, mu))
+        cands = [(lab, u) for (lab, u) in cands if str(u or '').startswith('http')]
+    else:
+        cands = _url_candidates(url)
+    if not cands:
+        raise ValueError('下载地址无效（请检查网络或刷新依赖清单）')
+    errs = []
+    tried_labels = []
+    for idx, (label, cu) in enumerate(cands):
+        # 每条线路开新的 .part 文件，避免不同源的部分字节拼接污染
+        cur_part = part_path if idx == 0 else ('%s.%d.part' % (part_path, idx))
+        try:
+            if os.path.isfile(cur_part):
+                os.remove(cur_part)
+            prefix_note = (('直连不通，已切换%s' % label) if idx > 0 else '正在使用%s' % label)
+            _set_progress(pid, running=True, phase='download', percent=0, downloaded=0,
+                          total=total_expected, source=label, speedBps=0,
+                          message='%s，正在连接…' % prefix_note, error='',
+                          finishedAt=0)
+            h = hashlib.sha256()
+            downloaded = 0
+            last_ui = [0.0]
+            t_start = time.time()
+            win_start = [time.time()]
+            win_bytes = [0]
+            with httpx.Client(timeout=httpx.Timeout(20.0, connect=7.0, read=18.0),
+                              follow_redirects=True, headers={'User-Agent': 'Audio-CPM-Deps'}) as cli:
+                with cli.stream('GET', cu) as resp:
+                    resp.raise_for_status()
+                    clen = int(resp.headers.get('content-length') or 0)
+                    total = total_expected or clen
+                    # 若 content-length 与官方期望不符（例如中转返回 HTML 错误页），直接早停切下一线路
+                    if total_expected and clen and clen != total_expected:
+                        raise ValueError('返回大小与官方不符（期望 %d，实报 %d），切换线路' % (total_expected, clen))
+                    with open(cur_part, 'wb') as f:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 128):
+                            if not chunk:
+                                continue
+                            now = time.time()
+                            f.write(chunk)
+                            h.update(chunk)
+                            downloaded += len(chunk)
+                            win_bytes[0] += len(chunk)
+                            if now - win_start[0] >= 20.0:
+                                # 低速看门狗：20 秒窗口内低于 4KB/s（<80KB）说明线路卡死/滴漏，换线
+                                if downloaded < (total or 0) and win_bytes[0] < 80 * 1024:
+                                    raise TimeoutError('线路速度过慢（20 秒仅 %.0f KB），自动换线' % (win_bytes[0] / 1024.0))
+                                win_start[0] = now
+                                win_bytes[0] = 0
+                            if now - last_ui[0] >= 0.2 or (total and downloaded >= total):
+                                last_ui[0] = now
+                                elapsed = max(0.2, now - t_start)
+                                speed = downloaded / elapsed
+                                pct = min(99, int(downloaded * 100 / total)) if total else 0
+                                mb_done = downloaded / 1048576.0
+                                mb_tot = total / 1048576.0 if total else 0
+                                msg = (('%s：%.1f / %.1f MB（%.1f MB/s）' % (label, mb_done, mb_tot, speed / 1048576.0))
+                                       if total else ('%s：已下载 %.1f MB' % (label, mb_done)))
+                                _set_progress(pid, percent=pct, downloaded=downloaded, total=total,
+                                              source=label, speedBps=int(speed), message=msg)
+            got_sha = h.hexdigest().lower()
+            if total_expected and downloaded != total_expected:
+                raise ValueError('下载大小不符（期望 %d 字节，实收 %d 字节）' % (total_expected, downloaded))
+            if exp_sha and got_sha != exp_sha:
+                raise ValueError('SHA-256 校验不符（中转内容不可信或已损坏），切换下一线路')
+            if cur_part != part_path:
+                if os.path.isfile(part_path):
+                    os.remove(part_path)
+                os.replace(cur_part, part_path)
+            _set_progress(pid, source=label, speedBps=0,
+                          message='下载完成（%s），准备校验…' % label)
+            return got_sha
+        except Exception as e:
+            errs.append('%s：%s' % (label, str(e)[:110]))
+            tried_labels.append(label)
+            try:
+                if os.path.isfile(cur_part):
+                    os.remove(cur_part)
+            except Exception:
+                pass
+            _set_progress(pid, percent=0, downloaded=0,
+                          message='%s 失败，正在尝试下一线路…' % label)
+    raise ValueError('全部下载线路均未成功（%s）' % '；'.join(errs)[:200])
+
+
+def _finish_inflight(pid: str) -> None:
+    """无论正常/异常/早退，确保释放并发认领并把 running 复位为 False。"""
+    with _LOCK:
+        _INFLIGHT.discard(pid)
+        cur = _STATE.get(pid)
+        if cur and cur.get('running'):
+            cur['running'] = False
+            _STATE[pid] = dict(cur)
+    _STATUS_CACHE.pop(pid, None)
+
+
+def install_sync(pid: str, _claimed: bool = False) -> dict:
+    """同步下载+校验+原子安装；供后台工作线程（_claimed=True）或测试/同步接口直接调用。"""
     pkg = catalog().get(pid)
     if not pkg:
         return {'ok': False, 'error': '未知依赖项：%s' % pid}
     if pkg.get('builtin'):
         return {'ok': False, 'error': '%s 是内置核心组件，随安装包提供，无需单独下载' % (pkg.get('name') or pid)}
-    cur = _STATE.get(pid) or {}
-    if cur.get('running'):
+    if not _claimed and not _claim_install(pid):
         return {'ok': True, 'alreadyRunning': True, 'state': status()}
 
     st_tmp_dir = os.path.join(deps_root(), '.tmp')
@@ -470,37 +644,8 @@ def install_sync(pid: str) -> dict:
         _set_progress(pid, running=True, phase='download', percent=0, downloaded=0,
                       total=total_expected, message='开始下载 %s…' % (pkg.get('name') or pid),
                       error='', startedAt=time.time(), finishedAt=0)
-        import httpx
-        h = hashlib.sha256()
-        downloaded = 0
-        last_ui = [0.0]
-        with httpx.Client(timeout=httpx.Timeout(30.0, connect=15.0, read=120.0),
-                          follow_redirects=True, headers={'User-Agent': 'Audio-CPM-Deps'}) as cli:
-            with cli.stream('GET', url) as resp:
-                resp.raise_for_status()
-                clen = int(resp.headers.get('content-length') or 0)
-                total = total_expected or clen
-                with open(part_path, 'wb') as f:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 128):
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        h.update(chunk)
-                        downloaded += len(chunk)
-                        now = time.time()
-                        if now - last_ui[0] >= 0.2 or (total and downloaded >= total):
-                            last_ui[0] = now
-                            pct = min(99, int(downloaded * 100 / total)) if total else 0
-                            mb_done = downloaded / 1048576.0
-                            mb_tot = total / 1048576.0 if total else 0
-                            msg = ('正在下载 %.1f / %.1f MB' % (mb_done, mb_tot)) if total else ('已下载 %.1f MB' % mb_done)
-                            _set_progress(pid, percent=pct, downloaded=downloaded, total=total, message=msg)
-        got_sha = h.hexdigest().lower()
         exp_sha = str(pkg.get('sha256') or '').lower()
-        if total_expected and downloaded != total_expected:
-            raise ValueError('下载大小不符（期望 %d 字节，实收 %d 字节）' % (total_expected, downloaded))
-        if exp_sha and got_sha != exp_sha:
-            raise ValueError('安装包 SHA-256 校验失败（下载内容不完整或被篡改），请重试')
+        got_sha = _download_with_failover(pkg, pid, part_path, url, total_expected, exp_sha)
 
         _set_progress(pid, phase='verify', percent=99, message='校验通过，正在解压并检查文件完整性…')
         staging_dir = os.path.join(deps_root(), '.staging-%s-%s' % (pid, uuid.uuid4().hex[:8]))
@@ -576,6 +721,7 @@ def install_sync(pid: str) -> dict:
                       finishedAt=time.time())
         return {'ok': False, 'error': msg, 'code': 'DEPS_INSTALL_FAILED', 'state': status()}
     finally:
+        _finish_inflight(pid)
         try:
             if os.path.isfile(part_path):
                 os.remove(part_path)
@@ -606,37 +752,47 @@ def _post_install_runtime_probe(pid: str) -> tuple:
 
 
 def start_install(pid: str) -> dict:
-    cur = _STATE.get(pid) or {}
-    if cur.get('running'):
+    pkg = catalog().get(pid)
+    if not pkg:
+        return {'ok': False, 'error': '未知依赖项：%s' % pid}
+    if pkg.get('builtin'):
+        return {'ok': False, 'error': '%s 是内置核心组件，随安装包提供，无需下载' % (pkg.get('name') or pid)}
+    if not _claim_install(pid):
         return {'ok': True, 'alreadyRunning': True, 'state': status()}
-    _set_progress(pid, running=True, phase='queued', percent=0, message='排队准备下载…',
-                  error='', startedAt=time.time(), finishedAt=0)
-    th = threading.Thread(target=install_sync, args=(pid,), daemon=True)
+    _set_progress(pid, running=True, phase='queued', percent=0, message='已入队，准备下载…',
+                  error='', source='', speedBps=0, startedAt=time.time(), finishedAt=0)
+    # 工作线程调用 install_sync(_claimed=True)：因为当前线程已代表本包持有 _INFLIGHT 认领，绝不会被自己刚置的状态拦截！
+    th = threading.Thread(target=install_sync, args=(pid, True), daemon=True)
     th.start()
     return {'ok': True, 'started': True, 'state': status()}
 
 
 def start_install_missing() -> dict:
-    """一键补齐推荐缺失依赖（按 yamnet -> ffmpeg 顺序后台串行安装）。"""
+    """一键补齐缺失/运行异常依赖（按 yamnet -> ffmpeg 顺序后台串行安装）。"""
     st = status()
-    todo = [x['id'] for x in st['items'] if not x.get('builtin') and not x.get('installed')]
-    for x in todo:
-        cur = _STATE.get(x) or {}
-        if cur.get('running'):
+    ids = [x['id'] for x in st['items']
+           if not x.get('builtin') and (not x.get('installed') or x.get('runtimeReady') is False or x.get('integrity') not in ('ok', 'builtin'))]
+    todo = []
+    for x in ids:
+        if not _claim_install(x):
             continue
-        _set_progress(x, running=True, phase='queued', percent=0, message='排队准备下载…',
-                      error='', startedAt=time.time(), finishedAt=0)
+        todo.append(x)
+        _set_progress(x, running=True, phase='queued', percent=0, message='已入队，等待下载…',
+                      error='', source='', speedBps=0, startedAt=time.time(), finishedAt=0)
 
-    def _run_all(ids):
-        for pid in ids:
-            install_sync(pid)
+    def _run_all(qids):
+        for pid in qids:
+            install_sync(pid, True)
 
     if todo:
         threading.Thread(target=_run_all, args=(todo,), daemon=True).start()
-    return {'ok': True, 'queued': todo, 'state': status()}
+    return {'ok': True, 'queued': todo, 'started': bool(todo), 'state': status()}
 
 
 def uninstall(pid: str) -> dict:
+    with _LOCK:
+        if pid in _INFLIGHT:
+            return {'ok': False, 'error': '该依赖正在下载/安装中，请等当前任务结束后再卸载'}
     pkg = catalog().get(pid)
     if pkg and pkg.get('builtin'):
         return {'ok': False, 'error': '%s 为内置核心组件，不可卸载' % (pkg.get('name') or pid)}

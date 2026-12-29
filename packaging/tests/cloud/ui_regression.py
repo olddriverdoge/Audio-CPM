@@ -2378,6 +2378,41 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 return "1→2→3→4 auto tiling: 2 rows stacked, 4 = equal 2x2 grid, chips match 1:1"
             ck("② 多窗自适应：随打开数量分层/四宫格同屏、不重叠、芯片一一对应", multitile)
 
+            def grid_rows_first():
+                close_all_real()
+                for _ in range(6):
+                    if geom()['mode'] == 'grid':
+                        break
+                    page.locator('#wt-mode').click()
+                    page.wait_for_timeout(300)
+                self.require(geom()['mode'] == 'grid', f"could not switch to grid mode: {geom()['mode']}")
+                summary = []
+                for mods in (['browse'], ['browse', 'task'], ['browse', 'task', 'play'], ['browse', 'task', 'play', 'log']):
+                    open_via_menu(mods[-1])
+                    page.wait_for_timeout(320)
+                    g = geom()
+                    assert_safe(g)
+                    ws = g['open']
+                    self.require(len(ws) == len(mods), f"grid window count mismatch: {g}")
+                    xs = set(round(w['x'] / 4) for w in ws)
+                    ys = set(round(w['y'] / 4) for w in ws)
+                    if len(mods) in (2, 3):
+                        self.require(len(set(w['w'] for w in ws)) == 1 and len(ys) == len(mods) and len(xs) == 1,
+                                     f"grid mode not stacked vertically on portrait for {len(mods)} windows: {ws}")
+                    elif len(mods) == 4:
+                        self.require(len(xs) == 2 and len(ys) == 2, f"grid 4-window not 2x2: {ws}")
+                    summary.append(len(mods))
+                # 恢复 auto 自适应且保持与 multitile 结束时一致的 4 个窗口，避免干扰后续用例
+                for _ in range(5):
+                    if geom()['mode'] == 'auto':
+                        break
+                    page.locator('#wt-mode').click()
+                    page.wait_for_timeout(250)
+                self.require(geom()['mode'] == 'auto' and len(geom()['open']) == 4,
+                             f"failed to restore auto + 4 windows after grid check: {geom()['mode']}, {len(geom()['open'])}")
+                return f"grid portrait stacked {summary} windows (2/3 vertical rows, 4 = 2x2), restored auto"
+            ck("②b 宫格布局：竖屏 2–3 个窗优先上下分屏、4 个四宫格且不压安全区", grid_rows_first)
+
             def chip_sync_and_modes():
                 open_via_menu('meta')
                 page.locator('#mf-min').click()

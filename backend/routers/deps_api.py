@@ -22,7 +22,7 @@ async def deps_status(request: Request):
 async def deps_refresh_manifest(request: Request):
     out = await run_in_threadpool(deps.fetch_remote_manifest, True)
     st = await run_in_threadpool(deps.status)
-    return _json({'ok': bool(out.get('ok')), 'manifestOk': out.get('ok'), 'manifestError': out.get('error') or '',
+    return _json({'ok': bool(out.get('ok')), 'manifestOk': out.get('ok'), 'source': out.get('source') or st.get('remoteSource') or '', 'manifestError': out.get('error') or '',
                   'state': st, **({'error': out.get('error')} if not out.get('ok') else {})}, 200)
 
 
