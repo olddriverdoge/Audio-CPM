@@ -908,9 +908,8 @@ const Player = (() => {
       }).catch(() => {});
       startHifiPoll();
     }
-    if (!hifi && wasPlaying && !userPaused && cur && audio.paused && !audio.ended && Settings.playMode() === 'web') {
-      audio.play().catch(() => {});
-    }
+    // Visibility is not a user play command. A system/route pause must remain paused
+    // until an explicit play action; never restart a stale web audio element here.
     wasPlaying = false;
   });
 
