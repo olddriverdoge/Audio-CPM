@@ -108,6 +108,8 @@ const Api = (() => {
     prefTrain: force => jpost('/api/preference/train', {force: force !== false, source: 'manual'}),
     prefTrainState: () => jfetch('/api/preference/train/state'),
     prefModels: () => jfetch('/api/preference/models'),
+    prefTasteClusters: mid => jfetch('/api/preference/taste/clusters' + (mid ? ('?model=' + enc(mid)) : '')),
+    prefTasteClusterOp: payload => jpost('/api/preference/taste/clusters/op', payload || {}),
     prefModelCreate: (name, kind, tracks, folders, excludePaths) => jpost('/api/preference/models', {name, kind, tracks: tracks || [], folders: folders || [], excludePaths: excludePaths || []}),
     prefModelRename: (id, name) => jpost('/api/preference/models/' + enc(id) + '/rename', {name}),
     prefModelTracks: (id, tracks, folders, excludePaths) => {

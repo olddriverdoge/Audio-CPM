@@ -327,16 +327,35 @@ async def pref_offline_resume(request: Request):
     return _json(out, 200 if out.get("ok") else 400)
 
 
+async def pref_taste_clusters(request: Request):
+    try:
+        mid = int(qs(request, "model", "0") or 0)
+    except Exception:
+        mid = 0
+    out = await run_in_threadpool(preference.list_taste_clusters, mid)
+    return _json(out, 200 if out.get("ok") else 400)
+
+
+async def pref_taste_cluster_op(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.taste_cluster_op, data.get("action") or "", data)
+    return _json(out, 200 if out.get("ok") else 400)
+
+
 async def pref_offline_check(request: Request):
-    # 手动“立即检查”只读一次电池并做同样的门槛判断；测试环境可用 AC2_TEST_MODE=1 注入假电池。
+    # 手动“立即检查”只读一次电池并做同样的门槛判断；测试环境可用 AC2_TEST_MODE=1 注入假电池/假负载。
     override = None
+    cpu_override = None
     try:
         data = await body(request)
-        if os.environ.get("AC2_TEST_MODE") == "1" and isinstance(data.get("battery"), dict):
-            override = data.get("battery")
+        if os.environ.get("AC2_TEST_MODE") == "1":
+            if isinstance(data.get("battery"), dict):
+                override = data.get("battery")
+            if isinstance(data.get("cpu"), dict):
+                cpu_override = data.get("cpu")
     except Exception:
         pass
-    tick = await run_in_threadpool(preference.scheduler_tick, "manual", override)
+    tick = await run_in_threadpool(preference.scheduler_tick, "manual", override, cpu_override)
     status = await run_in_threadpool(preference.offline_status)
     return _json({"ok": True, "tick": tick, "status": status})
 
@@ -377,4 +396,6 @@ routes = [
     Route('/api/preference/offline/stop', pref_offline_stop, methods=['POST']),
     Route('/api/preference/offline/resume', pref_offline_resume, methods=['POST']),
     Route('/api/preference/semantic_debug', pref_semantic_debug, methods=['GET']),
+    Route('/api/preference/taste/clusters', pref_taste_clusters, methods=['GET']),
+    Route('/api/preference/taste/clusters/op', pref_taste_cluster_op, methods=['POST']),
 ]

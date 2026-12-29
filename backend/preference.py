@@ -39,6 +39,7 @@ from . import semantic as semantic_lib
 from . import deps as deps_lib
 from . import audiodecode
 from . import pref_models
+from . import taste_model
 
 PREF_DB_FILE = os.path.join(DATA_DIR, "ac2_preference.db")
 # v5：16kHz 声学编码（保留 >4kHz 音色）+ YAMNet 1024 维神经音色嵌入 + 锐化标签分布。
@@ -2081,7 +2082,7 @@ class PreferenceStore:
             if keeper_row is not None:
                 nm = str(keeper_row["name"] or "").strip()
                 if _auto_name(nm):
-                    nm = "主模型"
+                    nm = "品味模型"
                 status = keeper_row["status"] or "published"
                 if self._row_has_weights(keeper_row) and status != "published":
                     status = "published"
@@ -2108,7 +2109,7 @@ class PreferenceStore:
                     cur = c.execute(
                         "INSERT INTO models(version,encoder,weights,meta,summary_text,name,kind,"
                         "status,train_tracks,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        ("", MODEL_VERSION, "{}", "{}", "", "主模型", "main", "published",
+                        ("", MODEL_VERSION, "{}", "{}", "", "品味模型", "main", "published",
                          json.dumps(entries, ensure_ascii=False), ts, ts),
                     )
                     keep_id = int(cur.lastrowid)
@@ -2573,6 +2574,8 @@ class PreferenceStore:
         except Exception:
             meta = {}
         is_v5 = pref_models.is_v5_model({"meta": meta, "weights": weights})
+        algo = str(weights.get("algo") or meta.get("algo") or "")
+        cluster_summary = meta.get("clusterSummary") if isinstance(meta.get("clusterSummary"), list) else []
         return {
             "id": row["id"], "version": row["version"], "encoder": row["encoder"],
             "name": row["name"] or "", "kind": row["kind"] or "main",
@@ -2588,6 +2591,14 @@ class PreferenceStore:
             "conflictCount": int(meta.get("conflictCount") or 0),
             "posRecallLoO": meta.get("posRecallLoO"),
             "bgFalseRate": meta.get("bgFalseRate"),
+            "algo": algo,
+            "isTaste": bool(algo == taste_model.TASTE_ALGO),
+            "seedCount": int(meta.get("seedCount") or 0),
+            "negClusterCount": int(meta.get("negClusterCount") or 0),
+            "disabledClusterCount": int(meta.get("disabledClusterCount") or 0),
+            "clusterSummary": cluster_summary,
+            "selfCheck": meta.get("selfCheck") or {},
+            "changeSummary": meta.get("changeSummary") or {},
             "sourceFolders": (src_info or {}).get("folders", []),
             "excludedPaths": (src_info or {}).get("excluded", []),
             "manualPaths": [local_uri(x) for x in ((src_info or {}).get("manual", []) if src_info else [])],
@@ -2647,6 +2658,8 @@ class PreferenceStore:
                     for r in self._published_voter_rows()
                 ],
                 "training": self.training_state(),
+                "pendingTrain": self.pending_train_count(),
+                "pendingDetail": self.pending_train_detail(),
             }
         except Exception as e:
             return {"ok": False, "error": str(e)[:200]}
@@ -2936,7 +2949,7 @@ class PreferenceStore:
         now = time.time()
         entries = self._liked_entries()
         if not target_id:
-            nm = self._unique_model_name("主模型")
+            nm = self._unique_model_name("品味模型")
             try:
                 with _conn() as c:
                     cur = c.execute(
@@ -3145,7 +3158,10 @@ class PreferenceStore:
                     item["arch"] = "sub_v5"
                     item["ref_vecs"] = pref_models.submodel_refs_with_vectors(w, cv_map)
                 elif kind == "main":
-                    item["arch"] = "main_v5"
+                    if w.get("algo") == taste_model.TASTE_ALGO:
+                        item["arch"] = "main_v6"
+                    else:
+                        item["arch"] = "main_v5"
                 else:
                     # 子模型权重非度量模型时按 legacy 处理
                     item["arch"] = "legacy"
@@ -3164,7 +3180,17 @@ class PreferenceStore:
         vote_detail: List[Dict[str, Any]] = []
         for vc in vctx_list:
             w, arch = vc["w"], vc["arch"]
-            if arch == "main_v5":
+            if arch == "main_v6":
+                tr = taste_model.score_taste(w, rep.get("mx") or [])
+                vote_detail.append({
+                    "id": vc["id"], "name": vc["name"], "kind": "main", "vote": tr["vote"],
+                    "likeScore": tr["likeScore"], "dislikeScore": tr["dislikeScore"],
+                    "clusterId": tr["clusterId"], "clusterName": tr["clusterName"],
+                    "clusterStatus": tr["clusterStatus"], "explainKind": tr["explainKind"],
+                    "explain": tr["explain"], "competingName": tr["competingName"],
+                    "ver": vc["version"],
+                })
+            elif arch == "main_v5":
                 vote, lp, dp = pref_models.score_main_model(
                     w, rep["mx"], rep["mc"], vc["has_pos"], vc["has_neg"])
                 vote_detail.append({
@@ -3205,6 +3231,282 @@ class PreferenceStore:
         agg["topConcepts"] = semantic_lib.top_concepts(sem, 3)
         agg["styleTags"] = _style_tags(prof, sem, 6)
         return agg
+
+    # ---------- v6 品味模型：待训练提醒、簇管理、系统负载判断 ----------
+    def pending_train_count(self) -> int:
+        """自上次训练以来发生变化的曲目数（只作提醒，不设自动训练门槛）。"""
+        try:
+            last = int(self._meta_get("last_train_event_id", 0) or 0)
+            with _conn() as c:
+                row = c.execute(
+                    "SELECT COUNT(DISTINCT fingerprint) FROM feedback_events WHERE id>?",
+                    (last,)).fetchone()
+            return int(row[0] if row else 0)
+        except Exception:
+            return 0
+
+    def pending_train_detail(self) -> List[Dict[str, Any]]:
+        try:
+            last = int(self._meta_get("last_train_event_id", 0) or 0)
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT fingerprint, MAX(id) AS eid FROM feedback_events WHERE id>? GROUP BY fingerprint "
+                    "ORDER BY eid DESC LIMIT 30", (last,)).fetchall()
+                out = []
+                for r in rows:
+                    lab = c.execute(
+                        "SELECT action, rating, title, artist, path FROM feedback_events WHERE id=?",
+                        (int(r["eid"]),)).fetchone()
+                    if lab:
+                        out.append({"fingerprint": r["fingerprint"], "action": lab["action"],
+                                    "rating": int(lab["rating"] or 0),
+                                    "title": lab["title"] or "", "artist": lab["artist"] or ""})
+            return out
+        except Exception:
+            return []
+
+    @staticmethod
+    def read_cpu_load(override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """系统负载空闲判断：基于手机/主机 CPU 负载，而不是 app 内是否在播放。"""
+        cores = max(1, int(os.cpu_count() or 1))
+        load1 = 0.0
+        try:
+            load1 = float(os.getloadavg()[0])
+        except Exception:
+            try:
+                with open("/proc/loadavg", "r") as f:
+                    load1 = float((f.read().split() or ["0"])[0])
+            except Exception:
+                load1 = 0.0
+        per = load1 / cores
+        try:
+            max_per = float(os.environ.get("AC2_CPU_LOAD_MAX", "0.45") or 0.45)
+        except Exception:
+            max_per = 0.45
+        if isinstance(override, dict):
+            if override.get("load1") is not None:
+                load1 = float(override.get("load1") or 0.0)
+                per = load1 / max(1, int(override.get("cores") or cores))
+            if override.get("perCpu") is not None:
+                per = float(override.get("perCpu") or 0.0)
+            if override.get("idle") is not None:
+                return {"load1": round(load1, 3), "perCpu": round(per, 3), "cores": cores,
+                        "threshold": round(max_per, 3), "idle": bool(override.get("idle")), "busy": not bool(override.get("idle"))}
+        idle = per <= max_per
+        return {"load1": round(load1, 3), "perCpu": round(per, 3), "cores": cores,
+                "threshold": round(max_per, 3), "idle": bool(idle), "busy": not idle}
+
+    def _taste_model(self, model_id: Any = 0) -> Optional[Dict[str, Any]]:
+        mid = 0
+        try:
+            mid = int(model_id or 0)
+        except Exception:
+            mid = 0
+        if not mid:
+            mid = self._ensure_single_main_model(force=True)
+        m = self._load_full_model(mid) if mid else None
+        if not m or (m.get("kind") or "main") != "main":
+            return None
+        if (m.get("weights") or {}).get("algo") != taste_model.TASTE_ALGO:
+            return None
+        return m
+
+    def _taste_summary_from_weights(self, weights: Dict[str, Any], meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out = []
+        for c in list(weights.get("clusters") or []) + list(weights.get("negClusters") or []):
+            if not isinstance(c, dict):
+                continue
+            out.append({
+                "id": str(c.get("id") or ""), "kind": c.get("kind") or "like",
+                "name": str(c.get("name") or ""), "autoName": str(c.get("autoName") or ""),
+                "userNamed": bool(c.get("userNamed")), "status": str(c.get("status") or "formal"),
+                "count": len(c.get("members") or []), "locked": bool(c.get("locked")),
+                "cohesion": c.get("cohesion"),
+            })
+        return out
+
+    def _taste_recalibrate(self, w: Dict[str, Any]) -> None:
+        like_clusters = [c for c in (w.get("clusters") or [])
+                         if isinstance(c, dict) and c.get("status") != "disabled" and (c.get("members") or [])]
+        neg_clusters = [c for c in (w.get("negClusters") or [])
+                        if isinstance(c, dict) and c.get("status") != "disabled" and (c.get("members") or [])]
+        likes = [m for c in like_clusters for m in (c.get("members") or [])]
+        dislikes = [m for c in neg_clusters for m in (c.get("members") or [])]
+        th, check = taste_model._calibrate(likes, dislikes, like_clusters, neg_clusters)
+        if not dislikes:
+            check.setdefault("dislikeRecall", 0.0)
+        w["thresholds"] = th
+        return check
+
+    def _taste_save(self, m: Dict[str, Any], w: Dict[str, Any], meta: Dict[str, Any],
+                    rescore: bool = True) -> None:
+        meta = dict(meta or {})
+        meta["clusterCount"] = len([c for c in (w.get("clusters") or [])
+                                    if c.get("members") and c.get("status") != "disabled"])
+        meta["seedCount"] = len([c for c in (w.get("clusters") or [])
+                                 if c.get("members") and c.get("status") == "seed"])
+        meta["negClusterCount"] = len([c for c in (w.get("negClusters") or [])
+                                       if c.get("members") and c.get("status") != "disabled"])
+        meta["disabledClusterCount"] = len([c for c in list(w.get("clusters") or []) + list(w.get("negClusters") or [])
+                                            if c.get("status") == "disabled"])
+        meta["clusterSummary"] = self._taste_summary_from_weights(w, meta)
+        meta["has_pos"] = bool([c for c in (w.get("clusters") or []) if c.get("members") and c.get("status") != "disabled"])
+        meta["has_neg"] = bool([c for c in (w.get("negClusters") or []) if c.get("members") and c.get("status") != "disabled"])
+        summary = self._build_taste_summary(w, meta)
+        with _conn() as c:
+            c.execute("UPDATE models SET weights=?, meta=?, summary_text=?, updated_at=? WHERE id=?",
+                      (json.dumps(w, ensure_ascii=False), json.dumps(meta, ensure_ascii=False),
+                       summary, time.time(), int(m["id"])))
+        try:
+            self._voter_ctx_cache.clear()
+        except Exception:
+            pass
+        if rescore:
+            self._rescore_cached_rows_fast()
+
+    def list_taste_clusters(self, model_id: Any = 0) -> Dict[str, Any]:
+        m = self._taste_model(model_id)
+        if not m:
+            return {"ok": False, "code": "NO_TASTE_MODEL",
+                    "error": "当前品味模型还没有升级为多风格簇架构，请先点「重新训练」"}
+        w = m.get("weights") or {}
+        clusters = []
+        for c in list(w.get("clusters") or []) + list(w.get("negClusters") or []):
+            if not isinstance(c, dict):
+                continue
+            members = []
+            for mm in c.get("members") or []:
+                members.append({"fingerprint": mm.get("fp") or "", "title": mm.get("title") or "",
+                                "artist": mm.get("artist") or "", "rating": int(mm.get("rating") or 0)})
+            clusters.append({
+                "id": str(c.get("id") or ""), "kind": c.get("kind") or "like",
+                "name": str(c.get("name") or ""), "autoName": str(c.get("autoName") or ""),
+                "userNamed": bool(c.get("userNamed")), "status": str(c.get("status") or "formal"),
+                "locked": bool(c.get("locked")), "lastAction": str(c.get("lastAction") or ""),
+                "count": len(members), "members": members,
+            })
+        order = {"formal": 0, "seed": 1, "disabled": 2}
+        clusters.sort(key=lambda x: (0 if x["kind"] == "like" else 1,
+                                     order.get(x["status"], 3), -x["count"], x["name"]))
+        return {"ok": True, "modelId": int(m["id"]), "modelVersion": m.get("version") or "",
+                "clusters": clusters, "pendingTrain": self.pending_train_count(),
+                "pendingDetail": self.pending_train_detail()}
+
+    def taste_cluster_op(self, action: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """风格簇管理：改名、合并（永久锁住）、停用/启用、移出误入曲目。"""
+        m = self._taste_model(data.get("modelId") or 0)
+        if not m:
+            return {"ok": False, "error": "当前品味模型还没有升级为多簇架构，请先重新训练"}
+        w = json.loads(json.dumps(m.get("weights") or {}, ensure_ascii=False))
+        meta = dict(m.get("meta") or {})
+        overrides = w.get("overrides") if isinstance(w.get("overrides"), dict) else {}
+        overrides.setdefault("names", {})
+        overrides.setdefault("disabled", [])
+        overrides.setdefault("removed", {})
+        w["overrides"] = overrides
+        act = str(action or "").strip().lower()
+        like_cs = [c for c in (w.get("clusters") or []) if isinstance(c, dict)]
+        neg_cs = [c for c in (w.get("negClusters") or []) if isinstance(c, dict)]
+        all_cs = like_cs + neg_cs
+
+        def find(cid: str):
+            return next((c for c in all_cs if str(c.get("id") or "") == str(cid)), None)
+
+        def refresh(c: Dict[str, Any]) -> None:
+            c["centroid"] = taste_model._centroid(c.get("members") or [])
+            c["cohesion"] = round(taste_model._cohesion(c.get("members") or [], c["centroid"]), 4)
+
+        if act == "rename":
+            c = find(str(data.get("id") or ""))
+            if not c:
+                return {"ok": False, "error": "风格簇不存在"}
+            nm = str(data.get("name") or "").strip()
+            if not nm or len(nm) > 16:
+                return {"ok": False, "error": "风格名不能为空，且不超过 16 个字"}
+            if any(str(x.get("name") or "") == nm and x is not c for x in all_cs):
+                return {"ok": False, "error": "已有同名的风格簇，请换一个更贴切的名字"}
+            c["name"] = nm
+            c["userNamed"] = True
+            overrides["names"][str(c["id"])] = nm
+        elif act == "merge":
+            ids = [str(x) for x in (data.get("ids") or []) if str(x)]
+            if len(ids) != 2:
+                return {"ok": False, "error": "请选择两个风格簇进行合并"}
+            a, b = find(ids[0]), find(ids[1])
+            if not a or not b or a is b:
+                return {"ok": False, "error": "风格簇不存在或重复"}
+            if a.get("kind") != b.get("kind"):
+                return {"ok": False, "error": "喜欢风格簇和差评风格簇不能合并"}
+            if len(a.get("members") or []) < len(b.get("members") or []):
+                a, b = b, a
+            fpa = {mm.get("fp") for mm in a.get("members") or []}
+            for mm in b.get("members") or []:
+                if mm.get("fp") not in fpa:
+                    a.setdefault("members", []).append(mm)
+                    fpa.add(mm.get("fp"))
+            if b.get("userNamed") and not a.get("userNamed"):
+                a["name"], a["autoName"], a["userNamed"] = b.get("name"), b.get("autoName"), True
+                overrides["names"][str(a["id"])] = a.get("name") or ""
+            a["locked"] = True  # 人工合并默认永久锁住，后续训练不再拆开
+            a["status"] = "formal" if "formal" in (a.get("status"), b.get("status")) else "seed"
+            a["lastAction"] = "merged"
+            refresh(a)
+            lst = like_cs if a.get("kind") == "like" else neg_cs
+            lst.remove(b)
+            # 清理覆盖项里被合并掉的 id
+            overrides["disabled"] = [x for x in overrides.get("disabled") or [] if str(x) != str(b["id"])]
+            overrides.get("removed", {}).pop(str(b["id"]), None)
+            overrides.get("names", {}).pop(str(b["id"]), None)
+            w["clusters"] = like_cs
+            w["negClusters"] = neg_cs
+        elif act == "toggle":
+            c = find(str(data.get("id") or ""))
+            if not c:
+                return {"ok": False, "error": "风格簇不存在"}
+            disable = bool(data.get("disabled"))
+            dis = set(str(x) for x in overrides.get("disabled") or [])
+            if disable:
+                if c.get("status") != "disabled":
+                    c["status_before_disable"] = c.get("status") or "formal"
+                c["status"] = "disabled"
+                dis.add(str(c["id"]))
+            else:
+                c["status"] = str(c.get("status_before_disable") or ("formal" if len(c.get("members") or []) >= taste_model.PROMOTE_MIN_MEMBERS else "seed"))
+                c.pop("status_before_disable", None)
+                dis.discard(str(c["id"]))
+            overrides["disabled"] = sorted(dis)
+        elif act in ("remove_track", "remove"):
+            c = find(str(data.get("id") or ""))
+            fp = str(data.get("fingerprint") or "")
+            if not c or not fp:
+                return {"ok": False, "error": "参数不完整"}
+            before = len(c.get("members") or [])
+            c["members"] = [mm for mm in (c.get("members") or []) if mm.get("fp") != fp]
+            if len(c["members"]) == before:
+                return {"ok": False, "error": "该曲目不在这个风格簇里"}
+            overrides.setdefault("removed", {}).setdefault(str(c["id"]), [])
+            if fp not in overrides["removed"][str(c["id"])]:
+                overrides["removed"][str(c["id"])].append(fp)
+            refresh(c)
+            c["lastAction"] = "member_removed"
+            if not c["members"]:
+                lst = like_cs if c.get("kind") == "like" else neg_cs
+                lst.remove(c)
+                w.setdefault("retiredClusters", []).append({
+                    "id": c.get("id"), "kind": c.get("kind"), "name": c.get("name") or "",
+                    "count": 0, "retiredV": str(w.get("trainedV") or ""), "reason": "manual_removed_all"})
+            w["clusters"] = like_cs
+            w["negClusters"] = neg_cs
+        else:
+            return {"ok": False, "error": "不支持的操作"}
+
+        # 管理操作后按当前簇重新校准阈值并立即重评所有已缓存分析结果
+        check = self._taste_recalibrate(w)
+        meta["selfCheck"] = check or {}
+        meta["thresholds"] = w.get("thresholds") or {}
+        self._taste_save(m, w, meta, rescore=True)
+        out = self.list_taste_clusters(int(m["id"]))
+        return out
 
     def _snapshot_cached(self, path: str) -> Dict[str, Any]:
         now = time.time()
@@ -3715,14 +4017,26 @@ class PreferenceStore:
                 if len(samples) < MIN_TRAIN_SAMPLES:
                     raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
                 self._train_state.update({"phase": "train",
-                                          "message": "训练主模型「%s」（整体听感把控）…" % (name or "主模型"),
+                                          "message": "整理「%s」的多风格簇记忆…" % (name or "品味模型"),
                                           "done": len(samples), "total": len(labels)})
-                weights, meta = _train_weights(samples)
-                meta["unavailable"] = unavailable
-                meta["semanticMissing"] = semantic_missing
-                meta["source"] = ("model:" + str(mid)) if source == "model" else str(source)
-                meta["summaryVersion"] = SUMMARY_REPORT_VERSION
-                summary = self._build_summary(weights, meta, samples)
+                vtag = "v%d" % int(started)
+                weights, meta_extra = taste_model.train_taste_map(
+                    samples, prev_weights=(model.get("weights") or {}), vtag=vtag)
+                meta = {
+                    "encoder": MODEL_VERSION,
+                    "modelArch": taste_model.TASTE_ARCH,
+                    "algo": taste_model.TASTE_ALGO,
+                    "acoustic_encoder": ENCODER_VERSION,
+                    "semantic_model": semantic_lib.SEMANTIC_MODEL,
+                    "semantic_version": semantic_lib.SEMANTIC_VERSION,
+                    "modelName": name, "kind": "main",
+                    "unavailable": unavailable,
+                    "semanticMissing": semantic_missing,
+                    "source": ("model:" + str(mid)) if source == "model" else str(source),
+                    "summaryVersion": SUMMARY_REPORT_VERSION,
+                }
+                meta.update(meta_extra)
+                summary = self._build_taste_summary(weights, meta, samples)
                 done_units = len(samples)
             else:
                 pos_labels = [s for s in liked]
@@ -3777,7 +4091,9 @@ class PreferenceStore:
             if not is_upgrade:
                 self._meta_set("active_model_id", int(mid))
             if is_main:
-                self._meta_set("last_train_event_id", max([int(r["id"]) for r in rows] or [0]))
+                with _conn() as c:
+                    mrow = c.execute("SELECT MAX(id) FROM feedback_events").fetchone()
+                self._meta_set("last_train_event_id", int((mrow[0] if mrow else 0) or 0))
                 self._meta_set("last_trained_at", started)
             if str(source or "").startswith("auto"):
                 att = self._meta_get("auto_train_attempt", {}) or {}
@@ -3826,6 +4142,43 @@ class PreferenceStore:
     def training_state(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._train_state)
+
+    def _build_taste_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],
+                             samples: Optional[List[Dict[str, Any]]] = None) -> str:
+        """品味模型的自然语言理解报告：只描述风格簇的气质感与喜好边界，不列曲名、不暴露技术指标。"""
+        like_cs = [c for c in (weights.get("clusters") or []) if isinstance(c, dict)]
+        neg_cs = [c for c in (weights.get("negClusters") or []) if isinstance(c, dict)]
+
+        def _names(cs, limit=4):
+            formal = [c for c in cs if str(c.get("status") or "") != "disabled"
+                      and (c.get("members") or [])]
+            formal.sort(key=lambda c: (-(1 if c.get("status") == "formal" else 0), -len(c.get("members") or [])))
+            return ["「%s」（%d 首）" % (str(c.get("name") or "未命名簇"), len(c.get("members") or []))
+                    for c in formal[:limit]]
+
+        liked_names = _names(like_cs, 4)
+        dis_names = _names(neg_cs, 3)
+        n_pos = int(meta.get("n_pos") or sum(len(c.get("members") or []) for c in like_cs))
+        n_neg = int(meta.get("n_neg") or sum(len(c.get("members") or []) for c in neg_cs))
+        lines = []
+        lines.append("我目前对你的理解：你喜欢 %d 首歌、明确不喜欢 %d 首，这些喜好没有被揉成一个平均口味，"
+                     "而是按音色、节奏、器乐与人声气质分成了 %d 个风格簇。" % (
+                         n_pos, n_neg, len([c for c in like_cs if str(c.get("status") or "") != "disabled" and (c.get("members") or [])])))
+        if liked_names:
+            lines.append("你喜欢的风格包括 " + "、".join(liked_names) +
+                         (" 等，越往后打星，这些簇会继续细分、合并，名字也会跟着声音气质更新。" if n_pos > 8
+                          else " 等；样本还不多，多打几首歌的星会让每个风格簇更有代表性。"))
+        else:
+            lines.append("你的喜欢风格还在积累，给一些打动你的歌打星后，这里会按风格自动长出簇。")
+        if dis_names:
+            lines.append("你不太喜欢的是 " + "、".join(dis_names) +
+                         " 这类感觉：只有一首歌同时贴近这些差评风格、又明显离你喜欢的风格更远时，才会被判为不喜欢。")
+        else:
+            lines.append("目前还没有明确的差评风格簇，所以暂时不会轻易把歌判为不喜欢。")
+        lines.append("每个风格簇都有一个偏意境的风格名（来自你喜欢的器乐、人声与整体氛围），不是参数标签；"
+                     "你可以在「风格簇管理」里给簇改名、把相近的簇合并（合并后会一直锁在一起）、停用某个簇，"
+                     "或把误归进来的曲目移出这个簇。重训时会保留这些管理结果，并记录新簇、合并、拆分与淘汰的变化。")
+        return "\n".join(lines)
 
     def _build_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],
                        samples: List[Dict[str, Any]]) -> str:
@@ -4536,6 +4889,7 @@ class PreferenceStore:
             active = self._report_model()
             last_train_event = int(self._meta_get("last_train_event_id", 0) or 0)
             new_since = sum(1 for l in labels if int(l["event_id"]) > last_train_event) if active else len(labels)
+            pending_train = self.pending_train_count()
             model_count = int(c.execute(
                 "SELECT COUNT(*) FROM models WHERE encoder=?", (MODEL_VERSION,)
             ).fetchone()[0])
@@ -4578,7 +4932,11 @@ class PreferenceStore:
                 "unavailable": unavailable, "archiveCount": archive_count,
                 "semanticEmbedded": semantic_embedded,
                 "newSinceTrain": new_since,
+                "pendingTrain": pending_train,
             },
+            "pendingTrain": pending_train,
+            "pendingDetail": self.pending_train_detail(),
+            "lastTrainedAt": float(self._meta_get("last_trained_at", 0) or 0),
             "labels": labels_by_path,
             "training": self.training_state(),
             # 只返回最近一次 5 分钟调度的电池快照，不在每次状态请求时探测电池。
@@ -4590,6 +4948,9 @@ class PreferenceStore:
                      "threshold": threshold, "canAuto": bool(eligible and auto_enabled),
                      "lastCheckAt": sched.get("lastCheckAt", 0),
                      "nextCheckAt": sched.get("nextCheckAt", 0),
+                     "pendingTrain": pending_train,
+                     "cpuIdle": bool(last_check.get("cpuIdle")) if last_check else False,
+                     "cpuLoad": last_check.get("loadPerCpu") if last_check else None,
                      "lastCheck": last_check},
             "offline": {"counts": offline_counts,
                         "workerRunning": self._offline_worker_running()},
@@ -4694,15 +5055,19 @@ class PreferenceStore:
                     pass
 
     def scheduler_tick(self, trigger: str = "timer",
-                       battery_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """一次调度判断：读一次电池，满足“充电且 SOC > 80%”才触发自动训练或离线分析。"""
+                       battery_override: Optional[Dict[str, Any]] = None,
+                       cpu_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """一次低频调度：读电池 + 系统 CPU 负载；充电、SOC > 阈值且系统空闲才自动训练/离线分析。"""
         cfg = self.scheduler_config()
         bat = read_battery_state(battery_override)
+        cpu = self.read_cpu_load(cpu_override)
         percent = float(bat.get("percent") or 0.0)
         eligible = bool(bat.get("charging") and percent > cfg["socMin"])
         now = time.time()
         last = {"at": now, "charging": bool(bat.get("charging")), "percent": round(percent, 1),
-                "eligible": eligible, "trigger": str(trigger), "source": bat.get("source", "")}
+                "eligible": eligible, "trigger": str(trigger), "source": bat.get("source", ""),
+                "cpuIdle": bool(cpu.get("idle")), "loadPerCpu": cpu.get("perCpu"),
+                "cpuCores": cpu.get("cores"), "cpuThreshold": cpu.get("threshold")}
         with self._scheduler_lock:
             st = self._sched_state()
             st["lastCheckAt"] = now
@@ -4713,7 +5078,7 @@ class PreferenceStore:
             st["socMin"] = cfg["socMin"]
             self._sched_save(st)
         out: Dict[str, Any] = {"ok": True, "at": now, "eligible": eligible, "battery": bat,
-                               "socMin": cfg["socMin"], "actions": []}
+                               "cpu": cpu, "socMin": cfg["socMin"], "actions": []}
         if not eligible:
             reason = ("未触发：设备未在充电" if not bat.get("charging")
                       else "未触发：电量 %.0f%% 未高于 %d%%" % (percent, int(cfg["socMin"])))
@@ -4722,7 +5087,7 @@ class PreferenceStore:
             return out
         # 自动训练优先：新模型才能用于离线文件夹分析；训练进行中不启动队列。
         try:
-            dec = self._auto_train_decision(now)
+            dec = self._auto_train_decision(now, cpu=cpu)
             if dec.get("start"):
                 res = self.start_training(force=True, source="auto_offline")
                 if res.get("ok"):
@@ -4737,6 +5102,12 @@ class PreferenceStore:
                         self._meta_set("auto_train_attempt", att)
                     self._set_sched_outcome("自动训练未启动：%s" % (res.get("error") or "未知原因"))
                 out["autoTrain"] = dec
+                return out
+            if dec.get("cpuIdle") is False and self.pending_train_count() > 0:
+                # 有待训练变化但系统正忙：先等空闲更新模型，不让离线分析抢跑
+                out["autoTrain"] = dec
+                out["reason"] = str(dec.get("reason") or "系统正忙，稍后先更新模型")
+                self._set_sched_outcome(out["reason"])
                 return out
         except Exception as e:
             _log("auto train decision failed: %s" % e)
@@ -4760,9 +5131,17 @@ class PreferenceStore:
         self._set_sched_outcome(out["reason"])
         return out
 
-    def _auto_train_decision(self, now: Optional[float] = None) -> Dict[str, Any]:
+    def _auto_train_decision(self, now: Optional[float] = None,
+                             cpu: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """自动更新只做「低频、设备空闲时跟上你的最新打星」：
+
+        - 待训练数只是提醒（展示给用户，让用户随时能手动训练），不是门槛；
+        - 触发条件：有新变化 + 已开启自动更新 + 充电且 SOC 达标（调用方已判断）+ 系统 CPU 空闲
+          （看系统负载而不是 app 内是否在播放）+ 不在训练/离线任务中；
+        - 同一批样本失败后不反复重试，等用户新增评价后再试。
+        """
         if not bool(self._meta_get("auto_train", True)):
-            return {"start": False, "reason": "自动训练已关闭"}
+            return {"start": False, "reason": "自动更新已关闭"}
         if self.training_state().get("running"):
             return {"start": False, "reason": "训练进行中"}
         if self._offline_worker_running():
@@ -4771,18 +5150,20 @@ class PreferenceStore:
         if len(labels) < MIN_TRAIN_SAMPLES:
             return {"start": False, "reason": "评价样本不足"}
         active = self.active_model()
-        last_train_event = int(self._meta_get("last_train_event_id", 0) or 0)
-        new_since = (sum(1 for l in labels if int(l["event_id"]) > last_train_event)
-                     if active else len(labels))
-        threshold = int(self._meta_get("auto_threshold", 8) or 8)
-        if new_since < threshold:
-            return {"start": False, "reason": "新增样本不足（%d/%d）" % (new_since, threshold)}
+        pending = self.pending_train_count()
+        if active is not None and pending <= 0:
+            return {"start": False, "reason": "没有新的打星变化（待训练 0）"}
+        cpu = cpu if isinstance(cpu, dict) else self.read_cpu_load()
+        if not cpu.get("idle"):
+            return {"start": False, "reason": "系统正忙（CPU 负载偏高），稍后再试",
+                    "cpuIdle": False, "loadPerCpu": cpu.get("perCpu")}
         max_event = max([int(l["event_id"]) for l in labels] or [0])
         attempt = self._meta_get("auto_train_attempt", {})
         if isinstance(attempt, dict) and int(attempt.get("eventId") or -1) == max_event and attempt.get("ok") is False:
             return {"start": False, "reason": "上次相同样本训练失败，等待新增评价后再试"}
         self._meta_set("auto_train_attempt", {"eventId": max_event, "at": now or time.time(), "ok": None})
-        return {"start": True, "newSince": new_since, "eventId": max_event, "threshold": threshold}
+        return {"start": True, "newSince": pending, "pendingTrain": pending,
+                "eventId": max_event, "cpuIdle": True, "loadPerCpu": cpu.get("perCpu")}
 
     def _offline_worker_running(self) -> bool:
         th = self._offline_thread

@@ -264,7 +264,14 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
             meta = {}
     w = m.get('weights') or {}
     algo = str(w.get('algo') or '')
-    return str(meta.get('modelArch') or '') == MODEL_ARCH or algo in (SUB_ALGO, MAIN_ALGO)
+    arch = str(meta.get('modelArch') or '') or str(w.get('modelArch') or '')
+    # v6 品味模型（多风格簇原型记忆）与 v5 风格参考模型都算当前架构；
+    # 旧 v5 主模型（main_mlp_v5 / v5-neural）视为旧架构，触发后台无损重训升级。
+    if arch == 'v6-taste-map' or algo == 'taste_map_v1':
+        return True
+    if algo == SUB_ALGO:
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +716,12 @@ def aggregate_votes(vote_detail: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     (r if isinstance(r, dict) and 'title' in r else {'title': str(r)[:40], 'sim': 0.0})
                     for r in v.get('refTop')[:2]
                 ]
+        else:
+            # 品味模型的结构化解释（命中的自然语言风格簇 + 一句话原因）随票一起保留
+            for fld in ('clusterId', 'clusterName', 'clusterStatus', 'explainKind',
+                        'explain', 'competingName'):
+                if v.get(fld):
+                    item[fld] = v.get(fld)
         kept.append(item)
 
     lv = sum(1 for v in kept if v['vote'] == 'liked')
@@ -748,7 +761,13 @@ def aggregate_votes(vote_detail: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
     style_only = bool(bucket == 'liked' and main_vote != 'liked' and sub_recs)
     conf = round(max(like_score, dislike_score) if bucket != 'uncertain' else (main_lp or 50.0), 1)
-    return {
+    explain_fields = {}
+    if main_v:
+        for fld in ('clusterId', 'clusterName', 'clusterStatus', 'explainKind',
+                    'explain', 'competingName'):
+            if main_v.get(fld):
+                explain_fields[fld] = main_v.get(fld)
+    out = {
         'voteDetail': kept,
         'likedVotes': lv, 'dislikedVotes': dv, 'modelCount': len(kept),
         'bucket': bucket, 'mainVote': main_vote,
@@ -762,3 +781,12 @@ def aggregate_votes(vote_detail: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         'predictedRating': round(like_score / 20.0, 2),
         'confidence': conf,
     }
+    if explain_fields:
+        out['explainKind'] = explain_fields.get('explainKind') or ''
+        out['explain'] = explain_fields.get('explain') or ''
+        out['clusterId'] = explain_fields.get('clusterId') or ''
+        out['clusterName'] = explain_fields.get('clusterName') or ''
+        out['clusterStatus'] = explain_fields.get('clusterStatus') or ''
+        if explain_fields.get('competingName'):
+            out['competingName'] = explain_fields.get('competingName')
+    return out

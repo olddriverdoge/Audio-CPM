@@ -130,7 +130,7 @@
     }
     return '<div class="space-models">' + models.map(m => {
       const isPub = m.status === 'published';
-      const kindTxt = m.kind === 'sub' ? '子模型' : '主模型';
+      const kindTxt = m.kind === 'sub' ? '风格模型' : '品味模型';
       const title = m.name || m.version || ('模型 #' + m.id);
       const meta = kindTxt + ' · ' + (m.encoder || '') + (m.createdAt ? ' · ' + fmtTime(m.createdAt) : '');
       const delBtn = '<button type="button" class="space-btn danger" data-space-action="pref_model" data-model-id="' +

@@ -559,7 +559,7 @@ details.pref-result-sec:not([open]) > summary.pref-result-head::before{content:'
 .pref-model-track-star{flex:0 0 auto; color:var(--state-queued); font-size:var(--fs-caption)}
 .pref-model-dislike-note{color:var(--muted); font-size:var(--fs-caption); margin-top:8px; line-height:1.5}
 
-/* ---- 多模型：子模型曲库勾选流 ---- */
+/* ---- 多模型：风格模型曲库勾选流 ---- */
 .pref-overlay.picking{pointer-events:none; background:transparent; justify-content:flex-end; align-items:flex-start;}
 .pref-overlay.picking .pref-sheet{pointer-events:auto; width:min(92vw,400px); margin:12px; box-shadow:0 14px 40px var(--scrim-55);}
 .pref-model-libflow{display:flex; flex-direction:column; gap:8px;}
@@ -833,3 +833,65 @@ button.pref-danger-solid{background:rgba(220,38,38,.9)!important; color:#fff!imp
 .lib-row-ico.thumb{position:relative;overflow:hidden}
 .lib-row-ico.thumb .lib-ico-fb{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
 .lib-row-ico.thumb .lib-thumb{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+
+/* ---------- v6 品味模型：待训练提醒、投票解释、风格簇管理 ---------- */
+.pref-pending-bar{
+  display:flex; align-items:center; gap:8px; padding:8px 10px; margin-bottom:8px;
+  border:1px solid var(--glass-8); border-radius:8px; background:var(--glass-4);
+  font-size:var(--fs-caption); color:var(--text);
+}
+.pref-pending-bar.has-pending{border-color:var(--warn-28); background:var(--warn-10)}
+.pref-pending-txt{flex:1 1 auto; min-width:0; line-height:1.45}
+.pref-pending-txt b{color:var(--text-strong); font-size:var(--fs-detail)}
+.pref-pending-note{color:var(--muted)}
+.pref-pending-bar .small{flex:0 0 auto}
+.pref-vote-model em.em-explain{
+  flex:1 1 auto; margin-left:0; white-space:normal; text-align:left; line-height:1.4;
+  font-size:var(--fs-caption); color:var(--text);
+}
+.pref-cluster-overlay{
+  position:fixed; inset:0; z-index:2147483100; background:rgba(2,6,16,.62);
+  display:flex; align-items:flex-end; justify-content:center; padding:0;
+}
+.pref-cluster-overlay.hidden{display:none}
+.pref-cluster-sheet{
+  width:min(560px, 100vw); max-height:88vh; overflow:auto; box-sizing:border-box;
+  background:var(--panel2); color:var(--text); border:1px solid var(--border-strong);
+  border-radius:14px 14px 0 0; padding:12px 12px calc(14px + env(safe-area-inset-bottom, 0px));
+  display:flex; flex-direction:column; gap:8px;
+}
+.pref-cluster-sheet-head{display:flex; align-items:center; gap:8px}
+.pref-cluster-sheet-head b{flex:1 1 auto; font-size:var(--fs-sub); color:var(--text-strong)}
+.pref-cluster-sheet-sub{color:var(--muted); font-size:var(--fs-caption); line-height:1.55}
+.pref-cluster-sheet-sub b{color:var(--text-strong)}
+.pref-cluster-sec-title{display:flex; align-items:center; gap:6px; margin-top:4px; color:var(--text-strong); font-size:var(--fs-detail); font-weight:600}
+.pref-cluster-sec-title span{color:var(--muted); font-size:var(--fs-tiny); font-weight:400}
+.pref-cluster-card{
+  display:flex; flex-direction:column; gap:6px; padding:9px 10px;
+  background:var(--glass-4); border:1px solid var(--glass-8); border-radius:9px;
+}
+.pref-cluster-card.is-disabled{opacity:.62}
+.pref-cluster-head{display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+.pref-cluster-name{color:var(--text-strong); font-size:var(--fs-detail)}
+.pref-cluster-chip{font-size:var(--fs-tiny); line-height:1.2; padding:1px 6px; border-radius:999px; border:1px solid var(--glass-8); color:var(--muted)}
+.pref-cluster-chip.st-formal{color:var(--state-done); border-color:var(--state-done-bd); background:var(--state-done-bg)}
+.pref-cluster-chip.st-seed{color:var(--state-queued); border-color:var(--warn-28); background:var(--warn-10)}
+.pref-cluster-chip.st-disabled{color:var(--muted); border-color:var(--muted-30)}
+.pref-cluster-chip.locked{color:var(--accent-text); border-color:var(--accent-30); background:var(--accent-10)}
+.pref-cluster-count{margin-left:auto; color:var(--muted); font-size:var(--fs-tiny)}
+.pref-cluster-act{width:100%; color:var(--muted); font-size:var(--fs-tiny)}
+.pref-cluster-btns{display:flex; gap:6px; flex-wrap:wrap}
+.pref-cluster-btns .small{min-height:32px}
+.pref-cluster-rename-input{
+  flex:1 1 auto; min-width:120px; padding:5px 8px; border-radius:6px;
+  border:1px solid var(--border-strong); background:var(--glass-4); color:var(--text-strong); font-size:var(--fs-detail);
+}
+.pref-cluster-details summary{cursor:pointer; color:var(--muted); font-size:var(--fs-caption); padding:2px 0}
+.pref-cluster-members{display:flex; flex-direction:column; gap:4px; margin-top:4px}
+.pref-cluster-member{display:flex; align-items:center; gap:6px; padding:5px 6px; border-radius:6px; background:var(--glass-4)}
+.pref-cluster-member.muted{color:var(--muted); font-size:var(--fs-caption)}
+.pref-cluster-mtitle{flex:1 1 auto; min-width:0; font-size:var(--fs-caption); color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-cluster-mtitle i{font-style:normal; color:var(--muted); margin-left:4px}
+.pref-cluster-empty{color:var(--muted); font-size:var(--fs-caption); padding:4px 2px}
+.pref-cluster-foot{display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; padding-top:8px; border-top:1px solid var(--glass-8)}
+.pref-cluster-foot .small{flex:1 1 auto; min-height:38px}

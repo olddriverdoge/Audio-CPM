@@ -706,22 +706,22 @@
       <div class="pref-counts" id="pref-counts">正在读取本地数据…</div>
       <div class="pref-voters" id="pref-voters"></div>
       <div class="pref-train-status" id="pref-train-status"></div>
-      <label class="pref-auto"><input type="checkbox" id="pref-auto-train" checked> 充电且电量&gt;80% 时自动重训主模型</label>
+      <label class="pref-auto"><input type="checkbox" id="pref-auto-train" checked> 充电、电量充足且手机空闲时，低频自动跟上你的最新打星（只看系统 CPU 负载，不看你是否在播放）</label>
     </div>
     <div class="pref-card">
       <div class="pref-section-title">我的模型
-        <button type="button" class="small primary" id="pref-model-add-btn">新建子模型</button>
+        <button type="button" class="small primary" id="pref-model-add-btn">新建风格模型</button>
       </div>
       <div class="pref-models-filter" id="pref-models-filter">
         <span class="seg" id="pref-models-kind-filter">
           <button type="button" data-mf-kind="all" class="active">全部</button>
-          <button type="button" data-mf-kind="main">主模型</button>
-          <button type="button" data-mf-kind="sub">子模型</button>
+          <button type="button" data-mf-kind="main">品味模型</button>
+          <button type="button" data-mf-kind="sub">风格模型</button>
         </span>
         <input type="text" id="pref-models-search" maxlength="24" placeholder="按命名筛选，便于重复训练">
       </div>
       <div class="pref-models-list" id="pref-models-list"></div>
-      <div class="pref-models-hint"><b>主模型（全局唯一）</b>：自动全选你的全部打星曲目 + 共享差评，决定整体喜欢/不喜欢。<br><b>子模型</b>：只学你指定的文件夹歌单风格，只投 👍 风格推荐或弃权、绝不投 👎（👎 只由主模型/你的差评决定）；训练时同样导入共享差评作负样本，重新训练自动带上歌单新增歌曲。所有模型<b>训练完自动参与打分</b>，也可「暂停打分」。</div>
+      <div class="pref-models-hint"><b>品味模型（全局唯一）</b>：记住你各种喜欢的风格簇，样本越多越懂你；它结合「最像哪个喜欢的风格簇」和「是否明显更像某个不喜欢的风格簇」来判断 👍 / 👎，并能用一句人话说清为什么。<br><b>风格模型</b>：只学你指定的文件夹歌单风格，只投 👍 风格推荐或弃权，绝不投 👎。所有模型<b>训练完自动参与打分</b>，也可「暂停打分」。</div>
     </div>
     <div class="pref-card">
       <div class="pref-section-title">AI 对我的理解 <span class="pref-report-from" id="pref-report-from"></span></div>
@@ -983,11 +983,11 @@ WebDAV 支持浏览 / 播放 / 元数据 / 下载（后续）与远端内部移�
   </div>
 </div>
 
-<!-- 多模型：口味模型选曲设置 / 主模型曲目查看（全屏选曲页由 JS 动态挂载到 body） -->
+<!-- 多模型：风格模型选曲设置 / 品味模型曲目查看（全屏选曲页由 JS 动态挂载到 body） -->
 <div class="pref-overlay hidden" id="pref-model-overlay" role="dialog" aria-modal="true" aria-label="模型设置">
   <div class="pref-sheet pref-model-sheet">
     <div class="pref-sheet-head">
-      <b id="pref-model-title">新建子模型</b>
+      <b id="pref-model-title">新建风格模型</b>
       <button type="button" class="small" id="pref-model-close" title="关闭">✕</button>
     </div>
     <div class="pref-model-body">

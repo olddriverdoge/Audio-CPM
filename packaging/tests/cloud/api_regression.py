@@ -16,6 +16,7 @@ import os
 import shutil
 import struct
 import time
+import re
 import wave
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -913,18 +914,22 @@ class ApiRegression:
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(int(mm.get("embedding_dim") or 0) == 128 and
-                         int(mm.get("embedding_dim_max") or 0) == 128,
-                         f"v3 embedding should be 128-dim: {mm}")
-            self.require(64 <= int(mm.get("model_in_dim") or 0) <= 200 and
-                         16 <= int(mm.get("hidden_dim") or 0) <= 64,
-                         f"adaptive model dims invalid: {mm}")
+            self.require(mm.get("modelArch") == "v6-taste-map" and mm.get("algo") == "taste_map_v1",
+                         f"active main model should be v6 taste-map: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(int(mm.get("clusterCount") or 0) >= 1 and
+                         int(mm.get("negClusterCount") or 0) >= 1,
+                         f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
+            cs = mm.get("clusterSummary") or []
+            self.require(all(c.get("name") and c.get("kind") in ("like", "dislike") for c in cs),
+                         f"cluster summary missing natural names: {cs}")
+            self.require(all("·" in (c.get("name") or "") and not any(ch.isdigit() for ch in (c.get("name") or ""))
+                             for c in cs),
+                         f"style clusters should be named in natural language: {cs}")
+            self.require("风格簇" in summary and "喜欢的风格" in summary,
+                         f"taste summary should explain style clusters: {summary[:240]}")
             self.require(mm.get("semantic_version") == "yamnet-embed-tflite-2" and
                          int(mm.get("concept_dim") or 0) >= 15,
-                         f"v4 semantic concept bottleneck missing: {mm}")
-            self.require(int(mm.get("model_in_dim") or 0) ==
-                         int(mm.get("acoustic_dim") or 0) + int(mm.get("concept_dim") or 0),
-                         f"model input dims mismatch: {mm}")
+                         f"semantic concept vector missing: {mm}")
             self.require(int((st.get("counts") or {}).get("semanticEmbedded") or 0) >= 4,
                          f"YAMNet semantic cache not populated: {st.get('counts')}")
             self.require(int(mm.get("summaryVersion") or 0) >= 2, f"summary report version missing: {mm}")
@@ -1796,6 +1801,108 @@ class ApiRegression:
 
         self.check("re-starring a disliked track refreshes cached analysis after retrain", restarred_track_re_scored_after_retrain)
 
+        def taste_clusters_explain_and_manage():
+            lst = self.jget("/api/preference/models")
+            main = next(m for m in (lst.get("models") or []) if m.get("kind") != "sub")
+            mid = int(main["id"])
+            self.require(main.get("isTaste") is True and int(main.get("clusterCount") or 0) >= 1,
+                         f"main model should expose taste cluster metadata: {main}")
+            cl0 = self.jget("/api/preference/taste/clusters")
+            self.require(cl0.get("ok") is True and len(cl0.get("clusters") or []) >= 2,
+                         f"taste clusters list missing: {cl0}")
+            for c in cl0["clusters"]:
+                nm = str(c.get("name") or "")
+                self.require(bool(nm) and "bpm" not in nm.lower() and
+                             not any(ch.isdigit() for ch in nm),
+                             f"cluster name should be natural language without technical tokens: {nm}")
+
+            def cached_state():
+                return self.jget("/api/preference/analysis_cache", params={
+                    "dir": fx["pref_dir"], "includeSubdirs": "1"}).get("state") or {}
+
+            def find_explained_row():
+                stc = cached_state()
+                for b in ("liked", "disliked", "uncertain"):
+                    for row in stc.get(b) or []:
+                        main_v = next((v for v in (row.get("voteDetail") or [])
+                                       if v.get("kind") == "main"), None)
+                        if main_v and main_v.get("explain") and main_v.get("clusterName"):
+                            return row, main_v
+                return None, None
+
+            row0, mv0 = find_explained_row()
+            self.require(row0 is not None and mv0 is not None,
+                         "analysis cache rows should carry natural-language explanation from taste model")
+            self.require("「" in mv0["explain"] and "「" in ("「%s」" % mv0["clusterName"]),
+                         f"explanation should name the matched style cluster: {mv0}")
+            self.require(not re.search(r"%|阈值|维度|相似度\d", str(mv0.get("explain") or "")),
+                         f"explanation leaked technical tokens: {mv0.get('explain')}")
+            target_cid = mv0["clusterId"]
+            target_name = mv0["clusterName"]
+            rename_to = "夜色温柔"
+            r = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "rename", "id": target_cid, "name": rename_to})
+            self.require(r.get("ok") is True and any(c["id"] == target_cid and c["name"] == rename_to and
+                                                     c.get("userNamed") for c in r.get("clusters") or []),
+                         f"rename cluster failed: {r}")
+            row1, mv1 = find_explained_row()
+            self.require(mv1 and any(v.get("clusterName") == rename_to and rename_to in (v.get("explain") or "")
+                                     for v in (row1.get("voteDetail") or []) if v.get("kind") == "main"),
+                         f"rename should immediately refresh cached explanation: {mv1}")
+
+            likes = [c for c in r["clusters"] if c["kind"] == "like" and c["status"] != "disabled"]
+            others = [c for c in likes if c["id"] != target_cid]
+            self.require(bool(others), f"need another like cluster to merge: {likes}")
+            other = others[0]
+            total_n = int(next(c["count"] for c in likes if c["id"] == target_cid)) + int(other["count"])
+            mg = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "merge", "ids": [target_cid, other["id"]]})
+            merged = next((c for c in (mg.get("clusters") or []) if c["id"] == target_cid), None)
+            self.require(mg.get("ok") is True and merged is not None and merged.get("locked") is True and
+                         int(merged["count"]) == total_n,
+                         f"merge should lock and combine clusters: {merged} / {mg}")
+            self.require(not any(c["id"] == other["id"] for c in mg.get("clusters") or []),
+                         "merged-away cluster should disappear from active list")
+
+            tg = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "toggle", "id": target_cid, "disabled": True})
+            dis_c = next(c for c in tg["clusters"] if c["id"] == target_cid)
+            self.require(tg.get("ok") is True and dis_c["status"] == "disabled", f"disable cluster failed: {dis_c}")
+            tg2 = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "toggle", "id": target_cid, "disabled": False})
+            en_c = next(c for c in tg2["clusters"] if c["id"] == target_cid)
+            self.require(en_c["status"] != "disabled", f"re-enable cluster failed: {en_c}")
+
+            rm_fp = (en_c.get("members") or [{}])[0].get("fingerprint")
+            rm = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "remove_track", "id": target_cid, "fingerprint": rm_fp})
+            rm_c = next((c for c in (rm.get("clusters") or []) if c["id"] == target_cid), None)
+            self.require(rm.get("ok") is True and rm_c is not None and int(rm_c["count"]) == total_n - 1 and
+                         all(m.get("fingerprint") != rm_fp for m in rm_c.get("members") or []),
+                         f"remove track from cluster failed: {rm_c} / {rm}")
+
+            # 重训：人工改名与锁定合并保留，被移出的误入曲不会回到这个簇
+            tr = self.jpost("/api/preference/models/%d/train" % mid, {})
+            self.require(tr.get("ok") is True, f"retrain main after cluster ops failed to start: {tr}")
+            deadline = time.time() + 60
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.15)
+            self.require(t.get("phase") == "done", f"retrain after cluster ops failed: {t}")
+            cl1 = self.jget("/api/preference/taste/clusters")
+            kept = next((c for c in (cl1.get("clusters") or []) if c["id"] == target_cid), None)
+            self.require(kept is not None and kept.get("name") == rename_to and kept.get("userNamed") is True and
+                         kept.get("locked") is True,
+                         f"cluster rename & locked merge should persist across retrain: {kept}")
+            self.require(all(m.get("fingerprint") != rm_fp for m in kept.get("members") or []),
+                         f"removed misclassified track should not return to cluster after retrain: {kept}")
+            return "clusters: natural names, explanation refreshed on rename, merge locked, toggle, remove & retrain persistence"
+
+        self.check("taste model clusters: explanation, rename/merge/toggle/remove persist across retrain", taste_clusters_explain_and_manage)
+
         def auto_train_follows_same_gate():
             for ref, rating in ((fx["pref_like_a"], 4), (fx["pref_like_b"], 3)):
                 d = self.jpost("/api/preference/feedback", {
@@ -1811,13 +1918,28 @@ class ApiRegression:
             shutil.copytree(auto_src, auto_dir)
             add = self.jpost("/api/preference/offline/add", {"dir": f"local:{auto_dir}", "includeSubdirs": True})
             self.require(add.get("ok") is True and add.get("id"), f"auto gate add: {add}")
-            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": False, "percent": 99}})
+            busy_cpu = {"idle": False, "perCpu": 0.92}
+            idle_cpu = {"idle": True, "perCpu": 0.08}
+            chk = self.jpost("/api/preference/offline/check", {
+                "battery": {"charging": False, "percent": 99}, "cpu": idle_cpu})
             self.require((chk.get("tick") or {}).get("eligible") is False and
                          "train" not in ((chk.get("tick") or {}).get("actions") or []),
                          f"auto train should not run off-power: {chk.get('tick')}")
             self.require((self.jget("/api/preference/train/state").get("training") or {}).get("running") is False,
                          "training started without power gate")
-            chk = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 90}})
+            pend0 = self.jget("/api/preference/models").get("pendingTrain")
+            self.require(int(pend0 or 0) >= 1, f"pending train reminder should show new changes: {pend0}")
+            chk_busy = self.jpost("/api/preference/offline/check", {
+                "battery": {"charging": True, "percent": 90}, "cpu": busy_cpu})
+            tick_busy = chk_busy.get("tick") or {}
+            self.require(tick_busy.get("eligible") is True and
+                         "train" not in (tick_busy.get("actions") or []) and
+                         (tick_busy.get("cpu") or {}).get("idle") is False,
+                         f"auto train should wait when system CPU is busy: {tick_busy}")
+            self.require((self.jget("/api/preference/train/state").get("training") or {}).get("running") is False,
+                         "training started while system CPU was busy")
+            chk = self.jpost("/api/preference/offline/check", {
+                "battery": {"charging": True, "percent": 90}, "cpu": idle_cpu})
             tick = chk.get("tick") or {}
             self.require(tick.get("eligible") is True and "train" in (tick.get("actions") or []),
                          f"eligible should trigger auto training first: {tick}")
@@ -1834,7 +1956,10 @@ class ApiRegression:
             mid = self.jget("/api/preference/offline/status")
             self.require((mid.get("counts") or {}).get("waiting") == 1 and (mid.get("counts") or {}).get("done") == 0,
                          f"queue should stay waiting after train round: {mid.get('counts')}")
-            chk2 = self.jpost("/api/preference/offline/check", {"battery": {"charging": True, "percent": 90}})
+            self.require(int(self.jget("/api/preference/models").get("pendingTrain") or 0) == 0,
+                         "pending train reminder should reset after training")
+            chk2 = self.jpost("/api/preference/offline/check", {
+                "battery": {"charging": True, "percent": 90}, "cpu": idle_cpu})
             tick2 = chk2.get("tick") or {}
             self.require(tick2.get("eligible") is True and "analysis" in (tick2.get("actions") or []),
                          f"next eligible tick should start queued analysis: {tick2}")
@@ -1849,7 +1974,7 @@ class ApiRegression:
             c = end.get("counts") or {}
             self.require(c.get("done") == 1, f"queued analysis after auto training not done: {c} {end.get('tasks')}")
             self.jpost("/api/preference/offline/clear", {})
-            return "auto training follows charging + SOC gate, wins the round, then queue runs next tick"
+            return "auto training follows charging + SOC + system-CPU-idle gate, pending is reminder-only, wins the round, then queue runs next tick"
 
         self.check("auto training follows the same charging/SOC gate and yields to the queue", auto_train_follows_same_gate)
 

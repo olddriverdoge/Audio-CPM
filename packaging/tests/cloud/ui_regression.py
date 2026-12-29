@@ -4117,7 +4117,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                           mainTracksBtn: mains[0] && mains[0].querySelector('[data-model-act="tracks"]') ? mains[0].querySelector('[data-model-act="tracks"]').textContent : ''};
                 }""")
                 self.require(m_init["mainCount"] == 1 and m_init["firstIsMain"], f"exactly one main model and must be first card: {m_init}")
-                self.require("主模型 · 唯一" in m_init["mainTxt"] and not m_init["mainHasDel"], f"main card must show 主模型·唯一 and no delete button: {m_init}")
+                self.require("品味模型 · 唯一" in m_init["mainTxt"] and not m_init["mainHasDel"], f"main card must show 品味模型·唯一 and no delete button: {m_init}")
                 self.require("查看曲目" in m_init["mainTracksBtn"], f"main card tracks button must be 查看曲目: {m_init}")
 
                 page.locator('#pref-models-kind-filter [data-mf-kind="sub"]').click()
@@ -4130,7 +4130,36 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                              "main filter must show only the single main card")
                 page.locator('#pref-models-kind-filter [data-mf-kind="all"]').click()
                 page.wait_for_timeout(150)
-                self.check("unique main model pinned first with 主模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, no delete, filters OK")
+                self.check("unique main model pinned first with 品味模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, no delete, filters OK")
+
+                # 1b. v6 品味模型：待训练提醒条 + 立即训练按钮 + 风格簇管理面板
+                pend_info = page.evaluate("""() => {
+                  const bar = document.querySelector('.pref-pending-bar');
+                  return {exists: !!bar, txt: bar ? bar.textContent : '',
+                          btn: !!(bar && bar.querySelector('[data-model-act="pendtrain"]')),
+                          clusterBtn: !!document.querySelector('.pref-model-item[data-model-kind="main"] [data-model-act="clusters"]')};
+                }""")
+                self.require(pend_info["exists"] and pend_info["btn"] and "待训练" in pend_info["txt"],
+                             f"pending-train reminder bar with manual train button missing: {pend_info}")
+                self.require(pend_info["clusterBtn"], "main taste model card must expose 风格簇管理 button")
+                page.locator('.pref-model-item[data-model-kind="main"] [data-model-act="clusters"]').click()
+                page.wait_for_selector('#pref-cluster-overlay:not(.hidden) .pref-cluster-card', timeout=6000)
+                page.wait_for_timeout(200)
+                csheet = page.evaluate("""() => {
+                  const ov = document.getElementById('pref-cluster-overlay');
+                  const cards = Array.from(ov.querySelectorAll('.pref-cluster-card'));
+                  const r = ov.querySelector('.pref-cluster-sheet').getBoundingClientRect();
+                  return {n: cards.length, txt: ov.textContent || '',
+                          names: cards.map(c => (c.querySelector('.pref-cluster-name') || {}).textContent || ''),
+                          inView: r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 2};
+                }""")
+                self.require(csheet["n"] >= 2 and "风格簇管理" in csheet["txt"] and "喜欢的风格簇" in csheet["txt"],
+                             f"cluster manager sheet should list like/dislike clusters: {csheet}")
+                self.require(csheet["inView"] and all(not any(ch.isdigit() for ch in n) for n in csheet["names"]),
+                             f"cluster sheet should fit viewport and use natural cluster names: {csheet}")
+                page.locator('#pref-cluster-overlay [data-cact="close"]').click()
+                page.wait_for_selector("#pref-cluster-overlay", state="hidden", timeout=3000)
+                self.check("taste model panel: pending reminder + manual train, cluster manager sheet lists natural-named clusters", lambda: f"cards={csheet['n']}")
 
                 # 2. 全屏选曲页：层级最顶、全选绑定、全选本页、单首排除记忆、取消零副作用
                 page.locator("#pref-model-add-btn").click()
@@ -4358,6 +4387,10 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 self.require(pop["n"] >= 2 and pop["secCount"] == 3, f"popover should list voter rows in 3 sections (👍/👎/—): {pop}")
                 self.require(sorted(pop["names"]) == expected_names, f"popover model names must match actual voting models: pop={sorted(pop['names'])} expected={expected_names}")
                 self.require("不喜欢" not in pop["txt"] and "喜欢" not in pop["txt"], f"popover must not use Chinese 喜欢/不喜欢: {pop['txt'][:240]}")
+                explain_rows = page.evaluate("""() => Array.from(document.querySelectorAll('#pref-vote-pop .pref-vote-model em.em-explain')).map(e => e.textContent || '')""")
+                self.require(len(explain_rows) >= 1 and all("「" in t for t in explain_rows) and
+                             all(not re.search(r"%|阈值|维度", t) for t in explain_rows),
+                             f"taste model popover should explain with natural style cluster, no technical tokens: {explain_rows}")
                 self.require(pop["rect"]["l"] >= -1 and pop["rect"]["t"] >= -1 and pop["rect"]["r"] <= pop["rect"]["w"] + 1 and pop["rect"]["b"] <= pop["rect"]["h"] + 1,
                              f"vote popover must stay inside viewport: {pop['rect']}")
                 sub_dislike_rows = [x for x in pop["rows"] if x["isSub"] and "排斥" in x["text"]]
