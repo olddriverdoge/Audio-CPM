@@ -3461,10 +3461,7 @@ class PreferenceStore:
                             continue
                         if not isinstance(data, dict):
                             continue
-                        # 严格度切换只原地重算「投票权重版本未过期」的缓存；模型重训过的历史缓存保留原样并继续标 stale
-                        vs0 = str(data.get("votingSignature") or "")
-                        if vs0 and vs0 != new_vsig:
-                            continue
+                        # 重训后也使用缓存特征重新评分；不重新解码音频。
                         items = []
                         seen_p = set()
                         for b in ("liked", "disliked", "uncertain"):
@@ -3759,12 +3756,12 @@ class PreferenceStore:
                 "done": done_units, "total": max(done_units, done_units), "error": "",
                 "modelId": mid, "finishedAt": time.time(),
             })
-            # 重训后权重版本已变：保留历史分析结果不动，由缓存读取时按 votingSignature 比对自然标记 stale=True 提示用户重新分析；
-            # 只清打分上下文缓存，保证新分析与实时打星立即用上新权重。
+            # 权重更新后清理投票上下文，并使用已缓存的特征刷新历史评分。
             try:
                 self._voter_ctx_cache.clear()
             except Exception:
                 pass
+            self._rescore_cached_rows_async()
         except Exception as e:
             _log("model train failed (%s): %s" % (mid, e))
             self._train_state.update({
