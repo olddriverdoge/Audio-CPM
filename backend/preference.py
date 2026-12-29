@@ -1363,7 +1363,7 @@ def _model_vote(kind: str, lp: float, dp: float, has_pos: bool, has_neg: bool) -
 
 def _auto_main_name(n: Any) -> bool:
     t = str(n or "").strip()
-    return (not t) or t == "原模型" or t == "主模型" or bool(re.match(r"^pref-\d{8}", t))
+    return (not t) or t == "原模型" or t == "主模型" or t == "品味模型" or bool(re.match(r"^pref-\d{8}", t))
 
 
 def _bucket_from_vote_counts(lv: int, dv: int) -> str:
@@ -2257,7 +2257,7 @@ class PreferenceStore:
         if not model:
             return {"ok": False, "error": "模型不存在"}
         if model.get("kind") != "sub":
-            return {"ok": False, "error": "只有子模型绑定文件夹歌单，主模型训练时自动同步全部打星曲目"}
+            return {"ok": False, "error": "只有风格模型绑定文件夹歌单，品味模型训练时自动同步全部打星曲目"}
         sync = self._sync_submodel_sources(int(mid), persist=True)
         return {"ok": True, "model": self._get_model_by_id(int(mid)),
                 "added": sync["added"], "removed": sync["removed"],
@@ -2750,7 +2750,7 @@ class PreferenceStore:
         nm = str(name or "").strip()
         kd = str(kind or "sub").strip()
         if kd not in ("main", "sub"):
-            return {"ok": False, "error": "模型类型只能是主模型或子模型"}
+            return {"ok": False, "error": "模型类型只能是品味模型或风格模型"}
         if kd == "main":
             # 主模型全局唯一：任何「新建/训练主模型」请求都只指向同一个主模型，绝不产生第二个主模型
             entries = self._liked_entries()
@@ -2849,7 +2849,7 @@ class PreferenceStore:
             with _conn() as c:
                 c.execute(
                     "UPDATE models SET version='', weights='{}', meta='{}', summary_text='', "
-                    "name='主模型', kind='main', train_tracks=?, status='published', updated_at=? WHERE id=?",
+                    "name='品味模型', kind='main', train_tracks=?, status='published', updated_at=? WHERE id=?",
                     (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
             self._meta_set("default_main_model_id", int(mid))
             self._main_ensured_at = 0
@@ -2960,7 +2960,7 @@ class PreferenceStore:
                     )
                     target_id = int(cur.lastrowid)
             except Exception as e:
-                return {"ok": False, "error": "创建主模型失败：%s" % str(e)[:120]}
+                return {"ok": False, "error": "创建品味模型失败：%s" % str(e)[:120]}
         self._meta_set("default_main_model_id", int(target_id))
         try:
             with _conn() as c:
@@ -3526,13 +3526,13 @@ class PreferenceStore:
                           samples: List[Dict[str, Any]]) -> str:
         """子模型风格报告：音乐语言描述风格参考集特征、聚簇结构、冲突清洗与推荐口径，不列具体曲目名。"""
         lines = []
-        name = str(meta.get("modelName") or "风格子模型")
+        name = str(meta.get("modelName") or "风格模型")
         pos = [s for s in samples if s.get("kind") == "like"]
         n_ref = int(meta.get("refCount") or len(pos) or len(weights.get("refs") or []))
         k = int(meta.get("clusterCount") or len(weights.get("centroids") or []) or 1)
         cc = int(meta.get("conflictCount") or 0)
-        lines.append("这是你的风格偏好子模型「%s」。我目前对你的理解（只针对这个风格参考集）：它的职责是从曲库里挑出喜欢这个风格的曲目并投 👍，"
-                     "它不会替你投「不喜欢」——全局不喜欢始终由主模型结合你的差评判断。" % name[:30])
+        lines.append("这是你的风格模型「%s」。我目前对你的理解（只针对这个风格参考集）：它的职责是从曲库里挑出贴合这个风格的曲目并投 👍，"
+                     "它不会替你投「不喜欢」——整体不喜欢始终由品味模型结合你的差评来判断。" % name[:30])
         core_n = sum(1 for r in (weights.get("refs") or []) if int(r.get("rating") or 0) >= 4)
         lines.append("这个风格参考集共收录 %d 首参考曲目（其中 4–5 星核心曲目 %d 首，权重更高），归纳为 %d 个风格子簇%s。" % (
             n_ref, core_n, k, "；它允许同一个歌单风格里存在几种子类型（例如偏人声与偏器乐），而不会被强行揉成一个平均模板" if k > 1 else "，整体风格比较统一集中"))
@@ -3576,7 +3576,7 @@ class PreferenceStore:
         if not m:
             return {"ok": False, "error": "模型不存在"}
         if m["kind"] != "sub":
-            return {"ok": False, "error": "只有风格子模型支持调整严格度，主模型始终按你的真实星标整体把控"}
+            return {"ok": False, "error": "只有风格模型支持调整严格度，品味模型始终按你的真实星标整体把控"}
         w = dict(m["weights"] or {})
         if w.get("algo") != pref_models.SUB_ALGO:
             return {"ok": False, "code": "NEEDS_UPGRADE",
@@ -3607,14 +3607,14 @@ class PreferenceStore:
         if not m:
             return {"ok": False, "error": "模型不存在"}
         if m["kind"] != "sub":
-            return {"ok": False, "error": "「风格挑歌」只针对风格子模型；主模型整体喜好请在喜好分析里查看"}
+            return {"ok": False, "error": "「风格挑歌」只针对风格模型；品味模型的整体喜好请在喜好分析里查看"}
         w = m["weights"] or {}
         if w.get("algo") != pref_models.SUB_ALGO:
             return {"ok": False, "code": "NEEDS_UPGRADE",
-                    "error": "该子模型尚未升级为风格参考模型，请先点击「重新训练」"}
+                    "error": "该风格模型尚未升级为风格参考模型，请先点击「重新训练」"}
         vctx_list = self._prepare_voter_ctx([m])
         if not vctx_list:
-            return {"ok": False, "error": "子模型参考集不可用，请重新训练"}
+            return {"ok": False, "error": "风格模型参考集不可用，请重新训练"}
 
         cand_paths: List[str] = []
         if isinstance(paths, list) and paths:
@@ -4046,7 +4046,7 @@ class PreferenceStore:
                 if not pos_clean:
                     raise RuntimeError("所选风格曲目均与全局「不喜欢」冲突，已无法构成参考集，请重新挑选曲目")
                 if len(pos_clean) + len(disliked) < MIN_TRAIN_SAMPLES:
-                    raise RuntimeError("风格子模型至少需要 1 首参考曲目和 1 首对照曲目（共 2 首）")
+                    raise RuntimeError("风格模型至少需要 1 首参考曲目和 1 首对照曲目（共 2 首）")
                 self._train_state.update({"phase": "train",
                                           "message": "构建「%s」风格参考集与阈值校准…" % (name or "风格模型"),
                                           "done": len(pos_clean), "total": len(pos_clean)})
