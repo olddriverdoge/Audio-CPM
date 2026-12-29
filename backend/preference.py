@@ -3418,6 +3418,8 @@ class PreferenceStore:
                 updated_rows = 0
                 fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]]]]] = {}
 
+                incomplete = False
+
                 def rescore_item(it):
                     if not isinstance(it, dict) or it.get("pending"):
                         return it
@@ -3429,8 +3431,9 @@ class PreferenceStore:
                         except Exception:
                             fp = ""
                     if not fp:
+                        incomplete = True
                         return it
-                    nonlocal conn
+                    nonlocal conn, incomplete
                     if fp not in fp_rep_cache:
                         got = self._get_embedding(conn, fp)
                         vec = got[0] if got else None
@@ -3442,6 +3445,7 @@ class PreferenceStore:
                             fp_rep_cache[fp] = (pref_models.build_rep(vec or [], prof, sem), vec or [], prof, sem)
                     cached = fp_rep_cache[fp]
                     if not cached or not vctx_list:
+                        incomplete = True
                         return it
                     rep, vec, prof, sem = cached
                     agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
@@ -3462,6 +3466,7 @@ class PreferenceStore:
                         if not isinstance(data, dict):
                             continue
                         # 重训后也使用缓存特征重新评分；不重新解码音频。
+                        incomplete = False
                         items = []
                         seen_p = set()
                         for b in ("liked", "disliked", "uncertain"):
@@ -3473,7 +3478,7 @@ class PreferenceStore:
                                     continue
                                 seen_p.add(key)
                                 items.append(rescore_item(x))
-                        if not items:
+                        if not items or incomplete:
                             continue
                         liked = sorted([x for x in items if x.get("bucket") == "liked"],
                                        key=lambda x: (x.get("likeScore") or 0, x.get("predictedRating") or 0), reverse=True)
