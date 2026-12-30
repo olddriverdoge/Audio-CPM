@@ -18,6 +18,9 @@ function createLibraryPanel() {
   const fieldsEl = document.getElementById('lib-fields');
   const browseEl = document.getElementById('lib-browse');
   const crumbEl = document.getElementById('lib-crumb');
+  const metaBannerEl = document.getElementById('lib-meta-banner');
+  const metaTextEl = document.getElementById('lib-meta-text');
+  const metaConfirmBtn = document.getElementById('lib-meta-confirm');
   const scanBtn = document.getElementById('lib-scan');
   const progressEl = document.getElementById('lib-progress');
   const progressText = document.getElementById('lib-progress-text');
@@ -70,6 +73,9 @@ function createLibraryPanel() {
   let setupDirty = false;
   let wasScanning = false;
   let searching = false;
+  let pendingMetaPaths = [];
+  let metaFetchAt = 0;
+  let metaBusy = false;
   /* 聚合浏览状态：dim='' 表示普通搜索结果；dim 有值时 list 展示该维度的分组，
      key 有值时下钻到组内曲目。搜索框一旦有内容就临时盖过聚合层。 */
   let browseDim = '';
@@ -221,6 +227,47 @@ function createLibraryPanel() {
     showSetup(false);
   }
 
+  async function refreshPendingMeta(force) {
+    if (!metaBannerEl) return null;
+    const now = Date.now();
+    if (!force && now - metaFetchAt < 15000) return null;
+    metaFetchAt = now;
+    try {
+      const out = await Api.libraryMetadataPending(200);
+      const tracks = (out && out.tracks) || [];
+      pendingMetaPaths = tracks.map(t => t && t.path).filter(Boolean);
+      if (!pendingMetaPaths.length) {
+        metaBannerEl.classList.add('hidden');
+        return out;
+      }
+      if (metaTextEl) {
+        metaTextEl.textContent = '有 ' + pendingMetaPaths.length +
+          ' 首歌曲的标题/歌手来自文件名识别，确认后曲库会记住（仅保存在本机）';
+      }
+      metaBannerEl.classList.remove('hidden');
+      return out;
+    } catch (_) { return null; }
+  }
+
+  async function confirmPendingMeta() {
+    if (metaBusy || !pendingMetaPaths.length) return;
+    metaBusy = true;
+    if (metaConfirmBtn) metaConfirmBtn.disabled = true;
+    try {
+      const out = await Api.libraryMetadataConfirm(pendingMetaPaths.slice());
+      if (!out || out.ok === false) throw new Error((out && out.error) || '确认失败');
+      Utils.toast(out.confirmed ? ('已确认 ' + out.confirmed + ' 首歌曲的元数据') : '已确认', 'ok');
+      metaFetchAt = 0;
+      await refreshPendingMeta(true);
+      try { runSearch(true); } catch (_) {}
+    } catch (e) {
+      Utils.toast('确认失败：' + (e.message || e), 'err');
+    } finally {
+      metaBusy = false;
+      if (metaConfirmBtn) metaConfirmBtn.disabled = false;
+    }
+  }
+
   function paintState() {
     const st = state || {};
     const scanning = !!st.scanning;
@@ -257,6 +304,7 @@ function createLibraryPanel() {
         selectedDirs = (state.dirs || []).slice();
       }
       paintState();
+      refreshPendingMeta(true);
       if (!selectedDirs.length || state.configured === false) {
         showSetup(true);
       } else {
@@ -318,6 +366,7 @@ function createLibraryPanel() {
         wasScanning = true;
       } else if (prevScan || wasScanning) {
         wasScanning = false;
+        refreshPendingMeta(true);
         if (!silent) runSearch(true);
       }
       return next;
@@ -615,6 +664,7 @@ function createLibraryPanel() {
     if (artist) meta.push('<span class="lib-row-artist">' + Utils.escapeHtml(artist) + '</span>');
     if (album) meta.push('<span class="lib-row-album">' + Utils.escapeHtml(album) + '</span>');
     if (!meta.length && fallback) meta.push('<span class="lib-row-folder">' + Utils.escapeHtml(fallback) + '</span>');
+    if (t.metadataPending) meta.push('<span class="lib-row-pending">待确认 · 来自文件名</span>');
     const side = [];
     if (trackNum(t.track)) side.push('#' + trackNum(t.track));
     // 年份换成码率 + 格式，列表展示对选歌更有用
@@ -1312,6 +1362,7 @@ function createLibraryPanel() {
   if (listEl && typeof SwipeBack !== 'undefined' && typeof NavHub !== 'undefined') {
     SwipeBack.bind(listEl, {levels: () => NavHub.levels()});
   }
+  if (metaConfirmBtn) metaConfirmBtn.addEventListener('click', confirmPendingMeta);
   renderFields();
   renderBrowse();
   renderSetup();

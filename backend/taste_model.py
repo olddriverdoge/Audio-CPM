@@ -20,9 +20,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import pref_models
 
-TASTE_ALGO = 'taste_map_v2'
-OLD_TASTE_ALGO = 'taste_map_v1'
-TASTE_ARCH = 'v7-style-atlas'
+TASTE_ALGO = 'taste_map_v3'
+OLD_TASTE_ALGO = 'taste_map_v2'
+TASTE_ARCH = 'v8-musicnn-atlas'
 KNN_K = 8
 JOIN_T = 0.72            # 新歌归入已有簇的门槛（簇主题相似度）
 LOCAL_T = 0.68           # 新歌与簇内具体成员的最高相似度门槛（要求有真实共同点）
@@ -46,24 +46,30 @@ INDIV_FACTOR = 0.97      # 个体证据略低于簇主题证据，让「共同�
 # 意境化命名词库（喜欢 / 避雷分开，保证同库不重名）
 # ---------------------------------------------------------------------------
 _MOOD = {
-    'strings': '丝绒弦乐', 'piano': '琴键微光', 'guitar': '木吉他暖风',
-    'bass_guitar': '低频暗涌', 'brass': '铜管余晖', 'woodwind': '清亮木管',
-    'orchestra': '宽银幕交响', 'drums': '心跳鼓点', 'synth': '霓虹电子',
-    'organ': '复古风琴', 'singing': '贴耳人声', 'choir': '合唱圣光',
-    'rapping': '街头押韵', 'speech': '低声念白', 'classical': '典雅古典',
-    'jazz_blues': '微醺爵士', 'rock_metal': '炽烈摇滚', 'pop': '亮色流行',
-    'electronic': '夜行电子', 'ambient': '漂浮氛围', 'folk_country': '旷野民谣',
-    'latin_reggae': '阳光摇摆', 'percussive': '跃动脉冲',
+    'piano': '琴键微光', 'guitar': '木吉他暖风', 'drums': '心跳鼓点',
+    'strings': '丝绒弦乐', 'synth': '霓虹合成器', 'flute': '清亮木管',
+    'sitar': '异域拨弦', 'harpsichord': '古键回响', 'ensemble': '宽银幕合奏',
+    'acoustic': '原声木质感', 'female_vocal': '贴耳女声', 'male_vocal': '低沉男声',
+    'singing': '人声暖流', 'instrumental': '纯器乐留白', 'classical_style': '典雅古典',
+    'rock_metal': '炽烈摇滚', 'pop': '亮色流行', 'electronic_style': '夜行电子',
+    'hiphop_rnb': '街头律动', 'jazz_blues': '微醺爵士', 'folk_country': '旷野民谣',
+    'ambient_chill': '漂浮氛围', 'indie_alternative': '独立少年感', 'experimental_style': '实验边缘',
+    'energetic': '热烈脉冲', 'calm': '安静松弛', 'melancholy': '忧郁余温',
+    'cheerful': '明亮晴空', 'romantic': '浪漫微光', 'nostalgic': '怀旧胶片',
+    'raw_edgy': '粗粝锋芒', 'dreamy': '梦幻漂浮',
 }
 _MOOD_DISLIKE = {
-    'strings': '紧绷弦乐', 'piano': '零碎琴声', 'guitar': '干涩扫弦',
-    'bass_guitar': '轰头低频', 'brass': '刺耳铜管', 'woodwind': '尖亮木管',
-    'orchestra': '冗长交响', 'drums': '躁躁鼓点', 'synth': '嘈杂电子',
-    'organ': '闷响风琴', 'singing': '喧嚣人声', 'choir': '杂乱合唱',
-    'rapping': '急促念白', 'speech': '絮叨念白', 'classical': '厚重古典',
-    'jazz_blues': '发腻爵士', 'rock_metal': '炸裂摇滚', 'pop': '甜腻流行',
-    'electronic': '刺耳电子', 'ambient': '空泛氛围', 'folk_country': '寡淡民谣',
-    'latin_reggae': '闹腾摇摆', 'percussive': '杂乱脉冲',
+    'piano': '零碎琴声', 'guitar': '干涩扫弦', 'drums': '躁躁鼓点',
+    'strings': '紧绷弦乐', 'synth': '嘈杂电子', 'flute': '尖亮木管',
+    'sitar': '扰人拨弦', 'harpsichord': '生硬古键', 'ensemble': '冗长合奏',
+    'acoustic': '寡淡原声', 'female_vocal': '尖细女声', 'male_vocal': '沉闷男声',
+    'singing': '喧嚣人声', 'instrumental': '空洞留白', 'classical_style': '厚重古典',
+    'rock_metal': '炸裂摇滚', 'pop': '甜腻流行', 'electronic_style': '刺耳电子',
+    'hiphop_rnb': '黏腻律动', 'jazz_blues': '发腻爵士', 'folk_country': '寡淡民谣',
+    'ambient_chill': '空泛氛围', 'indie_alternative': '散乱独立', 'experimental_style': '怪诞实验',
+    'energetic': '吵嚷冲撞', 'calm': '拖沓沉闷', 'melancholy': '压抑低落',
+    'cheerful': '甜亮过头', 'romantic': '黏糊甜腻', 'nostalgic': '陈旧发灰',
+    'raw_edgy': '刺耳锋利', 'dreamy': '虚浮无力',
 }
 _KEYS = list(_MOOD.keys())
 _LIKE_VIBES = ('深夜微醺', '午后窗边', '清晨透亮', '日落暖光', '雨夜窗台', '放空漂浮',
@@ -410,9 +416,11 @@ def _vote_from_scores(ls: float, ds: float, thresholds: Dict[str, Any],
     t_l = float(thresholds.get('tLike') or DEFAULT_TLIKE)
     t_d = float(thresholds.get('tDislike') or DEFAULT_TDISLIKE)
     margin = float(thresholds.get('margin') or DEFAULT_MARGIN)
-    if has_dislike and ds >= t_d and (ds - ls) >= margin:
+    # 硬性 👎 必须拉开一个有意义的边界，避免仅凭 1% 上下的噪声把明确的喜欢曲目压成不喜欢
+    eff_margin = max(0.02, margin)
+    if has_dislike and ds >= t_d and (ds - ls) >= eff_margin:
         return 'disliked'
-    if has_like and ls >= t_l and (ls - ds) >= -margin and not (has_dislike and ds > ls):
+    if has_like and ls >= t_l and (ls - ds) >= -eff_margin and not (has_dislike and ds > ls + eff_margin):
         return 'liked'
     return 'uncertain'
 
@@ -618,7 +626,7 @@ def _calibrate(likes: List[Dict[str, Any]], dislikes: List[Dict[str, Any]],
     best_score = -1e9
     if not pos_pairs and not neg_pairs:
         return {'tLike': DEFAULT_TLIKE, 'tDislike': DEFAULT_TDISLIKE, 'margin': DEFAULT_MARGIN}, {}
-    margins = (0.0, 0.015, 0.03, 0.05, 0.08, 0.12, 0.16)
+    margins = (0.02, 0.03, 0.05, 0.08, 0.12, 0.16)
     for tl in t_l_cands:
         for td in t_d_cands:
             for mg in margins:
@@ -708,7 +716,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
     """训练品味模型：保留个体锚点，保守聚簇；风格由模型自决，人工只保留簇改名。"""
     prev_raw = prev_weights if isinstance(prev_weights, dict) else {}
     prev_is_new = prev_raw.get('algo') == TASTE_ALGO
-    prev_is_old = prev_raw.get('algo') == OLD_TASTE_ALGO
+    prev_is_old = prev_raw.get('algo') in (OLD_TASTE_ALGO, 'taste_map_v1')
     prev = prev_raw if prev_is_new else {}
     overrides_in = prev_raw.get('overrides') if isinstance(prev_raw.get('overrides'), dict) else {}
     overrides = {'names': dict(overrides_in.get('names') or {})}
@@ -1027,7 +1035,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'model_in_dim': pref_models.MAIN_IN_DIM,
         'acoustic_dim': pref_models.MAIN_AC_IN, 'concept_dim': pref_models.MAIN_SEM_IN,
         'hidden_dim': 8,
-        'semantic_version': 'yamnet-embed-tflite-2',
+        'semantic_version': 'musicnn-dual-tflite-1',
     }
     return weights, meta_extra
 

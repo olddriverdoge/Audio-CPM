@@ -260,3 +260,13 @@
 .ac2-swipe-dots{display:inline-flex; gap:3px}
 .ac2-swipe-dots b{width:4px; height:4px; border-radius:50%; background:var(--glass-30)}
 .ac2-swipe-dots b.on{background:var(--ok-text); box-shadow:0 0 6px var(--ok-glow-60)}
+
+/* 元数据待确认横幅：本地文件名识别出的标题/歌手，用户点一次确认后不再提示 */
+.lib-metabanner{display:flex; align-items:center; gap:8px; margin:0 12px 6px; padding:7px 10px;
+  border-radius:8px; background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.35);
+  font-size:12px; line-height:1.35}
+.lib-metabanner.hidden{display:none}
+.lib-metabanner span{flex:1; min-width:0}
+.lib-metabanner button{flex:0 0 auto}
+.lib-row-pending{margin-left:5px; padding:1px 5px; border-radius:5px; font-size:10px; font-weight:600;
+  color:#fbbf24; background:rgba(245,158,11,.12); white-space:nowrap}

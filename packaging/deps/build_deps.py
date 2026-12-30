@@ -5,7 +5,7 @@
 特性：
 - 资产文件名含内容 SHA-256 前 10 位（不可变资产名，重发新版本不会覆盖旧 URL，杜绝半更新竞态）；
 - 先上传全部包 zip，最后上传 manifest.json；App 内置兜底清单 backend/deps_manifest_builtin.py 同步刷新；
-- `--only-ffmpeg` 供 CI 使用：只更新 ffmpeg 包并保留远端 manifest 中已有的 yamnet 等其它包条目；
+- `--only-ffmpeg` 供 CI 使用：只更新 ffmpeg 包并保留远端 manifest 中已有的 musicnn 等其它包条目；
 - `make_latest=False`：不会抢占正式版 APK 的 GitHub latest release 标记。
 
 本地全量构建并上传：
@@ -30,8 +30,13 @@ RELEASE_TAG = 'deps-latest'
 RELEASE_NAME = 'Audio-CPM 外部依赖存储桶 (deps-latest)'
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
-DEFAULT_YAMNET_URL = 'https://tfhub.dev/google/lite-model/yamnet/tflite/1?lite-format=tflite'
 DEFAULT_TFLITE_SO_APK = os.path.join(os.path.dirname(ROOT), 'dist', 'Audio-CPM-0.9.3-211.apk')
+DEFAULT_MUSICNN_MTT_CANDIDATES = (
+    '/tmp/mnn/build/saved_mtt/MTT_musicnn_float32.tflite',
+)
+DEFAULT_MUSICNN_MSD_CANDIDATES = (
+    '/tmp/mnn/build/saved_msd/MSD_musicnn_float32.tflite',
+)
 
 
 def sha256_file(path: str) -> str:
@@ -91,7 +96,7 @@ def _get_release_id(tok: str) -> int:
             'make_latest': 'false',
             'body': (
                 '本 Release 是 Audio-CPM 的**外部依赖存储桶**（非安装包版本），供 App 内「依赖中心」按需下载：\n'
-                '- `deps-yamnet-*.zip`：音乐语义与音色引擎（YAMNet 1024 维神经嵌入 + 521 类标签模型，以及 Android TFLite C API 运行时 `libtflite.so`）；\n'
+                '- `deps-musicnn-*.zip`：音乐语义与音色引擎（MusicNN 双词表 MTT+MSD、100 类音乐标签、753 维音色表征，以及 Android TFLite C API 运行时 `libtflite.so`）；\n'
                 '- `deps-ffmpeg-*.zip`：Android arm64 FFmpeg 多格式音频解码器（子进程隔离运行）；\n'
                 '- `manifest.json`：依赖包版本、大小与 SHA-256 清单（App 会强校验大小与 SHA-256 后才安装）。\n\n'
                 'ExoPlayer / Media3 播放核心随 APK 内置以保障通知栏与后台播放稳定，不在此桶。'
@@ -164,7 +169,8 @@ def _asset_name(stem: str, version: str, sha: str) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--workdir', default='/tmp/audio-cpm-deps-build')
-    ap.add_argument('--yamnet-tflite', default='')
+    ap.add_argument('--musicnn-mtt', default='')
+    ap.add_argument('--musicnn-msd', default='')
     ap.add_argument('--tflite-so', default='')
     ap.add_argument('--ffmpeg-so', default='')
     ap.add_argument('--only-ffmpeg', action='store_true')
@@ -210,38 +216,52 @@ def main():
     zip_paths = {ffmpeg_entry['asset']: ffmpeg_zip}
 
     if not args.only_ffmpeg:
-        yt = args.yamnet_tflite
-        if not yt:
-            yt = os.path.join(out_dir, 'src', 'yamnet.tflite')
-            if not os.path.isfile(yt):
-                os.makedirs(os.path.dirname(yt), exist_ok=True)
-                print('Downloading official YAMNet full TFLite model...')
-                _download_url(DEFAULT_YAMNET_URL, yt)
+        mtt = args.musicnn_mtt
+        if not mtt:
+            mtt = os.path.join(out_dir, 'src', 'musicnn_mtt.tflite')
+            if not os.path.isfile(mtt):
+                for cand in DEFAULT_MUSICNN_MTT_CANDIDATES:
+                    if os.path.isfile(cand):
+                        mtt = cand
+                        break
+        msd = args.musicnn_msd
+        if not msd:
+            msd = os.path.join(out_dir, 'src', 'musicnn_msd.tflite')
+            if not os.path.isfile(msd):
+                for cand in DEFAULT_MUSICNN_MSD_CANDIDATES:
+                    if os.path.isfile(cand):
+                        msd = cand
+                        break
+        if not (os.path.isfile(mtt) and os.path.isfile(msd)):
+            raise RuntimeError(
+                '缺少 MusicNN TFLite 模型：请用 --musicnn-mtt/--musicnn-msd 指定已由 musicnn-pytorch '
+                '导出的 MTT_musicnn_float32.tflite 与 MSD_musicnn_float32.tflite（见 backend/semantic.py 说明）')
         tso = args.tflite_so
         if not tso:
             tso = _extract_from_apk(DEFAULT_TFLITE_SO_APK, 'lib/arm64-v8a/libtensorflowlite_jni.so',
                                     os.path.join(out_dir, 'src', 'libtflite.so'))
-        y_ver = '2.0.0'
-        y_zip = os.path.join(out_dir, 'deps-yamnet-%s.zip' % y_ver)
-        _, y_sz, y_sha = _write_pkg_zip(
-            y_zip, 'yamnet', y_ver,
-            {'yamnet.tflite': yt, 'libtflite.so': tso},
+        m_ver = '1.0.0'
+        m_zip = os.path.join(out_dir, 'deps-musicnn-%s.zip' % m_ver)
+        _, m_sz, m_sha = _write_pkg_zip(
+            m_zip, 'musicnn', m_ver,
+            {'musicnn_mtt.tflite': mtt, 'musicnn_msd.tflite': msd, 'libtflite.so': tso},
             'Components:\n'
-            '1. yamnet.tflite: Official Google YAMNet Lite model (outputs 521-class scores + 1024-d embeddings + spectrogram), Apache-2.0. Source: TensorFlow Hub google/lite-model/yamnet.\n'
-            '2. libtflite.so: TensorFlow Lite C runtime (libtensorflowlite_jni.so from official org.tensorflow:tensorflow-lite:2.16.1), Apache-2.0. Exports full TfLite* C API.\n'
-            'Redistributed unmodified in an external dependency bundle for offline download inside Audio-CPM.\n')
-        yamnet_entry = {
-            'id': 'yamnet', 'name': '音乐语义与音色引擎',
-            'subtitle': 'YAMNet 1024 维神经音色嵌入 + 521 类标签 + TFLite 推理引擎',
-            'version': y_ver, 'asset': _asset_name('deps-yamnet', y_ver, y_sha),
-            'size': y_sz, 'sha256': y_sha, 'category': 'ai',
+            '1. musicnn_mtt.tflite: MTT_musicnn (MagnaTagATune 50-tag MusicNN, 790k params), converted from oriyonay/musicnn-pytorch (Apache-2.0).\n'
+            '2. musicnn_msd.tflite: MSD_musicnn (Million Song Dataset 50-tag MusicNN, 790k params), converted from oriyonay/musicnn-pytorch (Apache-2.0).\n'
+            '3. libtflite.so: TensorFlow Lite C runtime from official org.tensorflow:tensorflow-lite:2.16.1 (Apache-2.0).\n'
+            'MusicNN original architecture: Jordi Pons et al., musicnn. Training datasets: MagnaTagATune / Million Song Dataset.\n')
+        musicnn_entry = {
+            'id': 'musicnn', 'name': '音乐语义与音色引擎',
+            'subtitle': 'MusicNN 双词表（MTT+MSD）100 类音乐标签 + 32 维乐器/人声/风格/情绪概念 + TFLite 推理引擎',
+            'version': m_ver, 'asset': _asset_name('deps-musicnn', m_ver, m_sha),
+            'size': m_sz, 'sha256': m_sha, 'category': 'ai',
             'usedBy': ['pref', 'analysis', 'pick'],
-            'usedByLabel': '模型训练、喜好分析、子模型风格挑歌',
-            'description': '核心音乐理解模型包：包含 YAMNet 1024 维神经音色嵌入与 521 类声音标签模型，以及 Android 端 TFLite C 推理运行库。未安装时模型训练与喜好分析会引导到此补全。',
-            'license': 'Apache-2.0 (Google YAMNet / TensorFlow Lite)',
+            'usedByLabel': '模型训练、喜好分析、风格子模型挑歌',
+            'description': '音乐专用本地识别模型包：MTT/MSD 双词表 MusicNN 输出乐器、人声、流派、情绪和 753 维音色表征，语义主导品味模型与风格模型；含 Android TFLite C 推理运行库。',
+            'license': 'MusicNN (Apache-2.0 PyTorch conversion; MTT/MSD datasets) + TensorFlow Lite (Apache-2.0)',
         }
-        packages = {'yamnet': yamnet_entry, 'ffmpeg': ffmpeg_entry}
-        zip_paths = {yamnet_entry['asset']: y_zip, ffmpeg_entry['asset']: ffmpeg_zip}
+        packages = {'musicnn': musicnn_entry, 'ffmpeg': ffmpeg_entry}
+        zip_paths = {musicnn_entry['asset']: m_zip, ffmpeg_entry['asset']: ffmpeg_zip}
 
     manifest = {
         'schema': 1,

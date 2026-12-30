@@ -5,8 +5,13 @@ generated below a temporary root, and AC2_ROOT/AC2_DATA_DIR point there.
 """
 from __future__ import annotations
 
+import array
+import math
+import random
 import shutil
 import subprocess
+import tempfile
+import wave
 from pathlib import Path
 from typing import Dict
 
@@ -33,6 +38,51 @@ def _tone(ffmpeg: str, path: Path, freq: int, duration: float, tags: Dict[str, s
         raise ValueError(f"unsupported fixture audio extension: {path.suffix}")
     args.append(str(path))
     _ffmpeg(ffmpeg, *args)
+
+
+def _pref_style_tone(ffmpeg: str, path: Path, kind: str, variant: int, duration: float, tags: Dict[str, str] | None = None):
+    """偏好测试曲目：生成 MusicNN 能清楚区分音色/风格的低音暖色原声与高频噪裂电子两类片段。
+
+    纯正弦音在音乐语义模型里往往会被归到同一类音色，无法代表真实歌曲的风格差异；这里用
+    低音和声分解（warm，近原声吉他/木质感）与高频方波+噪声门控（harsh，近噪裂电子）做确定性合成。
+    """
+    sr = 16000
+    n = int(sr * duration)
+    rng = random.Random(100 + variant)
+    pcm = array.array("h")
+    for i in range(n):
+        t = i / float(sr)
+        if kind == "warm":
+            root = 110.0 * (1.0 + variant * 0.04)
+            x = 0.0
+            env = math.exp(-3.5 * (t % 0.5))
+            for f in (root, root * 1.25, root * 1.5, root * 2.0):
+                for h in range(1, 5):
+                    x += 0.07 / h * math.sin(2.0 * math.pi * f * h * t) * env
+        else:
+            base = 900.0 + variant * 150.0
+            gate = 1.0 if math.sin(2.0 * math.pi * 4.0 * t) > 0.15 else 0.0
+            sq = 1.0 if math.sin(2.0 * math.pi * base * t) >= 0 else -1.0
+            x = (0.18 * sq + 0.12 * rng.uniform(-1.0, 1.0)) * gate + 0.05 * math.sin(2.0 * math.pi * 65.0 * t)
+        pcm.append(int(max(-1.0, min(1.0, x)) * 30000))
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        args = ["-i", str(tmp_path)]
+        for key, value in (tags or {}).items():
+            args += ["-metadata", f"{key}={value}"]
+        args += ["-c:a", "flac", str(path)]
+        _ffmpeg(ffmpeg, *args)
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def _color_image(ffmpeg: str, path: Path, color: str = "red", size: int = 640):
@@ -92,14 +142,16 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
     pref_dislike_b = pref / "dislike" / "Dislike Very High.flac"
     pref_dislike_c = pref / "dislike" / "Dislike High B.flac"
     pref_dislike_d = pref / "dislike" / "Dislike Very High B.flac"
-    _tone(ffmpeg, pref_like_a, 220, 2.0, {"title": "Like Low", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_like_b, 220, 1.7, {"title": "Like Mid", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_like_c, 220, 1.6, {"title": "Like Low B", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_like_d, 220, 1.5, {"title": "Like Mid B", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_dislike_a, 1800, 2.0, {"title": "Dislike High", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_dislike_b, 1800, 1.7, {"title": "Dislike Very High", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_dislike_c, 1800, 1.6, {"title": "Dislike High B", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_dislike_d, 1800, 1.5, {"title": "Dislike Very High B", "artist": "Pref Artist"})
+    for i, (p, dur, title) in enumerate((
+        (pref_like_a, 2.0, "Like Low"), (pref_like_b, 1.7, "Like Mid"),
+        (pref_like_c, 1.6, "Like Low B"), (pref_like_d, 1.5, "Like Mid B"),
+    )):
+        _pref_style_tone(ffmpeg, p, "warm", i, dur, {"title": title, "artist": "Pref Artist"})
+    for i, (p, dur, title) in enumerate((
+        (pref_dislike_a, 2.0, "Dislike High"), (pref_dislike_b, 1.7, "Dislike Very High"),
+        (pref_dislike_c, 1.6, "Dislike High B"), (pref_dislike_d, 1.5, "Dislike Very High B"),
+    )):
+        _pref_style_tone(ffmpeg, p, "harsh", i, dur, {"title": title, "artist": "Pref Artist"})
     pref_archive = pref / "Archive Dislike.flac"
     _tone(ffmpeg, pref_archive, 1200, 1.0, {"title": "Archive Dislike", "artist": "Pref Artist"})
 

@@ -11,6 +11,7 @@ from starlette.routing import Route
 
 from ..config import DEFAULT_ROOT, MEDIA_EXTS, IMAGE_EXTS
 from ..meta import probe_file_detail, probe_fileobj
+from .. import library as library_mod
 from ..simple import J, qs
 from ..storage import get_dav_client, local_uri, parse_ref, to_uri
 from ..storage.dav import HttpRangeFile
@@ -177,6 +178,7 @@ def api_probe_file(request: Request):
     if not os.path.isfile(ref.path):
         raise HTTPException(404, "file not found")
     d = probe_file_detail(ref.path)
+    library_mod.apply_metadata_overlay(ref.path, d)
     d['path'] = to_uri(ref)
     return J(d)
 

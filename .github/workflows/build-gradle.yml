@@ -199,8 +199,11 @@ jobs:
           print('APK size MB: %.2f' % (sz / 1048576.0))
           with zipfile.ZipFile(apk) as z:
               names = z.namelist()
-          bad = [n for n in names if ('yamnet.tflite' in n or 'libffmpegbin.so' in n or 'libtensorflowlite_jni.so' in n)]
+          bad = [n for n in names if ('musicnn_mtt.tflite' in n or 'musicnn_msd.tflite' in n
+                                       or 'yamnet.tflite' in n or 'libffmpegbin.so' in n
+                                       or 'libtensorflowlite_jni.so' in n)]
           assert not bad, '外置依赖不应打包进 APK: %s' % bad
+          assert not any('chaquopy' in n and '/numpy/' in n for n in names), 'numpy 不应打进 APK'
           assert sz < 24 * 1048576, 'APK 体积超出轻量化上限 24MB: %d' % sz
           print('LIGHTWEIGHT_APK_OK')
           PY

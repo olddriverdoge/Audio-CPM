@@ -44,7 +44,7 @@
 | 元数据 | `meta-float`（模块菜单 `meta`） | 单曲元数据查看/编辑 | 不做批处理（在任务面板） |
 | 日志 | `log-float`（模块菜单 `log`） | 运行日志查看与排查 | 不承载业务配置 |
 | 喜好分析任务中心 | `pref-analysis`（模块菜单 `analysis`） | 全局分析任务视图：离线队列 + 立即分析 + 已分析文件夹 + 调度状态；停止/继续/查看/移除 | 不直接展示曲目结果（跳文件浏览内嵌视图） |
-| 依赖中心（0.10.0 新增第 12 模块） | `fw-deps`（模块菜单 `deps`，专属色 `#4ade80`） | 管理外置音色引擎（YAMNet+TFLite C 运行时）与 FFmpeg 解码包的下载/进度/校验/修复/卸载/深度巡检；ExoPlayer 以「内置核心」说明卡展示 | 不承载模型训练与音频特征计算本体 |
+| 依赖中心（0.10.0 新增第 12 模块） | `fw-deps`（模块菜单 `deps`，专属色 `#4ade80`） | 管理外置音乐语义引擎（MusicNN 双词表 + TFLite C 运行时）与 FFmpeg 解码包的下载/进度/校验/修复/卸载/深度巡检；ExoPlayer 以「内置核心」说明卡展示 | 不承载模型训练与音频特征计算本体 |
 
 **WinTiles 多窗口工作台（0.9.1 起，取代已删除的 0.9.0 `PhoneWork` / `phone-single`）**：
 - 保留原全部 **11 个功能模块**，0.10.0 新增第 12 个「依赖中心」（`deps`），与「场景配置」（`scene-bar` 场景标签、`scene-add` / `scene-save-overlay` 场景保存）共同构成完整工作台。`scene_store.js` 切场景时关闭旧场景窗口并打开**该场景的全部有效模块**（不再只开第一个模块）。
@@ -285,7 +285,7 @@
 ## 14. 模型度量与风格挑歌、依赖中心、连播与键分离契约（0.10.0）
 
 - **音色特征与模型结构（v5-neural，后端 `backend/pref_models.py`）**：
-  - 统一特征向量 `cv`（1611 维）= YAMNet 1024 维神经音色嵌入 + 521 维音色标签分布 + 66 维 16kHz 声学特征。所有推理使用外置 YAMNet 模型与 TFLite C 运行时（`tflite_capi.py` ctypes C API），16kHz 波形解码由 `backend/audiodecode.py` 提供，无随机伪投影。
+  - 统一特征向量 `cv`（851 维）= MusicNN 753 维音色表征 + 32 维乐器/人声/风格/情绪概念 + 66 维 16kHz 声学特征；语义主导权重（乐器/人声/风格/情绪 75%、音色嵌入 15%、声学 10%）。所有推理使用外置 MusicNN 双词表模型（MTT+MSD）与 TFLite C 运行时（`tflite_capi.py` ctypes C API），16kHz 波形解码与纯 Python log-mel 预处理由 `backend/audiodecode.py`、`backend/musicnn_mel.py` 提供。
   - 主模型（`main_mlp_v5`）使用用户**真实打星星级**训练（1–5 星映射连续喜欢/排斥目标）并融合共享差评做整体听感把控，96 维输入（32 维声学 + 64 维语义概念）；全局唯一且唯一投 👎。
   - 子模型（`sub_style_metric_v1`）以参考集相似度衡量「像不像这个风格」：多簇球面 K-means 子风格原型 + top-k 加权 kNN 相似度 + 留一/背景联合校准阈值（`threshold`）与温度（`temp`）缩放成 `styleMatch`（0–100%）与推荐概率 `p_match`；`p_match >= 0.5` 投 👍，否则弃权 `—`，永不投 👎。
   - 权重对象只保存参考曲元数据与原型/校准参数（不内嵌全部原始大向量副本）；推理参考向量从 `cv_by_fp` 特征库映射恢复。修复过多簇分支 `_spherical_kmeans` 返回值二元组误按三元组解包导致的训练报错。
@@ -301,7 +301,7 @@
 - **依赖中心（第 12 模块 `deps`）与依赖缺失引导**：
   - 入口：场景栏 `+` 模块菜单「依赖」、底部快捷坞 `依赖` 芯片（色 `#4ade80`）、训练面板顶部 `#pref-deps-bar` 的「依赖中心 / 去下载音色引擎」按钮、任何训练/续跑入口遇到 `DEPENDENCY_MISSING` 时的自动跳转。
   - 卡片 DOM 契约：`#deps-card-<id>` / `[data-deps-card]`，按钮 `data-deps-act="install|uninstall|verify"`。头部 `.deps-card-title` `flex:1 1 100%` **独占整行**，状态徽章与版本号放在第二行，保证四宫格窄窗（~185px 宽）也不会把标题挤成竖排单字。
-  - ExoPlayer 卡片带 `builtin` 徽章「内置核心」与文案「随 APK 内置提供 · 无需下载」，不提供下载/卸载；YAMNet / FFmpeg 支持下载安装（轮询进度条 800ms）、修复重装、卸载（二次确认）、深度校验。顶部工具栏有「一键补齐缺失（N）」「刷新远端清单」「重新巡检」，存在缺失时以高亮描边按钮突出。
+  - ExoPlayer 卡片带 `builtin` 徽章「内置核心」与文案「随 APK 内置提供 · 无需下载」，不提供下载/卸载；MusicNN / FFmpeg 支持下载安装（轮询进度条 800ms）、修复重装、卸载（二次确认）、深度校验。顶部工具栏有「一键补齐缺失（N）」「刷新远端清单」「重新巡检」，存在缺失时以高亮描边按钮突出。
   - `DepsCenter.openHighlight(ids)` 调 `App.openModule('deps')` + `WinTiles.revealFromUserAction('deps')` 回到多窗总览确保目标窗可见，再给对应卡片加 `.hl`（18 秒青蓝发光边框）并 `scrollIntoView` 到第一张高亮卡。
   - 后端依赖包约束：包 zip 大小与 SHA-256 必须与远端 `manifest.json` 完全一致才允许安装；解压防路径穿越与符号链接，所有 `.so` 强制 `chmod 0o755`；卸载只删依赖安装目录并调 `ffbin.refresh()` / `semantic` 缓存清理，不动用户音频与训练数据库。
 

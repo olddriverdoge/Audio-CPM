@@ -1,6 +1,6 @@
 /* ---------------- DepsCenter：统一外部依赖包中心（第 12 个功能模块） ----------------
  * 职责：
- * 1) 集中管理外置依赖包（YAMNet 1024 维神经音色引擎含 TFLite C 运行时、FFmpeg 解码器），
+ * 1) 集中管理外置依赖包（MusicNN 双词表音乐语义引擎含 TFLite C 运行时、FFmpeg 解码器），
  *    并把 ExoPlayer 作为「内置核心」如实展示及解释为何不能热插拔；
  * 2) 资产存储桶在仓库自身 GitHub Release（deps-latest），版本、大小、SHA-256 透明可查；
  * 3) 支持单包下载/修复/卸载、一键补齐缺失、拉取最新清单、手动校验完整性，实时显示下载进度；
@@ -89,10 +89,10 @@ const DepsCenter = (() => {
       return;
     }
     const items = st.items || [];
-    const yam = items.find(x => x.id === 'yamnet');
+    const yam = items.find(x => x.id === 'musicnn');
     const ffm = items.find(x => x.id === 'ffmpeg');
     const yamOk = !!(yam && yam.installed && yam.runtimeReady !== false);
-    if (headSt) headSt.textContent = yamOk ? '音色引擎就绪' : '待补全依赖';
+    if (headSt) headSt.textContent = yamOk ? '音乐语义引擎就绪' : '待补全依赖';
     const miss = items.filter(x => !x.builtin && (!x.installed || x.runtimeReady === false));
     const anyRunning = items.some(x => (x.progress || {}).running);
     const totalBytes = Number(st.totalInstalledBytes || 0);
@@ -111,7 +111,7 @@ const DepsCenter = (() => {
       (st.remoteError ? '<div class="deps-sub" style="margin-top:6px;color:#fbbf24">远端清单暂不可达（不影响使用内置直链下载）：' + esc(st.remoteError) + '</div>' : '') +
       '</div>';
 
-    if (miss.length && !miss.some(x => x.id === 'yamnet')) {
+    if (miss.length && !miss.some(x => x.id === 'musicnn')) {
       html += '<div class="deps-ok-note">音乐训练与分析核心引擎已就绪。FFmpeg 未下载时 WAV/FLAC 播放仍可用，遇到特殊格式解码或波形需求可按提示回来补装。</div>';
     }
 

@@ -91,6 +91,8 @@ const Api = (() => {
     libraryState: () => jfetch('/api/library/state'),
     libraryConfig: dirs => jpost('/api/library/config', {dirs}),
     libraryScan: force => jpost('/api/library/scan', {force: !!force}),
+    libraryMetadataPending: limit => jfetch('/api/library/metadata/pending?limit=' + enc(limit || 100)),
+    libraryMetadataConfirm: paths => jpost('/api/library/metadata/confirm', {paths}),
     libraryCancel: () => jpost('/api/library/scan/cancel', {}),
     libraryBrowse: path => jfetch('/api/library/browse?path=' + enc(path || '')),
     librarySearch: (q, fields) => jfetch('/api/library/search?q=' + enc(q || '') +

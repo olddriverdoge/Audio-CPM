@@ -43,13 +43,20 @@ class TFLiteCInterpreter:
     """
 
     def __init__(self, so_path: str, model_path: str, input_len: int = 15600,
-                 num_threads: int = 2):
+                 num_threads: int = 2, input_shape=None):
         self._lib = None
         self._model = None
         self._opts = None
         self._interp = None
         self._closed = False
-        input_len = int(input_len)
+        if input_shape is None:
+            shape = [int(input_len)]
+        else:
+            shape = [int(x) for x in input_shape]
+        input_len = 1
+        for d in shape:
+            input_len *= max(0, d)
+        self.input_shape = shape
         if not so_path or not os.path.isfile(so_path):
             raise TFLiteCError('TFLite 运行库文件不存在：%s' % so_path)
         if not model_path or not os.path.isfile(model_path):
@@ -75,11 +82,11 @@ class TFLiteCInterpreter:
             raise TFLiteCError('TfLiteInterpreterCreate 返回空指针')
         self._interp = interp_p
 
-        # 固定输入形状 [input_len]，保证输出形状稳定（YAMNet: [1,521] 与 [1,1024]）
-        dims = (ctypes.c_int * 1)(input_len)
-        st = lib.TfLiteInterpreterResizeInputTensor(interp_p, 0, dims, 1)
+        # 按模型声明形状 reshape 输入（MusicNN: [1,96,187]；YAMNet 旧契约兼容 [input_len]）
+        dims = (ctypes.c_int * len(shape))(*shape)
+        st = lib.TfLiteInterpreterResizeInputTensor(interp_p, 0, dims, len(shape))
         if st != _TF_OK:
-            # 模型本身固定 [input_len] 时部分版本对 resize 返回非 0 但无需 resize，下面 Allocate 与 ByteSize 会兜底校验
+            # 模型本身固定形状时部分版本对 resize 返回非 0 但无需 resize，下面 Allocate 与 ByteSize 会兜底校验
             pass
         st = lib.TfLiteInterpreterAllocateTensors(interp_p)
         if st != _TF_OK:

@@ -600,7 +600,7 @@ const PrefUI = (() => {
     if (!ids.length && x && x.data && Array.isArray(x.data.missingDeps)) ids = x.data.missingDeps;
     if (!ids.length && x && x.depsAction && Array.isArray(x.depsAction.highlightIds)) ids = x.depsAction.highlightIds;
     ids = ids.map(String).filter(Boolean);
-    if (!ids.length) ids = ['yamnet'];
+    if (!ids.length) ids = ['musicnn'];
     Utils.toast('缺少外置依赖包，已打开「依赖中心」定位缺失项', 'warn');
     if (typeof DepsCenter !== 'undefined' && DepsCenter.openHighlight) {
       DepsCenter.openHighlight(ids);
@@ -621,15 +621,15 @@ const PrefUI = (() => {
     try {
       const st = await Api.depsStatus(false);
       const items = (st && st.items) || [];
-      const yam = items.find(x => x.id === 'yamnet');
+      const yam = items.find(x => x.id === 'musicnn');
       const ffm = items.find(x => x.id === 'ffmpeg');
       const yamOk = !!(yam && yam.installed && yam.runtimeReady !== false);
       bar.innerHTML =
-        '<span>音色引擎：' + (yamOk ? '<span class="pdb-ok">已就绪</span>' : '<span class="pdb-miss">未安装</span>') + '</span>' +
+        '<span>音乐语义引擎：' + (yamOk ? '<span class="pdb-ok">已就绪</span>' : '<span class="pdb-miss">未安装</span>') + '</span>' +
         '<span>FFmpeg：' + (ffm && ffm.installed ? '<span class="pdb-ok">已安装</span>' : '<span style="color:#fbbf24">未下载</span>') + '</span>' +
         (yamOk
           ? '<button type="button" data-pref-deps-open="1">依赖中心</button>'
-          : '<button type="button" data-pref-deps-go="yamnet">去下载音色引擎</button>');
+          : '<button type="button" data-pref-deps-go="musicnn">去下载音乐语义引擎</button>');
     } catch (_) {}
   }
 

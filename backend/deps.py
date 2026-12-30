@@ -2,7 +2,7 @@
 """统一外部依赖包中心（后端）。
 
 职责：
-- 管理全部外置依赖（YAMNet 语义与神经音色引擎含 TFLite C 运行时、FFmpeg 解码器等），
+- 管理全部外置依赖（MusicNN 音乐语义与音色引擎含 TFLite C 运行时、FFmpeg 解码器等），
   ExoPlayer 等核心原生运行库作为内置项如实展示并说明为什么不热插拔；
 - 存储桶：仓库自身 GitHub Release（固定 tag `deps-latest`），默认优先 GitHub 官方直连；
   直连连接超时/断流/低速滴漏/校验不过时，自动切换经实测的公共中转线路（SHA-256 强校验防篡改）；
@@ -46,14 +46,14 @@ def _load_builtin_manifest() -> dict:
         'schema': 1, 'releaseTag': DEFAULT_RELEASE_TAG,
         'assetBase': DEFAULT_ASSET_BASE,
         'packages': {
-            'yamnet': {
-                'id': 'yamnet', 'name': '音乐语义与音色引擎',
-                'subtitle': 'YAMNet 1024 维神经音色嵌入 + 521 类标签 + TFLite C 推理引擎',
-                'version': '2.0.0', 'asset': 'deps-yamnet-2.0.0.zip',
+            'musicnn': {
+                'id': 'musicnn', 'name': '音乐语义与音色引擎',
+                'subtitle': 'MusicNN 双词表 100 类音乐标签 + 32 维乐器/人声/风格/情绪概念 + TFLite C 推理引擎',
+                'version': '1.0.0', 'asset': 'deps-musicnn-1.0.0.zip',
                 'size': 0, 'sha256': '', 'category': 'ai',
                 'usedBy': ['pref', 'analysis', 'pick'],
                 'usedByLabel': '模型训练、喜好分析、风格挑歌',
-                'description': '决定子模型能否听出风格音色、主模型能否分辨音乐内核的核心模型包。',
+                'description': '音乐专用本地识别模型包：输出乐器、人声、流派、情绪和 753 维音色表征，语义主导品味模型与风格模型。',
             },
             'ffmpeg': {
                 'id': 'ffmpeg', 'name': 'FFmpeg 多格式解码器',
@@ -485,18 +485,18 @@ def _notify_runtime_change() -> None:
 def status(force: bool = False, do_hash: bool = True) -> dict:
     pkgs = catalog()
     # 固定展示顺序：核心播放内置 -> 音乐AI引擎 -> 解码器 -> 其它远端扩展包
-    order = ['exoplayer', 'yamnet', 'ffmpeg']
+    order = ['exoplayer', 'musicnn', 'ffmpeg']
     ordered_ids = [x for x in order if x in pkgs] + sorted([k for k in pkgs.keys() if k not in order])
     items = [verify_package(pid, force=force, do_hash=do_hash) for pid in ordered_ids]
-    required_ai = [x for x in items if not x.get('builtin') and 'yamnet' == x['id']]
-    missing_required = [x['id'] for x in items if x['id'] == 'yamnet' and not x['installed']]
+    required_ai = [x for x in items if not x.get('builtin') and 'musicnn' == x['id']]
+    missing_required = [x['id'] for x in items if x['id'] == 'musicnn' and not x['installed']]
     total_installed_bytes = sum(int(x.get('installedSize') or 0) for x in items)
     return {
         'ok': True, 'depsDir': deps_root(), 'releaseTag': DEFAULT_RELEASE_TAG,
         'items': items,
         'byId': {x['id']: x for x in items},
         'missingRequired': missing_required,
-        'yamnetReady': bool(not required_ai or required_ai[0]['installed']),
+        'musicnnReady': bool(not required_ai or required_ai[0]['installed']),
         'totalInstalledBytes': total_installed_bytes,
         'remoteFetched': _REMOTE_MANIFEST is not None,
         'remoteSource': _REMOTE_SOURCE,
@@ -781,7 +781,7 @@ def _post_install_runtime_probe(pid: str) -> tuple:
             if ok:
                 return True, '可执行正常（%s，%s）' % (st.get('mode') or 'system', st.get('version') or 'FFmpeg')
             return False, '文件已安装但当前系统未能执行 -version，功能调用时会重试探测'
-        if pid == 'yamnet':
+        if pid == 'musicnn':
             from . import semantic
             ok, msg = semantic.self_test()
             return (True, msg or '模型与推理运行时自检通过') if ok else (False, msg or '引擎自检未通过')
@@ -807,7 +807,7 @@ def start_install(pid: str) -> dict:
 
 
 def start_install_missing() -> dict:
-    """一键补齐缺失/运行异常依赖（按 yamnet -> ffmpeg 顺序后台串行安装）。"""
+    """一键补齐缺失/运行异常依赖（按 musicnn -> ffmpeg 顺序后台串行安装）。"""
     st = status()
     ids = [x['id'] for x in st['items']
            if not x.get('builtin') and (not x.get('installed') or x.get('runtimeReady') is False or x.get('integrity') not in ('ok', 'builtin'))]

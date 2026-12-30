@@ -6,7 +6,7 @@
   - feedback_events : 只追加的显式评价事件（打星 / 不喜欢 / 清除）
   - dislike_archive : 点过“不喜欢”的记录永久封存，只增不删
   - embeddings      : 按曲目指纹保存声学表征（v3），原文件删除后仍可用于训练
-  - semantic_embeddings : 按曲目指纹缓存 YAMNet 语义画像（乐器/人声/曲风/概念）
+  - semantic_profiles : 按曲目指纹缓存 MusicNN 语义画像（紧凑二进制：标签/概念/音色嵌入）
   - semantic_models : 预训练语义模型版本登记
   - models          : 本地训练出的声学+语义融合网络与自然语言理解文本
   - analysis_cache  : 文件夹分析结果缓存（按目录 + 范围 + 模型）
@@ -124,6 +124,14 @@ CREATE TABLE IF NOT EXISTS semantic_models (
     created_at REAL NOT NULL,
     PRIMARY KEY (model, version)
 );
+CREATE TABLE IF NOT EXISTS semantic_profiles (
+    fingerprint TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    packed BLOB NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_semantic_profiles_ver ON semantic_profiles(model, version);
 CREATE TABLE IF NOT EXISTS models (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     version TEXT NOT NULL,
@@ -179,6 +187,10 @@ def _conn() -> sqlite3.Connection:
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA cache_size=-8192")
+    c.execute("PRAGMA temp_store=MEMORY")
+    c.execute("PRAGMA mmap_size=268435456")
+    c.execute("PRAGMA wal_autocheckpoint=500")
     return c
 
 
@@ -205,6 +217,34 @@ def _init_db() -> None:
             if "emb" not in scols:
                 c.execute("ALTER TABLE semantic_embeddings ADD COLUMN emb BLOB")
             c.execute("UPDATE models SET encoder=? WHERE encoder<>?", (MODEL_VERSION, MODEL_VERSION))
+            # v6 语义识别层切换（MusicNN 双词表）：旧语义特征/旧模型/旧缓存全部清除，
+            # 用户反馈、打星与不喜欢封存记录保留；下一次训练基于新语义画像重新产出模型。
+            row = c.execute("SELECT value FROM pref_meta WHERE key='semantic_pipeline_version'").fetchone()
+            prev_ver = row["value"] if row else ""
+            if prev_ver != semantic_lib.SEMANTIC_VERSION:
+                c.execute("DELETE FROM models")
+                c.execute("DELETE FROM analysis_cache")
+                c.execute("DELETE FROM offline_tasks")
+                c.execute("DELETE FROM semantic_embeddings")
+                c.execute("DELETE FROM semantic_profiles")
+                c.execute("DELETE FROM semantic_models")
+                # 连同旧模型指针/上次训练游标一起清掉，确保所有历史反馈都会计入「待训练」，
+                # 首个满足充电+电量+空闲条件的自动训练 tick（或用户手动触发）会完整重训。
+                c.execute("DELETE FROM pref_meta WHERE key IN "
+                          "('auto_train_attempt','last_train_event_id','last_trained_at',"
+                          "'active_model_id','default_main_model_id')")
+                c.execute("INSERT INTO pref_meta(key,value) VALUES('semantic_pipeline_version',?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (semantic_lib.SEMANTIC_VERSION,))
+                has_fb = c.execute("SELECT 1 FROM feedback_events LIMIT 1").fetchone()
+                c.execute("INSERT INTO pref_meta(key,value) VALUES('upgrade_retrain_pending',?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (json.dumps(bool(has_fb)),))
+                try:
+                    c.execute("PRAGMA optimize")
+                except Exception:
+                    pass
+                _log("semantic pipeline upgraded to %s; old models/cache cleared" % semantic_lib.SEMANTIC_VERSION)
     except Exception as e:
         _log("init db failed: %s" % e)
 
@@ -1259,6 +1299,66 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+def _pack_semantic_profile(profile: Dict[str, Any]) -> bytes:
+    """紧凑二进制语义画像：float32 概率/概念/embedding + JSON 元信息 + zlib（跨真机/云端通用）。"""
+    import zlib
+    scores = [max(0.0, min(1.0, float(x or 0.0))) for x in (profile.get("scores") or [])][:semantic_lib.TAG_COUNT]
+    scores += [0.0] * (semantic_lib.TAG_COUNT - len(scores))
+    max_scores = [max(0.0, min(1.0, float(x or 0.0))) for x in (profile.get("max_scores") or scores)][:semantic_lib.TAG_COUNT]
+    max_scores += [0.0] * (semantic_lib.TAG_COUNT - len(max_scores))
+    concepts_d = profile.get("concepts") or {}
+    if not isinstance(concepts_d, dict):
+        concepts_d = {}
+    concepts = [max(0.0, min(1.0, float(concepts_d.get(c["key"], 0.0) or 0.0))) for c in semantic_lib.CONCEPTS]
+    emb = [max(-4.0, min(4.0, float(x or 0.0))) for x in (profile.get("emb") or [])][:pref_models.EMB_DIM]
+    emb += [0.0] * (pref_models.EMB_DIM - len(emb))
+    arr = array.array("f", scores + max_scores + concepts + emb)
+    meta = {
+        "model": semantic_lib.SEMANTIC_MODEL,
+        "version": semantic_lib.SEMANTIC_VERSION,
+        "frames": int(profile.get("frames") or 0),
+        "windows": int(profile.get("windows") or 0),
+        "sampleRate": int(profile.get("sampleRate") or semantic_lib.SAMPLE_RATE),
+        "mode": str(profile.get("mode") or ""),
+    }
+    mb = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = b"MNP1" + len(mb).to_bytes(4, "little") + mb + arr.tobytes()
+    return zlib.compress(raw, 6)
+
+
+def _unpack_semantic_profile(blob: Any, created_at: float = 0.0) -> Optional[Dict[str, Any]]:
+    import zlib
+    try:
+        raw = zlib.decompress(bytes(blob))
+        if raw[:4] != b"MNP1":
+            return None
+        ml = int.from_bytes(raw[4:8], "little")
+        meta = json.loads(raw[8:8 + ml].decode("utf-8"))
+        arr = array.array("f")
+        arr.frombytes(raw[8 + ml:])
+        n_tag = semantic_lib.TAG_COUNT
+        n_c = semantic_lib.concept_dim()
+        n_e = pref_models.EMB_DIM
+        if len(arr) < n_tag * 2 + n_c + n_e:
+            return None
+        scores = [round(float(x), 6) for x in arr[:n_tag]]
+        max_scores = [round(float(x), 6) for x in arr[n_tag:n_tag * 2]]
+        cvals = list(arr[n_tag * 2:n_tag * 2 + n_c])
+        concepts = {c["key"]: round(float(cvals[i]), 5) for i, c in enumerate(semantic_lib.CONCEPTS)}
+        emb = [round(float(x), 6) for x in arr[n_tag * 2 + n_c:n_tag * 2 + n_c + n_e]]
+        return {
+            "model": meta.get("model") or semantic_lib.SEMANTIC_MODEL,
+            "version": meta.get("version") or semantic_lib.SEMANTIC_VERSION,
+            "scores": scores, "max_scores": max_scores, "concepts": concepts,
+            "emb": emb, "frames": int(meta.get("frames") or 0),
+            "windows": int(meta.get("windows") or 0),
+            "sampleRate": int(meta.get("sampleRate") or semantic_lib.SAMPLE_RATE),
+            "mode": str(meta.get("mode") or ""), "createdAt": created_at,
+        }
+    except Exception:
+        return None
+
+
 def _pack_vec(v: List[float]) -> bytes:
     return array.array("f", v).tobytes()
 
@@ -1721,41 +1821,32 @@ class PreferenceStore:
             if own:
                 c.close()
 
-    # ---------- semantic (YAMNet) cache ----------
+    # ---------- semantic (MusicNN) cache ----------
     def _get_semantic(self, conn: sqlite3.Connection, fp: str) -> Optional[Dict[str, Any]]:
         row = conn.execute(
-            "SELECT scores,max_scores,concepts,frames,windows,mode,created_at,emb FROM semantic_embeddings "
-            "WHERE fingerprint=? AND model=? AND version=?",
+            "SELECT packed,created_at FROM semantic_profiles WHERE fingerprint=? AND model=? AND version=?",
             (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
         ).fetchone()
         if not row:
             return None
-        try:
-            scores = json.loads(row["scores"] or "[]")
-            max_scores = json.loads(row["max_scores"] or "[]")
-            concepts = json.loads(row["concepts"] or "{}")
-        except Exception:
+        prof = _unpack_semantic_profile(row["packed"], float(row["created_at"] or 0.0))
+        if not prof:
             return None
-        if not isinstance(scores, list) or len(scores) < semantic_lib.TAG_COUNT:
+        if len(prof.get("scores") or []) < semantic_lib.TAG_COUNT:
             return None
-        emb = pref_models.unpack_f32(row["emb"]) if row["emb"] else []
-        if len(emb) != pref_models.EMB_DIM:
-            emb = []
-        return {
-            "model": semantic_lib.SEMANTIC_MODEL, "version": semantic_lib.SEMANTIC_VERSION,
-            "scores": scores, "max_scores": max_scores, "emb": emb,
-            "concepts": concepts if isinstance(concepts, dict) else {},
-            "frames": int(row["frames"] or 0), "windows": int(row["windows"] or 0),
-            "mode": row["mode"] or "", "createdAt": row["created_at"],
-        }
+        if len(prof.get("emb") or []) != pref_models.EMB_DIM:
+            return None
+        return prof
 
     def _save_semantic(self, conn: sqlite3.Connection, fp: str, profile: Dict[str, Any]) -> None:
         now = time.time()
         scores = profile.get("scores") or []
+        if len(scores) < semantic_lib.TAG_COUNT:
+            scores = list(scores) + [0.0] * (semantic_lib.TAG_COUNT - len(scores))
         max_scores = profile.get("max_scores") or scores
-        concepts = profile.get("concepts") or semantic_lib._scores_to_concepts(scores, max_scores)
-        emb_list = profile.get("emb") or []
-        emb_blob = pref_models.pack_f32(emb_list) if len(emb_list) == pref_models.EMB_DIM else None
+        if "concepts" not in profile or not isinstance(profile.get("concepts"), dict):
+            profile = dict(profile)
+            profile["concepts"] = semantic_lib._scores_to_concepts(scores, max_scores)
         conn.execute(
             "INSERT INTO semantic_models(model,version,tag_count,concept_count,license,created_at) "
             "VALUES(?,?,?,?,?,?) ON CONFLICT(model,version) DO UPDATE SET "
@@ -1764,18 +1855,12 @@ class PreferenceStore:
              semantic_lib.TAG_COUNT, semantic_lib.concept_dim(),
              semantic_lib.SEMANTIC_LICENSE, now),
         )
+        blob = _pack_semantic_profile(profile)
         conn.execute(
-            "INSERT INTO semantic_embeddings(fingerprint,model,version,tag_count,scores,max_scores,"
-            "concepts,frames,windows,mode,created_at,emb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(fingerprint,model,version) DO UPDATE SET scores=excluded.scores, "
-            "max_scores=excluded.max_scores, concepts=excluded.concepts, frames=excluded.frames, "
-            "windows=excluded.windows, mode=excluded.mode, created_at=excluded.created_at, emb=excluded.emb",
-            (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION,
-             len(scores), json.dumps(scores, ensure_ascii=False, separators=(",", ":")),
-             json.dumps(max_scores, ensure_ascii=False, separators=(",", ":")),
-             json.dumps(concepts, ensure_ascii=False, separators=(",", ":")),
-             int(profile.get("frames") or 0), int(profile.get("windows") or 0),
-             str(profile.get("mode") or ""), now, emb_blob),
+            "INSERT INTO semantic_profiles(fingerprint,model,version,packed,created_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET model=excluded.model, "
+            "version=excluded.version, packed=excluded.packed, created_at=excluded.created_at",
+            (fp, semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION, blob, now),
         )
 
     def ensure_semantic(self, path: str, conn: Optional[sqlite3.Connection] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -3041,9 +3126,9 @@ class PreferenceStore:
     # ---------- 模型算法辅助、依赖门禁、投票上下文 ----------
     def _require_model_deps(self, feature_label: str = "模型功能") -> Dict[str, Any]:
         ids = []
-        vy = deps_lib.verify_package("yamnet", do_hash=False)
+        vy = deps_lib.verify_package("musicnn", do_hash=False)
         if not vy.get("installed") or not vy.get("runtimeReady", True):
-            ids.append("yamnet")
+            ids.append("musicnn")
         if deps_lib.is_android():
             if not ffbin.available():
                 ids.append("ffmpeg")
@@ -3085,7 +3170,7 @@ class PreferenceStore:
         try:
             with _conn() as c:
                 fps = [r[0] for r in c.execute(
-                    "SELECT DISTINCT fingerprint FROM semantic_embeddings WHERE model=? AND version=? "
+                    "SELECT DISTINCT fingerprint FROM semantic_profiles WHERE model=? AND version=? "
                     "ORDER BY created_at DESC LIMIT 420",
                     (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchall()]
                 fps = list(dict.fromkeys(list(disliked_fps) + list(fps)))
@@ -4039,6 +4124,7 @@ class PreferenceStore:
                     mrow = c.execute("SELECT MAX(id) FROM feedback_events").fetchone()
                 self._meta_set("last_train_event_id", int((mrow[0] if mrow else 0) or 0))
                 self._meta_set("last_trained_at", started)
+                self._meta_set("upgrade_retrain_pending", False)
             if str(source or "").startswith("auto"):
                 att = self._meta_get("auto_train_attempt", {}) or {}
                 if isinstance(att, dict):
@@ -4385,7 +4471,7 @@ class PreferenceStore:
             p_pres = presence(pos_sh, neg_sh if neg_sem else None)
             n_pres = presence(neg_sh, pos_sh if pos_sem else None)
             if p_pres or n_pres:
-                lines.append("预训练 YAMNet 音乐语义（已剔除 Music、Silence 等通用标签；百分比为各音乐元素在全部已识别音乐概念中的构成占比，全部概念合计 100%，同一首曲可同时命中多个元素，不代表曲目比例；这里只列出较突出的几项）：")
+                lines.append("预训练 MusicNN 音乐语义（乐器、人声、风格、情绪四组概念；百分比为各音乐元素在全部已识别音乐概念中的构成占比，全部概念合计 100%，同一首曲可同时命中多个元素，不代表曲目比例；这里只列出较突出的几项）：")
                 if p_pres:
                     lines.append("你喜欢组里相对更突出的音乐元素：" + p_pres + "。")
                 if n_pres:
@@ -4407,7 +4493,7 @@ class PreferenceStore:
                             parts.append("不喜欢组更偏" + "、".join(neg_d))
                         lines.append("两组语义差异最明显：" + "；".join(parts) + "。")
             else:
-                lines.append("预训练 YAMNet 目前没有识别到足够稳定的乐器/人声/风格概念；原始标签可看下方“语义诊断”。")
+                lines.append("预训练 MusicNN 目前没有识别到足够稳定的乐器/人声/风格/情绪概念；原始标签可看下方“语义诊断”。")
             # 概念瓶颈 skip 权重：模型真正学到的偏好/排斥方向，而非仅人工对比均值。
             # 展示按同一分组合并（同组内权重相加，对应模型里重复概念维度的实际合计贡献）。
             sl = weights.get("report_skip_l") or weights.get("skip_l") or []
@@ -4611,7 +4697,7 @@ class PreferenceStore:
         parsed: List[Dict[str, Any]] = []
         with _conn() as c:
             semantic_rows = int(c.execute(
-                "SELECT COUNT(*) FROM semantic_embeddings WHERE model=? AND version=?",
+                "SELECT COUNT(*) FROM semantic_profiles WHERE model=? AND version=?",
                 (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
             ).fetchone()[0])
             for lab in labels:
@@ -4715,19 +4801,17 @@ class PreferenceStore:
         if missing:
             lines.append("缺失语义的曲目(前10): " + "、".join(missing[:10]))
         lines.append("")
-        lines.append("通用背景标签（AudioSet 父级/占位标签，已剔除，不参与音乐语义判断；数值为组内均值）:")
+        lines.append("MusicNN 为音乐专用 100 标签词表，没有 AudioSet 式泛背景占位标签；以下分组展示组内均值：")
         lines.append("  喜欢: " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_generic) or "无"))
         lines.append("  不喜欢: " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_generic) or "无"))
         lines.append("")
-        lines.append("喜欢组 YAMNet 特定高分标签（已剔除通用标签） (n=%d):" % counts.get("like", 0))
+        lines.append("喜欢组 MusicNN 高分标签 (n=%d):" % counts.get("like", 0))
         lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in pos_top) or "无"))
-        lines.append("不喜欢组 YAMNet 特定高分标签（已剔除通用标签） (n=%d):" % counts.get("dislike", 0))
+        lines.append("不喜欢组 MusicNN 高分标签 (n=%d):" % counts.get("dislike", 0))
         lines.append("  " + ("; ".join("%s %.4f" % (x["label"], x["score"]) for x in neg_top) or "无"))
-        lines.append("  （Music 主类原始概率均值：喜欢 %.4f / 不喜欢 %.4f；概念占比 = 原始概念均值 ÷ Music 主类概率）" % (
-            (sums["like"][semantic_lib.label_index("Music")] / counts["like"]) if counts.get("like") and semantic_lib.label_index("Music") >= 0 else 0.0,
-            (sums["dislike"][semantic_lib.label_index("Music")] / counts["dislike"]) if counts.get("dislike") and semantic_lib.label_index("Music") >= 0 else 0.0))
+        lines.append("  （MusicNN 直接输出乐器/人声/风格/情绪概率；概念占比 = 同组概念原始强度归一，便于人类阅读）")
         lines.append("")
-        lines.append("音乐概念（占 Music 主类比例均值 = 原始概念概率 ÷ 该曲 Music 主类概率；AudioSet 是多标签、概念之间并不互斥，各概念数值不相加为 100%；模型输入就使用这份相对强度，理解报告里的百分比则换算成下面的概念构成占比）:")
+        lines.append("音乐概念（MusicNN 多标签概率均值；同一首曲可命中多个概念，概念之间并不互斥，各概念数值不相加为 100%；模型输入使用原始概念强度，理解报告里的百分比则换算成下面的概念构成占比）:")
         lines.append("  %-14s %8s %8s %8s %9s %9s" % ("概念", "喜欢", "不喜欢", "差值", "偏好权重", "排斥权重"))
         for row in concept_rows[:12]:
             sl = "%.4f" % row["skipLike"] if row["skipLike"] is not None else "-"
@@ -4841,7 +4925,7 @@ class PreferenceStore:
                 "SELECT COUNT(*) FROM models WHERE encoder=?", (MODEL_VERSION,)
             ).fetchone()[0])
             semantic_embedded = int(c.execute(
-                "SELECT COUNT(*) FROM semantic_embeddings WHERE model=? AND version=?",
+                "SELECT COUNT(*) FROM semantic_profiles WHERE model=? AND version=?",
                 (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
             ).fetchone()[0])
             offline_counts = {"waiting": 0, "running": 0, "done": 0, "error": 0}
@@ -4912,7 +4996,7 @@ class PreferenceStore:
                 "embedDim": pref_models.EMB_DIM,
             },
             "depsReady": {
-                "yamnet": bool(semantic_lib.available()),
+                "musicnn": bool(semantic_lib.available()),
                 "ffmpeg": bool(ffbin.available()),
             },
         }

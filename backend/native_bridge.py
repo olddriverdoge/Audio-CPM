@@ -146,7 +146,7 @@ def semantic_available() -> bool:
 
 
 def semantic_analyze_wav(wav_path, out_path):
-    # 兼容旧调用签名：直接走外置 YAMNet 引擎分析 WAV 并把 JSON 写入 out_path
+    # 兼容旧调用签名：直接走外置 MusicNN 引擎分析 WAV 并把 JSON 写入 out_path
     try:
         import json as _json
         from . import semantic, audiodecode

@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from .config import DATA_DIR, MEDIA_EXTS
 from .meta import probe_file_detail
@@ -57,7 +57,23 @@ CREATE TABLE IF NOT EXISTS tracks (
     has_cover INTEGER DEFAULT 0,
     error TEXT DEFAULT '',
     indexed_at REAL DEFAULT 0,
+    meta_source TEXT DEFAULT '',
+    meta_pending INTEGER DEFAULT 0,
     UNIQUE(dir, name, size)
+);
+CREATE TABLE IF NOT EXISTS track_overrides (
+    path TEXT PRIMARY KEY,
+    title TEXT DEFAULT '',
+    artist TEXT DEFAULT '',
+    album TEXT DEFAULT '',
+    album_artist TEXT DEFAULT '',
+    genre TEXT DEFAULT '',
+    year TEXT DEFAULT '',
+    composer TEXT DEFAULT '',
+    track TEXT DEFAULT '',
+    disc TEXT DEFAULT '',
+    extra TEXT DEFAULT '{}',
+    updated_at REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_dir ON tracks(dir);
 CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album, album_artist);
@@ -78,6 +94,14 @@ def _init_db():
         os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
         with _conn() as c:
             c.executescript(_SCHEMA)
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(tracks)").fetchall()}
+            if "meta_source" not in cols:
+                c.execute("ALTER TABLE tracks ADD COLUMN meta_source TEXT DEFAULT ''")
+            if "meta_pending" not in cols:
+                c.execute("ALTER TABLE tracks ADD COLUMN meta_pending INTEGER DEFAULT 0")
+            ocols = {r["name"] for r in c.execute("PRAGMA table_info(track_overrides)").fetchall()}
+            if "extra" not in ocols:
+                c.execute("ALTER TABLE track_overrides ADD COLUMN extra TEXT DEFAULT '{}'")
     except Exception:
         pass
 
@@ -158,21 +182,159 @@ def _year(tags: Dict) -> str:
     return m.group(0) if m else raw[:4]
 
 
+_META_FIELDS = ("title", "artist", "album", "album_artist", "genre", "year", "composer", "track", "disc")
+_CLEARED = "\x00"  # 覆盖层里显式清空/移除内嵌值的墓碑标记（不写回音频文件）
+_META_ALIASES = {"albumartist": "album_artist", "albumArtist": "album_artist", "tracknumber": "track",
+                 "discnumber": "disc"}
+
+
+def _norm_meta_key(k: Any) -> str:
+    raw = str(k or "").strip()
+    low = raw.lower()
+    return _META_ALIASES.get(raw) or _META_ALIASES.get(low) or low
+
+
+def _parse_filename_meta(path: str) -> Dict[str, str]:
+    """本地文件名/目录规则识别：只做保守拆分，识别不出的字段留空等待用户确认。"""
+    base = os.path.basename(path)
+    stem = os.path.splitext(base)[0].strip()
+    track = ""
+    m = re.match(r"^(\d{1,3})[\s._\-、]+(.+)$", stem)
+    if m:
+        track = str(int(m.group(1)))
+        stem = m.group(2).strip()
+    artist = ""
+    title = stem or base
+    parts = re.split(r"\s+[-–—]\s+", stem, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        artist, title = parts[0].strip(), parts[1].strip()
+    album = os.path.basename(os.path.dirname(path)).strip()
+    return {"title": title, "artist": artist, "album": album, "track": track}
+
+
+def get_metadata_override(path: str) -> Optional[Dict[str, str]]:
+    try:
+        with _conn() as c:
+            row = c.execute("SELECT * FROM track_overrides WHERE path=?", (os.path.abspath(path),)).fetchone()
+        if not row:
+            return None
+        out = {k: (row[k] or "") for k in _META_FIELDS}
+        try:
+            extra = json.loads(row["extra"] or "{}")
+            if isinstance(extra, dict):
+                for k, v in extra.items():
+                    if isinstance(k, str) and k and k not in out:
+                        out[k] = str(v or "")
+        except Exception:
+            pass
+        return out
+    except Exception:
+        return None
+
+
+def apply_metadata_overlay(path: str, detail: Dict) -> Dict:
+    """把本机 App 数据库里的用户修正合并到 probe 结果（不写回音频文件）。"""
+    if not isinstance(detail, dict):
+        return detail
+    ov = get_metadata_override(path)
+    if not ov:
+        return detail
+    tags = dict(detail.get("tags") or {})
+    for k, v in ov.items():
+        if v == _CLEARED:
+            tags.pop(k, None)
+        elif v != "":
+            tags[k] = v
+    detail["tags"] = tags
+    detail["metadataSource"] = "local-override"
+    detail["localOnly"] = True
+    return detail
+
+
+def save_metadata_override(path: str, tags: Optional[Dict[str, Any]] = None,
+                           remove: Optional[List[str]] = None) -> Dict[str, Any]:
+    """元数据编辑只落到本机 App 数据库覆盖层；不改音频文件，后续再考虑写回。"""
+    p = os.path.abspath(path)
+    cur = get_metadata_override(p) or {k: "" for k in _META_FIELDS}
+    def _put(raw_key: Any, raw_val: Any) -> None:
+        nk = _norm_meta_key(raw_key)
+        if not nk or len(nk) > 48:
+            return
+        val = str(raw_val if raw_val is not None else "").strip()
+        cur[nk] = val if val != "" else _CLEARED
+    for k, v in (tags or {}).items():
+        _put(k, v)
+    for k in (remove or []):
+        _put(k, "")
+    extra = {k: v for k, v in cur.items() if k not in _META_FIELDS and v != ""}
+    now = time.time()
+    with _conn() as c:
+        c.execute("INSERT INTO track_overrides(path,title,artist,album,album_artist,genre,year,composer,track,disc,extra,updated_at) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET title=excluded.title,"
+                  "artist=excluded.artist,album=excluded.album,album_artist=excluded.album_artist,"
+                  "genre=excluded.genre,year=excluded.year,composer=excluded.composer,track=excluded.track,"
+                  "disc=excluded.disc,extra=excluded.extra,updated_at=excluded.updated_at",
+                  (p, cur.get("title", ""), cur.get("artist", ""), cur.get("album", ""),
+                   cur.get("album_artist", ""), cur.get("genre", ""), cur.get("year", ""),
+                   cur.get("composer", ""), cur.get("track", ""), cur.get("disc", ""),
+                   json.dumps(extra, ensure_ascii=False), now))
+        def _dbv(key: str) -> str:
+            val = cur.get(key, "")
+            return "" if val == _CLEARED else val
+        artist_v = _dbv("artist")
+        album_artist_v = _dbv("album_artist") or artist_v
+        c.execute("UPDATE tracks SET title=?,artist=?,album=?,album_artist=?,genre=?,year=?,composer=?,"
+                  "track=?,disc=?,meta_source='manual',meta_pending=0 WHERE path=?",
+                  (_dbv("title"), artist_v, _dbv("album"), album_artist_v, _dbv("genre"),
+                   _dbv("year"), _dbv("composer"), _dbv("track"), _dbv("disc"), p))
+    return {"path": p, "fields": {k: ("" if v == _CLEARED else v) for k, v in cur.items()}}
+
+
+def pending_metadata(limit: int = 100) -> List[Dict[str, Any]]:
+    try:
+        with _conn() as c:
+            rows = c.execute("SELECT * FROM tracks WHERE meta_pending=1 ORDER BY indexed_at DESC LIMIT ?",
+                             (max(1, min(500, int(limit or 100))),)).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def confirm_metadata(paths: List[str]) -> int:
+    n = 0
+    with _conn() as c:
+        for raw in paths or []:
+            p = os.path.abspath(str(raw or ""))
+            if not p:
+                continue
+            cur = c.execute("UPDATE tracks SET meta_pending=0 WHERE path=?", (p,))
+            n += int(cur.rowcount or 0)
+    return n
+
+
 def _probe(path: str) -> Dict:
     d = probe_file_detail(path)
     tags = d.get("tags") or {}
     audio = d.get("audio") or {}
     fmt = d.get("format") or {}
-    title = _first(tags, "title") or os.path.splitext(os.path.basename(path))[0]
-    return {
+    inferred = _parse_filename_meta(path)
+    title_emb = _first(tags, "title")
+    artist_emb = _first(tags, "artist")
+    album_emb = _first(tags, "album")
+    title = title_emb or inferred.get("title") or os.path.splitext(os.path.basename(path))[0]
+    artist = artist_emb or inferred.get("artist") or ""
+    album = album_emb or inferred.get("album") or ""
+    used_infer = (not title_emb) or (not artist_emb and bool(inferred.get("artist")))
+    source = "filename" if used_infer else "embedded"
+    row = {
         "title": title,
-        "artist": _first(tags, "artist"),
-        "album": _first(tags, "album"),
-        "album_artist": _first(tags, "album_artist", "albumartist") or _first(tags, "artist"),
+        "artist": artist,
+        "album": album,
+        "album_artist": _first(tags, "album_artist", "albumartist") or artist,
         "genre": _first(tags, "genre"),
         "year": _year(tags),
         "composer": _first(tags, "composer"),
-        "track": _first(tags, "track", "tracknumber"),
+        "track": _first(tags, "track", "tracknumber") or inferred.get("track", ""),
         "disc": _first(tags, "disc", "discnumber"),
         "duration": _float(audio.get("duration") or fmt.get("duration")),
         "format": str(fmt.get("format_name") or audio.get("codec_name") or ""),
@@ -181,8 +343,26 @@ def _probe(path: str) -> Dict:
         "channels": _int(audio.get("channels")),
         "has_cover": 1 if d.get("has_cover") else 0,
         "error": str(d.get("error") or ""),
+        "meta_source": source,
+        "meta_pending": 1 if source == "filename" else 0,
     }
-
+    ov = get_metadata_override(path)
+    if ov:
+        for k in _META_FIELDS:
+            v = ov.get(k) or ""
+            if v == _CLEARED:
+                row[k] = ""
+            elif v != "":
+                row[k] = v
+        if ov.get("album_artist") == _CLEARED:
+            row["album_artist"] = "" if ov.get("artist") == _CLEARED else (ov.get("artist") or "")
+        elif ov.get("album_artist"):
+            row["album_artist"] = ov.get("album_artist")
+        elif ov.get("artist") == _CLEARED:
+            row["album_artist"] = ""
+        row["meta_source"] = "manual"
+        row["meta_pending"] = 0
+    return row
 
 def _search_where(query, fields=None):
     """把搜索词拆成 token，按选中字段拼 WHERE。search / groups 共用同一套语义。"""
@@ -267,6 +447,8 @@ def _track_dict(row: sqlite3.Row) -> Dict:
         "channels": _int(row["channels"]) if "channels" in keys else 0,
         "folder": row["folder"] or "",
         "hasCover": bool(row["has_cover"]) if "has_cover" in keys else False,
+        "metadataSource": row["meta_source"] if "meta_source" in keys else "",
+        "metadataPending": bool(row["meta_pending"]) if "meta_pending" in keys else False,
         "indexed": True,
     }
 
@@ -479,20 +661,22 @@ class LibraryStore:
                         c.execute(
                             "INSERT INTO tracks(dir,name,size,path,mtime,title,artist,album,album_artist,"
                             "genre,year,composer,track,disc,duration,format,bitrate,sample_rate,channels,"
-                            "folder,has_cover,error,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                            "folder,has_cover,error,indexed_at,meta_source,meta_pending) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                             "ON CONFLICT(dir,name,size) DO UPDATE SET path=excluded.path,mtime=excluded.mtime,"
                             "title=excluded.title,artist=excluded.artist,album=excluded.album,"
                             "album_artist=excluded.album_artist,genre=excluded.genre,year=excluded.year,"
                             "composer=excluded.composer,track=excluded.track,disc=excluded.disc,"
                             "duration=excluded.duration,format=excluded.format,bitrate=excluded.bitrate,"
                             "sample_rate=excluded.sample_rate,channels=excluded.channels,folder=excluded.folder,"
-                            "has_cover=excluded.has_cover,error=excluded.error,indexed_at=excluded.indexed_at",
+                            "has_cover=excluded.has_cover,error=excluded.error,indexed_at=excluded.indexed_at,"
+                            "meta_source=excluded.meta_source,meta_pending=excluded.meta_pending",
                             (row["dir"], row["name"], row["size"], row["path"], row["mtime"],
                              row["title"], row["artist"], row["album"], row["album_artist"],
                              row["genre"], row["year"], row["composer"], row["track"], row["disc"],
                              row["duration"], row["format"], row["bitrate"], row["sample_rate"],
                              row["channels"], row["folder"], row["has_cover"], row["error"],
-                             row["indexed_at"])
+                             row["indexed_at"], row.get("meta_source", ""), int(row.get("meta_pending") or 0))
                         )
                     with self._lock:
                         if old is None:

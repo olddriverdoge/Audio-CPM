@@ -520,7 +520,20 @@ class UiRegression:
             chips = self.page.locator("#lib-fields .lib-field").count()
             self.require(chips == 7, f"search field chips: {chips}")
             rows = self.page.locator("#lib-list .lib-row").count()
-            return f"{rows} indexed rows, {chips} search fields"
+            # 无内嵌标签音频会按文件名识别并进入待确认列表：横幅可见，点「全部确认」后隐藏且后端清零。
+            pend = self.page.evaluate(
+                "async () => (await (await fetch('/api/library/metadata/pending?limit=50')).json()).tracks || []")
+            self.require(len(pend) >= 1, f"expected filename-inferred pending metadata: {pend}")
+            self.page.locator("#lib-meta-banner").wait_for(state="visible", timeout=5000)
+            btxt = self.page.locator("#lib-meta-text").inner_text()
+            self.require("文件名识别" in btxt and "本机" in btxt, f"metadata banner copy: {btxt!r}")
+            self.page.locator("#lib-meta-confirm").click()
+            self.page.wait_for_function(
+                "() => document.querySelector('#lib-meta-banner').classList.contains('hidden')", timeout=6000)
+            after = self.page.evaluate(
+                "async () => (await (await fetch('/api/library/metadata/pending?limit=50')).json()).tracks || []")
+            self.require(len(after) == 0, f"metadata confirm did not clear pending: {after}")
+            return f"{rows} indexed rows, {chips} search fields, pending metadata confirmed"
         self.check("library first-run directory guide and scan", setup_and_scan, "library-setup")
 
         def search_and_fields():
@@ -5449,7 +5462,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             page.wait_for_function("() => (document.getElementById('space-status').textContent || '').indexOf('已恢复默认缓存策略') >= 0", timeout=4000)
             dbs_text = page.inner_text("#space-dbs")
             for need in ("曲库索引数据库", "个人喜好数据库", "不喜欢永久封存", "星级评价记录",
-                         "YAMNet 语义画像", "声学 embedding", "文件夹分析缓存", "压缩数据库"):
+                         "MusicNN 语义画像", "声学 embedding", "文件夹分析缓存", "压缩数据库"):
                 self.require(need in dbs_text, f"space db card missing text {need}: {dbs_text[:300]}")
             # 非空表不得显示 0 B：若无 dbstat 则以「约 X」估算展示
             tbl_stats = page.evaluate("""() => [...document.querySelectorAll('#space-dbs .space-row')].map(r => ({

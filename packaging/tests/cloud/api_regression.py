@@ -557,6 +557,95 @@ class ApiRegression:
             return f"no-op incremental, {state.get('progress', {}).get('updated', 0)} updated"
         self.check("library incremental scan skips unchanged files", incremental_scan)
 
+        def metadata_overlay_local_only():
+            import hashlib
+            t1 = Path(self.local_path(self.fx["track1"]))
+            t2 = Path(self.local_path(self.fx["track2"]))
+            # Track Two.wav 没有可读内嵌标签：曲库按文件名/目录给出待确认元数据
+            pend = self.jget("/api/library/metadata/pending", params={"limit": 50})
+            self.require(pend.get("ok") is True, f"metadata pending: {pend}")
+            p_paths = [str(x.get("path") or "") for x in (pend.get("tracks") or [])]
+            self.require(str(t2) in p_paths, f"filename-inferred track should await confirmation: {p_paths}")
+            conf = self.jpost("/api/library/metadata/confirm", {"paths": [str(t2)]})
+            self.require(conf.get("ok") is True and int(conf.get("confirmed") or 0) >= 1,
+                         f"metadata confirm: {conf}")
+            pend2 = self.jget("/api/library/metadata/pending", params={"limit": 50})
+            p2 = [str(x.get("path") or "") for x in (pend2.get("tracks") or [])]
+            self.require(str(t2) not in p2, f"confirmed track still pending: {p2}")
+
+            h0 = hashlib.sha256(t1.read_bytes()).hexdigest()
+            out = self.jpost("/api/edit_tags", {"path": f"local:{t1}",
+                                                "tags": {"title": "Local Overlay Title", "artist": ""}})
+            self.require(out.get("ok") is True and out.get("localOnly") is True,
+                         f"edit_tags should be local-only: {out}")
+            h1 = hashlib.sha256(t1.read_bytes()).hexdigest()
+            self.require(h0 == h1, "local metadata edit must not rewrite audio file bytes")
+            probe = self.jget("/api/probe_file", params={"path": f"local:{t1}"})
+            self.require(probe.get("tags", {}).get("title") == "Local Overlay Title"
+                         and "artist" not in probe.get("tags", {}),
+                         f"overlay readback/tombstone failed: {probe.get('tags')}")
+            rows = self.jget("/api/library/search", params={"q": "Local Overlay", "fields": "title"})
+            self.require(rows.get("total") == 1 and (rows.get("tracks") or [{}])[0].get("metadataSource") == "manual",
+                         f"library search should reflect local overlay: {rows}")
+            back = self.jpost("/api/edit_tags", {"path": f"local:{t1}",
+                                                 "tags": {"title": "Track One", "artist": "Test Artist"}})
+            self.require(back.get("ok") is True, f"restore overlay: {back}")
+            probe2 = self.jget("/api/probe_file", params={"path": f"local:{t1}"})
+            self.require(probe2.get("tags", {}).get("title") == "Track One"
+                         and probe2.get("tags", {}).get("artist") == "Test Artist",
+                         f"overlay restore failed: {probe2.get('tags')}")
+            return "pending confirm + local-only edit/tombstone + library sync, file bytes unchanged"
+        self.check("metadata overlay stays local (pending confirm, edit, clear, search sync)", metadata_overlay_local_only)
+
+        def upgrade_migration_resets_model_cache_state():
+            # 模拟 0.12.x 老库：semantic_pipeline_version 仍是 YAMNet 时代；升级启动应清模型/缓存、
+            # 保留打星/不喜欢/embedding、清训练游标并写 upgrade_retrain_pending。
+            import subprocess, sys, tempfile, json as _json
+            repo = str(Path(__file__).resolve().parents[3])
+            seed = (
+                "import sys, sqlite3, time; sys.path.insert(0, %r);\n"
+                "from backend import preference; preference._init_db();\n"
+                "c = sqlite3.connect(%r); now = time.time();\n"
+                "c.execute(\"INSERT INTO feedback_events(fingerprint,action,rating,path,title,artist,album,source,created_at) VALUES('F1','like',5,'/tmp/a.flac','T','A','Al','ui',?)\", (now,));\n"
+                "c.execute(\"INSERT INTO embeddings(fingerprint,encoder,dim,vec,profile,created_at) VALUES('F1','e',851,?, '{}', ?)\", (b'x', now));\n"
+                "c.execute(\"INSERT INTO semantic_profiles(fingerprint,model,version,packed,created_at) VALUES('F1','musicnn','old',?,?)\", (b'x', now));\n"
+                "c.execute(\"INSERT INTO models(id,version,encoder,weights,meta,summary_text,name,kind,status,train_tracks,updated_at,created_at) VALUES(1,'v','e','{}','{}','','old','main','published',1,?,?)\", (now, now));\n"
+                "c.execute(\"INSERT INTO analysis_cache(cache_key,dir,include_subdirs,model_id,result,updated_at) VALUES('k','/tmp',1,1,'{}',?)\", (now,));\n"
+                "c.execute(\"INSERT OR REPLACE INTO pref_meta(key,value) VALUES('semantic_pipeline_version','yamnet-embed-tflite-2')\");\n"
+                "c.execute(\"INSERT OR REPLACE INTO pref_meta(key,value) VALUES('last_train_event_id','5')\");\n"
+                "c.commit(); c.close()\n"
+            )
+            check = (
+                "import sys, sqlite3, json; sys.path.insert(0, %r);\n"
+                "from backend import preference; preference._init_db();\n"
+                "c = sqlite3.connect(%r);\n"
+                "counts = {t: c.execute('SELECT COUNT(*) FROM ' + t).fetchone()[0] for t in ('feedback_events','embeddings','semantic_profiles','models','analysis_cache')};\n"
+                "meta = dict(c.execute('SELECT key,value FROM pref_meta').fetchall());\n"
+                "print(json.dumps({'counts': counts, 'meta': meta}))\n"
+            )
+            with tempfile.TemporaryDirectory(prefix='ac2_mig_') as td:
+                db = str(Path(td) / 'ac2_preference.db')
+                env = dict(os.environ, AC2_DATA_DIR=td)
+                r1 = subprocess.run([sys.executable, '-c', seed % (repo, db)], env=env,
+                                    capture_output=True, text=True, timeout=30)
+                self.require(r1.returncode == 0, f"seed old db failed: {r1.stderr[-400:]}")
+                r2 = subprocess.run([sys.executable, '-c', check % (repo, db)], env=env,
+                                    capture_output=True, text=True, timeout=30)
+                self.require(r2.returncode == 0, f"migration run failed: {r2.stderr[-400:]}")
+                out = _json.loads(r2.stdout.strip().splitlines()[-1])
+            cts, meta = out["counts"], out["meta"]
+            self.require(cts["feedback_events"] == 1 and cts["embeddings"] == 1,
+                         f"migration must preserve feedback/embeddings: {cts}")
+            self.require(cts["semantic_profiles"] == 0 and cts["models"] == 0 and cts["analysis_cache"] == 0,
+                         f"migration must clear old models/semantic cache/analysis cache: {cts}")
+            self.require(meta.get("semantic_pipeline_version") == "musicnn-dual-tflite-1"
+                         and str(meta.get("upgrade_retrain_pending")).lower() == "true"
+                         and "last_train_event_id" not in meta and "last_trained_at" not in meta,
+                         f"migration metadata wrong: {meta}")
+            return "old models/caches cleared, feedback kept, all-feedback pending retrain armed"
+
+        self.check("upgrade migration clears old model/cache state and preserves feedback", upgrade_migration_resets_model_cache_state)
+
         def reject_invalid_dir():
             r = self.post("/api/library/config", {"dirs": ["local:/definitely-not-a-real-dir-xyz"]})
             self.require(r.status_code == 400, f"invalid dir accepted: {r.status_code}")
@@ -917,8 +1006,8 @@ class ApiRegression:
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(mm.get("modelArch") == "v7-style-atlas" and mm.get("algo") == "taste_map_v2",
-                         f"active main model should be v7 style-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(mm.get("modelArch") == "v8-musicnn-atlas" and mm.get("algo") == "taste_map_v3",
+                         f"active main model should be v8 musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
             self.require(int(mm.get("clusterCount") or 0) >= 1 and
                          int(mm.get("negClusterCount") or 0) >= 1,
                          f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
@@ -930,22 +1019,22 @@ class ApiRegression:
                          f"style clusters should be named in natural language: {cs}")
             self.require("风格簇" in summary and "喜欢的风格" in summary,
                          f"taste summary should explain style clusters: {summary[:240]}")
-            self.require(mm.get("semantic_version") == "yamnet-embed-tflite-2" and
+            self.require(mm.get("semantic_version") == "musicnn-dual-tflite-1" and
                          int(mm.get("concept_dim") or 0) >= 15,
                          f"semantic concept vector missing: {mm}")
             self.require(int((st.get("counts") or {}).get("semanticEmbedded") or 0) >= 4,
-                         f"YAMNet semantic cache not populated: {st.get('counts')}")
+                         f"MusicNN semantic cache not populated: {st.get('counts')}")
             self.require("聚类由模型自己决定" in summary and "改名" in summary,
                          f"taste summary should state model-owned clustering + rename-only maintenance: {summary[-200:]}")
             self.require(int(mm.get("summaryVersion") or 0) >= 2, f"summary report version missing: {mm}")
             self.require("重新分配权重" not in summary and "较常见" not in summary,
                          f"misleading semantic wording should be gone: {summary[:400]}")
-            if "YAMNet 音乐语义" in summary:
-                sempart = summary[summary.index("YAMNet 音乐语义"):]
+            if "MusicNN" in summary:
+                sempart = summary[summary.index("MusicNN"):]
                 self.require("构成占比" in sempart and "合计 100%" in sempart and
                              ("相对更突出" in sempart or "两组语义差异最明显" in sempart),
                              f"semantic report should explain composition shares: {sempart[:400]}")
-            return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')} + yamnet"
+            return f"{m['version']} · {len(summary)} chars · {mm.get('model_in_dim')}→{mm.get('hidden_dim')} + musicnn"
 
         self.check("local neural training produces plain-language understanding", train_and_report)
 
@@ -959,17 +1048,16 @@ class ApiRegression:
                          f"diagnostic top tags missing: {d.get('topTags')}")
             self.require(len(d.get("concepts") or []) >= 15 and "语义模型" in (d.get("text") or ""),
                          f"diagnostic concept table missing: {str(d.get('text'))[:200]}")
-            generic_names = {"Music", "Musical instrument", "Silence", "Sound effect",
-                             "Background music", "Theme music"}
             for g in ("like", "dislike"):
                 labs = {x.get("label") for x in (d.get("topTags") or {}).get(g) or []}
-                self.require(not (labs & generic_names),
-                             f"generic AudioSet tags leaked into specific top tags ({g}): {labs}")
-                gl = {x.get("label") for x in (d.get("genericTags") or {}).get(g) or []}
-                self.require("Music" in gl, f"generic background tags missing ({g}): {gl}")
-            self.require("占 Music 主类比例" in (d.get("text") or "") and
-                         "已剔除通用标签" in (d.get("text") or ""),
-                         f"diagnostic relative concept explanation missing: {str(d.get('text'))[:260]}")
+                self.require(len(labs) >= 3, f"MusicNN top tags missing ({g}): {labs}")
+                self.require(not (labs & {"Music", "Musical instrument", "Silence"}),
+                             f"AudioSet generic tags leaked into MusicNN output ({g}): {labs}")
+                gl = (d.get("genericTags") or {}).get(g) or []
+                self.require(not gl, f"MusicNN has no AudioSet placeholder tags, genericTags should stay empty ({g}): {gl}")
+            self.require("MusicNN 为音乐专用" in (d.get("text") or "") and
+                         "MusicNN 直接输出" in (d.get("text") or ""),
+                         f"diagnostic MusicNN explanation missing: {str(d.get('text'))[:260]}")
             self.require(any(int(x.get("rawLikeMean") is not None) for x in (d.get("concepts") or [])),
                          f"raw concept means missing: {d.get('concepts')}")
             self.require(int(c.get("allZeroTracks") or 0) == 0,
@@ -2278,9 +2366,9 @@ class ApiRegression:
             self.require(ds.get("ok") is True, f"deps status failed: {ds}")
             by_id = ds.get("byId") or {}
             self.require(by_id.get("exoplayer", {}).get("builtin") is True and
-                         by_id.get("yamnet", {}).get("installed") is True and
-                         by_id.get("yamnet", {}).get("runtimeReady") is not False,
-                         f"deps catalog should include builtin exoplayer and ready yamnet: {by_id}")
+                         by_id.get("musicnn", {}).get("installed") is True and
+                         by_id.get("musicnn", {}).get("runtimeReady") is not False,
+                         f"deps catalog should include builtin exoplayer and ready musicnn: {by_id}")
             str_st = self.jpost("/api/preference/models/%d/strictness" % mid, {"strictness": "strict"})
             self.require(str_st.get("ok") is True and str_st.get("strictness") == "strict", f"strictness switch failed: {str_st}")
             cc_s = self.jget("/api/preference/analysis_cache", params={"dir": vref, "includeSubdirs": "0"})

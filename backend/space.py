@@ -280,10 +280,10 @@ def overview() -> Dict[str, Any]:
                        "bytes": _table_bytes_known("embeddings", pref_tables, pref_bytes),
                        "bytesEstimated": _table_estimated("embeddings", pref_tables),
                        "protected": False, "deletable": True, "action": "pref_embeddings", "note": "清理后训练/分析时按需重新提取"},
-        "semantic_embeddings": {"title": "YAMNet 语义画像", "rows": int((pref_tables.get("semantic_embeddings") or {}).get("rows") or 0),
-                                "bytes": _table_bytes_known("semantic_embeddings", pref_tables, pref_bytes),
-                                "bytesEstimated": _table_estimated("semantic_embeddings", pref_tables),
-                                "protected": False, "deletable": True, "action": "pref_semantic", "note": "清理后首次训练/分析会重新跑 YAMNet"},
+        "semantic_embeddings": {"title": "MusicNN 语义画像", "rows": int((pref_tables.get("semantic_profiles") or {}).get("rows") or 0),
+                                "bytes": _table_bytes_known("semantic_profiles", pref_tables, pref_bytes),
+                                "bytesEstimated": _table_estimated("semantic_profiles", pref_tables),
+                                "protected": False, "deletable": True, "action": "pref_semantic", "note": "紧凑存储的标签/概念/音色表征；清理后首次训练/分析会重新跑 MusicNN"},
         "models": {"title": "偏好模型", "rows": len(models), "bytes": model_bytes,
                    "protected": False, "models": models, "note": "已发布模型参与打分投票；可清理草稿模型、删除单个模型或删除全部"},
         "analysis_cache": {"title": "文件夹分析缓存", "rows": int((pref_tables.get("analysis_cache") or {}).get("rows") or 0),
@@ -444,8 +444,9 @@ def clean(action: str, model_id: int = 0) -> Dict[str, Any]:
                             c.execute("DELETE FROM embeddings")
                             c.commit(); msg = "已清空声学 embedding；下次训练/分析会按需重算"
                         elif action == "pref_semantic":
+                            c.execute("DELETE FROM semantic_profiles")
                             c.execute("DELETE FROM semantic_embeddings")
-                            c.commit(); msg = "已清空 YAMNet 语义画像；下次训练/分析会重新提取"
+                            c.commit(); msg = "已清空 MusicNN 语义画像；下次训练/分析会重新提取"
                         elif action == "pref_analysis_cache":
                             c.execute("DELETE FROM analysis_cache")
                             c.commit(); msg = "已清空文件夹分析缓存"

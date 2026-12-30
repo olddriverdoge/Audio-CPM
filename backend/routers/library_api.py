@@ -5,7 +5,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..library import DEFAULT_SEARCH_FIELDS, GROUP_FIELDS, SEARCH_FIELDS, library
+from ..library import DEFAULT_SEARCH_FIELDS, GROUP_FIELDS, SEARCH_FIELDS, library, pending_metadata, confirm_metadata
 from ..simple import body, qi, qs
 
 
@@ -85,6 +85,16 @@ async def library_album(request: Request):
     return _json(out)
 
 
+async def library_metadata_pending(request: Request):
+    return _json({"ok": True, "tracks": await run_in_threadpool(pending_metadata, qi(request, "limit", 100))})
+
+
+async def library_metadata_confirm(request: Request):
+    data = await body(request)
+    n = await run_in_threadpool(confirm_metadata, data.get("paths") or [])
+    return _json({"ok": True, "confirmed": n})
+
+
 routes = [
     Route('/api/library/state', library_state, methods=['GET']),
     Route('/api/library/config', library_config, methods=['POST']),
@@ -95,4 +105,6 @@ routes = [
     Route('/api/library/groups', library_groups, methods=['GET']),
     Route('/api/library/group', library_group, methods=['GET']),
     Route('/api/library/album', library_album, methods=['GET']),
+    Route('/api/library/metadata/pending', library_metadata_pending, methods=['GET']),
+    Route('/api/library/metadata/confirm', library_metadata_confirm, methods=['POST']),
 ]

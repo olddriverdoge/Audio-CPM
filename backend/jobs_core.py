@@ -209,25 +209,23 @@ def manage_single_tags_v2(input_file: str, name_pattern: Optional[str]) -> str:
                     flags=re.IGNORECASE | re.DOTALL).strip()
         if cc:
             edits['comment'] = cc
-    r = edit_tags_file(input_file, edits, [])
-    if not r.get('ok'):
-        raise Exception('写入标签失败: ' + (r.get('error') or ''))
-
     fields = {'artist': cps, 'album_artist': aats, 'title': tags.get('title', ''),
               'album': tags.get('album', ''), 'composer': cps, 'track': tags.get('track', ''),
               'disc': tags.get('disc', ''), 'filename': file_name,
               'year': tags.get('date', '') or tags.get('year', ''), 'genre': tags.get('genre', '')}
     new_base = render_name_pattern(name_pattern, fields, file_name)
     new_name = os.path.join(os.path.dirname(input_file), f"{new_base}{extension}")
-    if os.path.abspath(new_name) == os.path.abspath(input_file):
-        return input_file
     if os.path.exists(new_name):
         base, ext = os.path.splitext(new_name)
         i = 1
         while os.path.exists(new_name) and i <= 999:
             new_name = f"{base}_{i}{ext}"
             i += 1
-    os.rename(input_file, new_name)
+    if os.path.abspath(new_name) != os.path.abspath(input_file):
+        os.rename(input_file, new_name)
+    # 元数据只写本机曲库覆盖层，不改写音频文件内嵌标签；按改名后的路径落库，扫描后即可生效。
+    from . import library as _library
+    _library.save_metadata_override(new_name, edits, [])
     return new_name
 
 def preview_rename(iopath, name_pattern=None, only_files=None, limit=30):
@@ -539,7 +537,7 @@ def edit_metadata_batch(iopath, mode='fixed', tags=None, template=None,
         regex, fields, resolved = resolve_meta_template(template, files)
     total = len(files)
     result = {'success': 0, 'failed': 0, 'unchanged': 0, 'template': resolved,
-              'files': []}
+              'localOnly': True, 'files': []}
     if progress_cb:
         progress_cb({'event': 'plan', 'phase': 'metadata', 'total': total,
                      'folder': iopath, 'spec': mode, 'template': resolved})
@@ -556,13 +554,12 @@ def edit_metadata_batch(iopath, mode='fixed', tags=None, template=None,
                     progress_cb({'event': 'file_done', 'index': idx + 1, 'total': total,
                                  'file': f, 'output': f, 'status': 'ok'})
                 continue
-            r = edit_tags_file(f, edits, [])
-            if not r.get('ok'):
-                raise ValueError('写入标签失败: ' + (r.get('error') or ''))
+            # 元数据只写本机曲库覆盖层（不修改音频文件），后续再提供显式写回文件入口。
+            from . import library as _library
+            _library.save_metadata_override(f, edits, [])
             result['success'] += 1
             result['files'].append({'file': f, 'output': f, 'status': 'ok',
-                                    'tags': edits,
-                                    'warnings': r.get('warnings') or []})
+                                    'localOnly': True, 'tags': edits, 'warnings': []})
             if progress_cb:
                 progress_cb({'event': 'file_done', 'index': idx + 1, 'total': total,
                              'file': f, 'output': f, 'status': 'ok'})

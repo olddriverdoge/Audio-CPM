@@ -444,6 +444,10 @@
       <div class="lib-browse" id="lib-browse" aria-label="聚合浏览维度"></div>
     </div>
     <div class="lib-crumb hidden" id="lib-crumb"></div>
+    <div class="lib-metabanner hidden" id="lib-meta-banner" role="status">
+      <span id="lib-meta-text"></span>
+      <button type="button" class="small" id="lib-meta-confirm">全部确认</button>
+    </div>
     <div class="lib-seltools hidden" id="lib-sel-tools">
       <span id="lib-sel-info">已选 0 首</span>
       <button type="button" class="small" id="lib-sel-all">全选</button>
@@ -731,12 +735,12 @@
       <summary class="pref-section-title">语义诊断与高级</summary>
       <div class="pref-debug-wrap">
         <button type="button" class="small" id="pref-debug-btn">刷新诊断</button>
-        <pre class="pref-debug" id="pref-semantic-debug">点“刷新诊断”查看 YAMNet 语义模型、缓存与音乐概念对比；排查语义是否生效时可复制这段文字。</pre>
+        <pre class="pref-debug" id="pref-semantic-debug">点“刷新诊断”查看 MusicNN 音乐语义模型、缓存与音乐概念对比；排查语义是否生效时可复制这段文字。</pre>
       </div>
     </details>
     <div class="pref-card pref-guide hidden" id="pref-guide">
       <div class="pref-section-title">怎么使用 <button type="button" class="small" id="pref-guide-close">知道了</button></div>
-      <div class="pref-help">在播放页或曲库给歌曲打星、点“不喜欢”。训练会把本地声学特征与 YAMNet 音乐语义（乐器、人声、曲风）结合；训练完成后，到任意文件夹点“喜好分析”查看结果，不会改变原有列表排序和滚动位置。</div>
+      <div class="pref-help">在播放页或曲库给歌曲打星、点“不喜欢”。训练会把本地声学特征与 MusicNN 音乐语义（乐器、人声、风格、情绪）结合；训练完成后，到任意文件夹点“喜好分析”查看结果，不会改变原有列表排序和滚动位置。</div>
     </div>
   </div>
   <b class="fw-resize" id="fw-pref-resize" title="拖动调整大小"></b>
