@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
 """Audio-CPM 音乐模型核心算法层（纯 Python 标准库，无 numpy/torch 依赖）。
 
-0.13.0 / v8 MusicNN 架构：
+0.13.1 / v9 MusicNN 去基线架构：
 1. 多模态曲目表征 cv（851 维单位向量，点积即余弦相似度）：
    - MusicNN 双词表（MTT+MSD）753 维音色表征（mean/max pool 球面归一融合）15%；
    - 32 维四组可读语义概念（乐器 10 / 人声 4 / 风格 10 / 情绪 8）共 75%（乐器 25% + 人声 10% + 风格 25% + 情绪 15%）；
    - 66 维 16kHz 声学特征 10%（节奏/动态/响度/MFCC/谱形/色度等，只作辅助）。
    主模型输入 mx 96 维（32 声学投影 + 64 语义/音色投影），语义主导，黑盒嵌入与声学不抢主导权。
-2. 子模型 = 风格参考集度量模型 `sub_style_metric_v2`（只推荐不排斥）：
+2. 子模型 = 风格参考集度量模型 `sub_style_metric_v3`（只推荐不排斥）：
    - 参考集度量 + 多子簇原型 + top-k kNN + 留一/背景校准，支持宽松/标准/严格三档阈值平移；
    - 输出 styleMatch 与 topRefs，绝不投 👎。
-3. 品味主体在 backend/taste_model.py（`taste_map_v3` / `v8-musicnn-atlas`）：
+3. 品味主体在 backend/taste_model.py（`taste_map_v4` / `v9-musicnn-centered-atlas`）：
    - 个体锚点 + 保守多风格簇 + 相对差评边界（👎 需 ≥ max(0.02, margin) 明显反超），只有品味模型可投 👎。
 4. 统一投票聚合 aggregate_votes 保持唯一口径，避免分析缓存与重新分析分叉。
 """
@@ -37,7 +37,9 @@ MAIN_SEM_IN = 64
 MAIN_IN_DIM = MAIN_AC_IN + MAIN_SEM_IN  # 96
 MAIN_HIDDEN = 24
 
-SUB_ALGO = 'sub_style_metric_v2'
+SUB_ALGO = 'sub_style_metric_v3'
+OLD_SUB_ALGO = 'sub_style_metric_v2'
+FEATURE_VERSION = 'musicnn-centered-v2'
 MAIN_ALGO = 'main_mlp_v6'
 
 # 主权重：乐器 25% + 人声 10% = 35%；风格 25%；情绪 15%；黑盒音色 15%；技术声学 10%
@@ -92,12 +94,35 @@ def _build_sparse_proj(n_out: int, n_in: int, taps: int, seed: int) -> List[List
     return cols
 
 
-_SPARSE_IV20 = _build_sparse_proj(20, 10, 10, 202611)
-_SPARSE_VOC8 = _build_sparse_proj(8, 4, 4, 202612)
-_SPARSE_ST16 = _build_sparse_proj(16, 10, 10, 202613)
-_SPARSE_MO12 = _build_sparse_proj(12, 8, 8, 202614)
-_SPARSE_EMB8 = _build_sparse_proj(8, EMB_DIM, 24, 202615)
 _SPARSE_AC32 = _build_sparse_proj(32, AC_DIM, 8, 202603)
+_SPARSE_EMB32 = _build_sparse_proj(32, EMB_DIM, 48, 202615)
+
+
+def _centered_unit(seg: Sequence[float], min_contrast: float = 0.02) -> List[float]:
+    """组内去基线：只保留“哪几个概念比这首歌的平均更突出”，再 L2 单位化。
+
+    MusicNN 概念是独立 sigmoid 概率，任意歌曲都带一层共同的正分基线；直接单位化会让
+    无关歌曲的余弦相似度集中在 0.9 以上，聚簇时把所有喜欢/不喜欢各压成一大簇。这里先减去
+    组内均值，抹掉共同基线；若组内几乎没有对比（全平），视为该组无有效信息返回零向量，
+    避免把舍入噪声放大成风格信号。
+    """
+    vals = [float(x) for x in (seg or [])]
+    if not vals:
+        return []
+    if max(vals) - min(vals) < min_contrast:
+        return [0.0] * len(vals)
+    mean = sum(vals) / len(vals)
+    return unit([x - mean for x in vals])
+
+
+def _centered_emb(raw: Sequence[float]) -> List[float]:
+    """音色嵌入同样去掉逐曲的平均激活基线，避免所有歌共享方向抵消风格差异。"""
+    vals = [float(x) for x in raw]
+    if not vals:
+        return []
+    mean = sum(vals) / len(vals)
+    centered = [x - mean for x in vals]
+    return unit(centered) if l2_norm(centered) > 1e-9 else unit(vals)
 
 
 def _sparse_apply(vec: Sequence[float], cols: List[List[Tuple[int, float]]]) -> List[float]:
@@ -125,12 +150,23 @@ _GENERIC_IDX = None
 
 
 def semantic_groups(sem: Optional[Dict[str, Any]]) -> Dict[str, List[float]]:
-    """从语义画像取四组 L2 单位化概念向量；缺语义时返回全零。"""
+    """从语义画像取四组“去基线后的相对突出度”单位向量；缺语义/组内全平返回零向量。"""
+    dims = dict(getattr(semantic_lib, 'GROUP_DIMS', {}) or {})
+    order = tuple(getattr(semantic_lib, 'GROUP_ORDER', ()) or ())
     try:
-        g = semantic_lib.group_vectors(sem or {})
-        return {k: list(g.get(k) or []) for k in semantic_lib.GROUP_ORDER}
+        flat = [float(x) for x in semantic_lib.concepts_from_profile(sem or {})]
+        out: Dict[str, List[float]] = {}
+        pos = 0
+        for k in order:
+            dim = int(dims.get(k, 0) or 0)
+            seg = flat[pos:pos + dim]
+            if len(seg) < dim:
+                seg += [0.0] * (dim - len(seg))
+            out[k] = _centered_unit(seg)
+            pos += dim
+        return out
     except Exception:
-        return {k: [0.0] * int(semantic_lib.GROUP_DIMS.get(k, 0)) for k in semantic_lib.GROUP_ORDER}
+        return {k: [0.0] * int(dims.get(k, 0)) for k in order}
 
 
 def acoustic_block(vec: Sequence[float], prof: Optional[Dict[str, Any]]) -> List[float]:
@@ -162,9 +198,11 @@ def acoustic_block(vec: Sequence[float], prof: Optional[Dict[str, Any]]) -> List
 
 def build_rep(vec: Sequence[float], prof: Optional[Dict[str, Any]],
               sem: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """构建语义主导曲目表征：
+    """构建语义主导曲目表征（0.13.1 去基线版）：
     - cv: 乐器 25% + 人声 10% + 风格 25% + 情绪 15% + 黑盒音色 15% + 技术声学 10%；
-    - mx: 96 维主模型输入（32 声学投影 + 64 语义/音色投影，保持声学在前 32 维的旧契约）。
+      四组概念先做组内去基线（相对突出度），避免所有歌共享正分基线导致相似度虚高。
+    - mx: 96 维主模型/品味模型相似度输入 = 32 维声学投影 + 32 维去基线语义概念
+      + 32 维去基线音色嵌入投影（不再对概念做随机稀疏投影，保留语义细节）。
     缺失模态按零向量占位，不重复计分，也不因缺项而把整条向量压成零。
     """
     sem = sem or {}
@@ -175,7 +213,7 @@ def build_rep(vec: Sequence[float], prof: Optional[Dict[str, Any]],
     mood = unit(g.get("情绪") or [0.0] * 8)
     raw_emb = sem.get("emb") or []
     has_emb = len(raw_emb) >= EMB_DIM
-    emb = unit([float(x) for x in raw_emb[:EMB_DIM]]) if has_emb else None
+    emb = _centered_emb([float(x) for x in raw_emb[:EMB_DIM]]) if has_emb else None
     ac = acoustic_block(vec or [], prof)
     has_sem = any(abs(float(x)) > 1e-9 for grp in (inst, vocal, style, mood) for x in grp)
 
@@ -188,18 +226,20 @@ def build_rep(vec: Sequence[float], prof: Optional[Dict[str, Any]],
         + [math.sqrt(W_AC) * x for x in ac]
     )
 
-    # 主模型 96 维输入：声学 32 + 乐器 20 + 人声 8 + 风格 16 + 情绪 12 + 音色 8
+    # 主模型/品味模型 96 维输入：声学 32 + 语义概念 32 + 去基线音色投影 32
     p_ac = [math.sqrt(W_AC) * x for x in _sparse_apply(ac, _SPARSE_AC32)]
-    p_iv = [math.sqrt(W_INST) * x for x in _sparse_apply(inst, _SPARSE_IV20)]
-    p_voc = [math.sqrt(W_VOC) * x for x in _sparse_apply(vocal, _SPARSE_VOC8)]
-    p_st = [math.sqrt(W_STYLE) * x for x in _sparse_apply(style, _SPARSE_ST16)]
-    p_mo = [math.sqrt(W_MOOD) * x for x in _sparse_apply(mood, _SPARSE_MO12)]
-    p_emb = ([math.sqrt(W_EMB) * x for x in _sparse_apply(emb, _SPARSE_EMB8)]
-             if emb is not None else [0.0] * 8)
-    mx = unit(p_ac + p_iv + p_voc + p_st + p_mo + p_emb)
+    p_con = (
+        [math.sqrt(W_INST) * x for x in inst]
+        + [math.sqrt(W_VOC) * x for x in vocal]
+        + [math.sqrt(W_STYLE) * x for x in style]
+        + [math.sqrt(W_MOOD) * x for x in mood]
+    )
+    p_emb = ([math.sqrt(W_EMB) * x for x in _sparse_apply(emb, _SPARSE_EMB32)]
+             if emb is not None else [0.0] * 32)
+    mx = unit(p_ac + p_con + p_emb)
     mc = mx[MAIN_AC_IN:]
     return {'cv': cv, 'mx': mx, 'mc': mc, 'has_emb': has_emb, 'has_sc': has_sem,
-            'featureVersion': 'musicnn-v1'}
+            'featureVersion': FEATURE_VERSION}
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +299,7 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
     arch = str(meta.get('modelArch') or '') or str(w.get('modelArch') or '')
     # v7 风格图鉴品味模型（个体锚点 + 保守多风格簇）与风格参考模型都算当前架构；
     # 旧 main_mlp_v5 与旧 v6 品味模型（taste_map_v1）视为旧架构，触发后台无损重训升级。
-    if arch in ('v8-musicnn-atlas', 'v7-style-atlas') or algo in ('taste_map_v3', 'taste_map_v2'):
+    if arch in ('v9-musicnn-centered-atlas', 'v7-style-atlas') or algo in ('taste_map_v4', 'taste_map_v2'):
         return True
     if algo == SUB_ALGO:
         return True

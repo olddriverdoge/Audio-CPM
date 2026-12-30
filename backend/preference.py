@@ -2677,7 +2677,7 @@ class PreferenceStore:
             "posRecallLoO": meta.get("posRecallLoO"),
             "bgFalseRate": meta.get("bgFalseRate"),
             "algo": algo,
-            "isTaste": bool(algo == taste_model.TASTE_ALGO),
+            "isTaste": bool(algo in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO)),
             "seedCount": int(meta.get("seedCount") or 0),
             "negClusterCount": int(meta.get("negClusterCount") or 0),
             "looseLikeCount": int(meta.get("looseLikeCount") or 0),
@@ -3230,7 +3230,9 @@ class PreferenceStore:
                 "has_pos": bool(meta.get("has_pos")), "has_neg": bool(meta.get("has_neg")),
                 "arch": "legacy", "ref_vecs": [],
             }
-            if pref_models.is_v5_model(m):
+            old_taste_ok = (kind == "main" and w.get("algo") in
+                            (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO))
+            if pref_models.is_v5_model(m) or old_taste_ok:
                 if kind == "sub" and w.get("algo") == pref_models.SUB_ALGO:
                     cv_map: Dict[str, List[float]] = {}
                     fps = [str(r.get("fp") or "") for r in (w.get("refs") or []) if r.get("fp")]
@@ -3245,7 +3247,7 @@ class PreferenceStore:
                     item["arch"] = "sub_v5"
                     item["ref_vecs"] = pref_models.submodel_refs_with_vectors(w, cv_map)
                 elif kind == "main":
-                    if w.get("algo") == taste_model.TASTE_ALGO:
+                    if w.get("algo") in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO):
                         item["arch"] = "main_v6"
                     else:
                         item["arch"] = "main_v5"
@@ -3394,7 +3396,7 @@ class PreferenceStore:
         m = self._load_full_model(mid) if mid else None
         if not m or (m.get("kind") or "main") != "main":
             return None
-        if (m.get("weights") or {}).get("algo") != taste_model.TASTE_ALGO:
+        if (m.get("weights") or {}).get("algo") not in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO):
             return None
         return m
 
@@ -4056,6 +4058,7 @@ class PreferenceStore:
                     "modelArch": taste_model.TASTE_ARCH,
                     "algo": taste_model.TASTE_ALGO,
                     "acoustic_encoder": ENCODER_VERSION,
+                    "rep_feature_version": pref_models.FEATURE_VERSION,
                     "semantic_model": semantic_lib.SEMANTIC_MODEL,
                     "semantic_version": semantic_lib.SEMANTIC_VERSION,
                     "modelName": name, "kind": "main",
@@ -4090,6 +4093,7 @@ class PreferenceStore:
                     "encoder": MODEL_VERSION, "modelArch": pref_models.MODEL_ARCH,
                     "algo": pref_models.SUB_ALGO,
                     "acoustic_encoder": ENCODER_VERSION,
+                    "rep_feature_version": pref_models.FEATURE_VERSION,
                     "semantic_model": semantic_lib.SEMANTIC_MODEL,
                     "semantic_version": semantic_lib.SEMANTIC_VERSION,
                     "has_pos": True, "has_neg": False,

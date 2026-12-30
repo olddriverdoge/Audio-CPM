@@ -1006,8 +1006,8 @@ class ApiRegression:
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(mm.get("modelArch") == "v8-musicnn-atlas" and mm.get("algo") == "taste_map_v3",
-                         f"active main model should be v8 musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(mm.get("modelArch") == "v9-musicnn-centered-atlas" and mm.get("algo") == "taste_map_v4",
+                         f"active main model should be v9 centered musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
             self.require(int(mm.get("clusterCount") or 0) >= 1 and
                          int(mm.get("negClusterCount") or 0) >= 1,
                          f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
@@ -2094,6 +2094,105 @@ class ApiRegression:
             return "v7 rules: conservative >=4 clustering, loose anchors scored, rename migration, map distance sane"
 
         self.check("taste model v7 conservative clustering + individual anchors + style map", taste_v7_algorithm_rules)
+
+        def taste_v9_centered_rep_and_vote():
+            """0.13.1 回归：去基线表征让带共同概率基线的多风格曲库能拆出多簇；投票不再把差评判成喜欢。"""
+            import random as _random
+            import sys as _sys
+            from pathlib import Path as _P
+            repo = _P(__file__).resolve().parents[3]
+            if str(repo) not in _sys.path:
+                _sys.path.insert(0, str(repo))
+            from backend import pref_models as pm
+            from backend import semantic as semlib
+            from backend import taste_model as tm
+
+            # 1) 投票边界：ds > ls 时必须绝不是 liked（旧版 0<=ds-ls<0.02 会误投 liked）
+            th = {"tLike": 0.60, "tDislike": 0.60, "margin": 0.02}
+            for diff in (0.001, 0.005, 0.01, 0.019, 0.03, 0.08):
+                v = tm._vote_from_scores(0.70, 0.70 + diff, th, True, True)
+                self.require(v != "liked", f"ds > ls must never be liked (diff={diff}): {v}")
+            self.require(tm._vote_from_scores(0.70, 0.70, th, True, True) != "liked",
+                         "tie with dislikes present should stay uncertain instead of liked")
+            self.require(tm._vote_from_scores(0.70, 0.65, th, True, True) == "liked",
+                         "clear like margin should still vote liked")
+            self.require(tm._vote_from_scores(0.70, 0.72, th, True, True) == "disliked",
+                         "clear dislike margin should vote disliked")
+
+            # 2) 带共同概率基线的三风格合成画像：去基线后同风格更近、异风格更远
+            keys = [c["key"] for c in semlib.CONCEPTS]
+            styles = {
+                "A": {"piano": .85, "strings": .75, "ensemble": .78, "classical_style": .85,
+                      "ambient_chill": .60, "calm": .80, "melancholy": .65, "instrumental": .70},
+                "B": {"guitar": .85, "drums": .80, "male_vocal": .75, "singing": .80,
+                      "rock_metal": .85, "indie_alternative": .60, "energetic": .85, "raw_edgy": .80},
+                "C": {"synth": .85, "drums": .75, "female_vocal": .60, "singing": .65,
+                      "electronic_style": .85, "pop": .65, "energetic": .70, "dreamy": .70},
+            }
+            rng = _random.Random(42)
+            items = []
+            for st, peaks in styles.items():
+                for i in range(4):
+                    concepts = {k: 0.42 for k in keys}  # 所有歌共享正分基线
+                    concepts.update(peaks)
+                    for k in keys:
+                        concepts[k] = round(max(.02, min(.98, concepts[k] + rng.uniform(-.05, .05))), 3)
+                    emb = [0.05 + rng.uniform(0, .03) for _ in range(pm.EMB_DIM)]
+                    base = {"A": 0, "B": 120, "C": 240}[st]
+                    for j in range(base, base + 60):
+                        emb[j] += 0.6 + rng.uniform(-.08, .08)
+                    sem = {"concepts": concepts, "emb": [max(0.0, x) for x in emb], "scores": [0.0] * 100}
+                    rep = pm.build_rep([0.0] * 66, {}, sem)
+                    items.append((st, i, sem, rep))
+            self.require(all(len(r["cv"]) == pm.CV_DIM and len(r["mx"]) == pm.MAIN_IN_DIM and
+                             r.get("featureVersion") == pm.FEATURE_VERSION for _, _, _, r in items),
+                         "centered representation shape/version mismatch")
+
+            def cos(a, b):
+                return sum(x * y for x, y in zip(a, b))
+            for key in ("cv", "mx"):
+                within = [cos(items[i][3][key], items[j][3][key]) for i in range(len(items))
+                          for j in range(i + 1, len(items)) if items[i][0] == items[j][0]]
+                cross = [cos(items[i][3][key], items[j][3][key]) for i in range(len(items))
+                         for j in range(i + 1, len(items)) if items[i][0] != items[j][0]]
+                self.require(min(within) > max(cross) + 0.25,
+                             f"centered {key} should separate shared-baseline styles: "
+                             f"within_min={min(within):.3f} cross_max={max(cross):.3f}")
+
+            samples = []
+            for st, i, sem, rep in items:
+                samples.append({
+                    "fingerprint": "%s%d" % (st, i), "kind": "like" if st in ("A", "B") else "dislike",
+                    "rating": 5 if st in ("A", "B") else 0, "title": "%s%d" % (st, i),
+                    "artist": "Algo", "rep": rep, "semantic": sem,
+                    "concepts": semlib.model_concepts_from_profile(sem),
+                })
+            w4, meta4 = tm.train_taste_map(samples, None, "v9-test")
+            self.require(meta4["clusterCount"] == 2 and meta4["negClusterCount"] == 1,
+                         f"two like styles + one dislike style must form 3 clusters, not 1+1: "
+                         f"like={meta4['clusterCount']} neg={meta4['negClusterCount']} "
+                         f"loose={meta4['looseLikeCount']}/{meta4['looseDislikeCount']}")
+            self.require(meta4["selfCheck"].get("dislikeMisjudgedAsLike") == 0.0,
+                         f"no disliked anchor should be misjudged as liked: {meta4['selfCheck']}")
+            for st, i, sem, rep in items[::4]:
+                out = tm.score_taste(w4, rep["mx"])
+                self.require(out["vote"] == ("disliked" if st == "C" else "liked"),
+                             f"held-out style {st} should score correctly: {out}")
+
+            # 旧 0.13.0 taste_map_v3 人工改名按成员重合度迁移
+            old_v3 = {
+                "algo": "taste_map_v3", "clusters": [{
+                    "id": "c9", "kind": "like", "name": "我的旧夜色", "autoName": "旧名",
+                    "userNamed": True, "status": "formal",
+                    "members": [{"fp": "A%d" % i} for i in range(4)],
+                }], "negClusters": [],
+            }
+            wm4, _ = tm.train_taste_map(samples, old_v3, "v9-mig")
+            self.require(any(c.get("userNamed") and c.get("name") == "我的旧夜色" for c in wm4["clusters"]),
+                         f"old v3 user-renamed cluster should migrate by member overlap: {[c.get('name') for c in wm4['clusters']]}")
+            return "centered concepts separate multi-style library, symmetric vote never turns ds>ls into liked, v3 rename migrated"
+
+        self.check("taste model v9 centered representation, adaptive clustering and symmetric vote", taste_v9_centered_rep_and_vote)
 
 
         def auto_train_follows_same_gate():

@@ -20,9 +20,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import pref_models
 
-TASTE_ALGO = 'taste_map_v3'
-OLD_TASTE_ALGO = 'taste_map_v2'
-TASTE_ARCH = 'v8-musicnn-atlas'
+TASTE_ALGO = 'taste_map_v4'
+OLD_TASTE_ALGO = 'taste_map_v3'
+OLDER_TASTE_ALGOS = ('taste_map_v2', 'taste_map_v1')
+TASTE_ARCH = 'v9-musicnn-centered-atlas'
 KNN_K = 8
 JOIN_T = 0.72            # 新歌归入已有簇的门槛（簇主题相似度）
 LOCAL_T = 0.68           # 新歌与簇内具体成员的最高相似度门槛（要求有真实共同点）
@@ -415,12 +416,13 @@ def _vote_from_scores(ls: float, ds: float, thresholds: Dict[str, Any],
                       has_like: bool, has_dislike: bool) -> str:
     t_l = float(thresholds.get('tLike') or DEFAULT_TLIKE)
     t_d = float(thresholds.get('tDislike') or DEFAULT_TDISLIKE)
-    margin = float(thresholds.get('margin') or DEFAULT_MARGIN)
-    # 硬性 👎 必须拉开一个有意义的边界，避免仅凭 1% 上下的噪声把明确的喜欢曲目压成不喜欢
-    eff_margin = max(0.02, margin)
-    if has_dislike and ds >= t_d and (ds - ls) >= eff_margin:
+    margin = max(0.0, float(thresholds.get('margin') if thresholds.get('margin') is not None else DEFAULT_MARGIN))
+    # 对称边界：喜欢与不喜欢都必须比对方高出校准出的 margin 才给出硬判定；中间带一律待定。
+    # 旧版用非对称容差（👎 需 ≥2% 反超，👍 却允许被反超 2%），两簇相似度接近时会导致
+    # 差评曲目普遍落入“差评只高一点点”的死区并反被判成 👍；对称写法保证 ds > ls 时绝不投喜欢。
+    if has_dislike and ds >= t_d and (not has_like or (ds - ls) >= margin):
         return 'disliked'
-    if has_like and ls >= t_l and (ls - ds) >= -eff_margin and not (has_dislike and ds > ls + eff_margin):
+    if has_like and ls >= t_l and (not has_dislike or (ls - ds) >= margin):
         return 'liked'
     return 'uncertain'
 
@@ -626,7 +628,7 @@ def _calibrate(likes: List[Dict[str, Any]], dislikes: List[Dict[str, Any]],
     best_score = -1e9
     if not pos_pairs and not neg_pairs:
         return {'tLike': DEFAULT_TLIKE, 'tDislike': DEFAULT_TDISLIKE, 'margin': DEFAULT_MARGIN}, {}
-    margins = (0.02, 0.03, 0.05, 0.08, 0.12, 0.16)
+    margins = (0.0, 0.015, 0.02, 0.03, 0.05, 0.08, 0.12, 0.16)
     for tl in t_l_cands:
         for td in t_d_cands:
             for mg in margins:
@@ -675,8 +677,31 @@ def _local_support(member: Dict[str, Any], cluster: Dict[str, Any]) -> float:
     return best
 
 
+def _adaptive_thresholds(members: List[Dict[str, Any]]) -> Tuple[float, float]:
+    """按当前用户同类曲目的相似度分布标定成簇连接/内聚门槛（q75 钳位在 0.62..0.82）。
+
+    去基线后的特征空间仍会因曲库风格跨度而异：只用固定 0.72 时，小众/跨度大的曲库可能
+    永远长不出簇；这里取同类锚点两两相似度的上四分位作为连接门槛，再限幅在保守区间。
+    """
+    vecs = [m.get('v') or [] for m in members if len(m.get('v') or []) >= 8]
+    sims: List[float] = []
+    for i in range(len(vecs)):
+        for j in range(i + 1, len(vecs)):
+            if len(vecs[i]) == len(vecs[j]):
+                sims.append(_dot(vecs[i], vecs[j]))
+    if len(sims) < 2:
+        return NEW_CLUSTER_LINK_T, NEW_CLUSTER_COHESION
+    sims.sort()
+    q = sims[min(len(sims) - 1, int(round(0.75 * (len(sims) - 1))))]
+    link = max(0.62, min(0.82, float(q)))
+    coh = max(0.58, link - 0.04)
+    return round(link, 4), round(coh, 4)
+
+
 def _grow_clusters(pool: List[Dict[str, Any]], kind: str, existing: List[Dict[str, Any]],
-                   next_id: int, vtag: str, changes: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+                   next_id: int, vtag: str, changes: Dict[str, Any],
+                   link_t: float = NEW_CLUSTER_LINK_T,
+                   cohesion_t: float = NEW_CLUSTER_COHESION) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     """从零散池里保守长出新风格簇：需 ≥4 首互相贴近、内部内聚、且与已有风格明显分得开。"""
     out: List[Dict[str, Any]] = []
     remaining = sorted([m for m in pool if (m.get('v') or [])], key=lambda m: str(m.get('fp') or ''))
@@ -686,12 +711,12 @@ def _grow_clusters(pool: List[Dict[str, Any]], kind: str, existing: List[Dict[st
         for i, seed in enumerate(remaining):
             sv = seed.get('v') or []
             group = [m for m in remaining
-                     if m is seed or (len(m.get('v') or []) == len(sv) and _dot(sv, m.get('v') or []) >= NEW_CLUSTER_LINK_T)]
+                     if m is seed or (len(m.get('v') or []) == len(sv) and _dot(sv, m.get('v') or []) >= link_t)]
             if len(group) < NEW_CLUSTER_MIN:
                 continue
             cent = _centroid(group)
             coh = _cohesion(group, cent)
-            if coh < NEW_CLUSTER_COHESION:
+            if coh < cohesion_t:
                 continue
             sep = max([_dot(cent, c.get('centroid') or []) for c in (existing + out)] or [0.0])
             if sep > SEPARATION_MAX:
@@ -716,7 +741,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
     """训练品味模型：保留个体锚点，保守聚簇；风格由模型自决，人工只保留簇改名。"""
     prev_raw = prev_weights if isinstance(prev_weights, dict) else {}
     prev_is_new = prev_raw.get('algo') == TASTE_ALGO
-    prev_is_old = prev_raw.get('algo') in (OLD_TASTE_ALGO, 'taste_map_v1')
+    prev_is_old = prev_raw.get('algo') in (OLD_TASTE_ALGO,) + OLDER_TASTE_ALGOS
     prev = prev_raw if prev_is_new else {}
     overrides_in = prev_raw.get('overrides') if isinstance(prev_raw.get('overrides'), dict) else {}
     overrides = {'names': dict(overrides_in.get('names') or {})}
@@ -793,7 +818,12 @@ def train_taste_map(samples: List[Dict[str, Any]],
                         old_named.append((kind, str(oc.get('name') or '').strip(), fps))
 
     # ---------- 2) 新歌先尝试归入已有风格簇（要求主题相近 + 与具体成员有共同点） ----------
-    def join_existing(cs: List[Dict[str, Any]], member_map: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    # 按同类锚点相似度分布自适应标定成簇门槛（去基线后不同曲库尺度不同）
+    like_link_t, like_coh_t = _adaptive_thresholds(likes)
+    neg_link_t, neg_coh_t = _adaptive_thresholds(dislikes)
+
+    def join_existing(cs: List[Dict[str, Any]], member_map: Dict[str, Dict[str, Any]],
+                      join_t: float = JOIN_T, local_t: float = LOCAL_T) -> List[Dict[str, Any]]:
         orphan: List[Dict[str, Any]] = []
         for fp in sorted(member_map.keys()):
             m = member_map[fp]
@@ -804,10 +834,10 @@ def train_taste_map(samples: List[Dict[str, Any]],
                 if (not c.get('members')) or len(c.get('members') or []) < NEW_CLUSTER_MIN:
                     continue
                 theme_s = _cluster_sim(c, m['v'])
-                if theme_s < JOIN_T:
+                if theme_s < join_t:
                     continue
                 local_s = _local_support(m, c)
-                if local_s < LOCAL_T:
+                if local_s < local_t:
                     continue
                 if theme_s > best_s or (theme_s == best_s and best_c is not None and str(c.get('id')) < str(best_c.get('id'))):
                     best_s, best_c = theme_s, c
@@ -822,16 +852,18 @@ def train_taste_map(samples: List[Dict[str, Any]],
                 orphan.append(m)
         return orphan
 
-    orphan_likes = join_existing(new_like, like_map)
-    orphan_dis = join_existing(new_neg, dis_map)
+    orphan_likes = join_existing(new_like, like_map, join_t=like_link_t, local_t=max(0.60, like_link_t - 0.04))
+    orphan_dis = join_existing(new_neg, dis_map, join_t=neg_link_t, local_t=max(0.60, neg_link_t - 0.04))
 
     # ---------- 3) 零散池保守成簇；未成簇的歌留在个体池 ----------
-    grown_like, loose_likes, next_id = _grow_clusters(orphan_likes, 'like', new_like, next_id, vtag, changes)
+    grown_like, loose_likes, next_id = _grow_clusters(orphan_likes, 'like', new_like, next_id, vtag, changes,
+                                                      link_t=like_link_t, cohesion_t=like_coh_t)
     for c in grown_like:
         new_like.append(c)
         for m in c['members']:
             assigned[m['fp']] = c['id']
-    grown_neg, loose_dis, next_id = _grow_clusters(orphan_dis, 'dislike', new_neg, next_id, vtag, changes)
+    grown_neg, loose_dis, next_id = _grow_clusters(orphan_dis, 'dislike', new_neg, next_id, vtag, changes,
+                                                   link_t=neg_link_t, cohesion_t=neg_coh_t)
     for c in grown_neg:
         new_neg.append(c)
         for m in c['members']:
@@ -1009,6 +1041,8 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'looseLikes': loose_likes, 'looseDislikes': loose_dis,
         'retiredClusters': retired_history[-40:],
         'thresholds': thresholds, 'knnK': KNN_K,
+        'clusterThresholds': {'likeLink': like_link_t, 'likeCohesion': like_coh_t,
+                              'negLink': neg_link_t, 'negCohesion': neg_coh_t},
         'overrides': overrides, 'nextId': next_id,
         'trainedV': vtag,
         'n_in': pref_models.MAIN_IN_DIM, 'n_hidden': 8,
@@ -1031,11 +1065,13 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'selfCheck': self_check,
         'changeSummary': changes,
         'thresholds': thresholds,
+        'clusterThresholds': weights.get('clusterThresholds'),
         'embedding_dim': 128, 'embedding_dim_max': 128,
         'model_in_dim': pref_models.MAIN_IN_DIM,
         'acoustic_dim': pref_models.MAIN_AC_IN, 'concept_dim': pref_models.MAIN_SEM_IN,
         'hidden_dim': 8,
         'semantic_version': 'musicnn-dual-tflite-1',
+        'rep_feature_version': pref_models.FEATURE_VERSION,
     }
     return weights, meta_extra
 
