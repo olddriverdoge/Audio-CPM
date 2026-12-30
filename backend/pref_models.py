@@ -265,9 +265,9 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
     w = m.get('weights') or {}
     algo = str(w.get('algo') or '')
     arch = str(meta.get('modelArch') or '') or str(w.get('modelArch') or '')
-    # v6 品味模型（多风格簇原型记忆）与 v5 风格参考模型都算当前架构；
-    # 旧 v5 主模型（main_mlp_v5 / v5-neural）视为旧架构，触发后台无损重训升级。
-    if arch == 'v6-taste-map' or algo == 'taste_map_v1':
+    # v7 风格图鉴品味模型（个体锚点 + 保守多风格簇）与风格参考模型都算当前架构；
+    # 旧 main_mlp_v5 与旧 v6 品味模型（taste_map_v1）视为旧架构，触发后台无损重训升级。
+    if arch == 'v7-style-atlas' or algo == 'taste_map_v2':
         return True
     if algo == SUB_ALGO:
         return True

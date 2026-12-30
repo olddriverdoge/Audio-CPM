@@ -86,12 +86,20 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
     (pref / "dislike").mkdir(parents=True, exist_ok=True)
     pref_like_a = pref / "like" / "Like Low.flac"
     pref_like_b = pref / "like" / "Like Mid.flac"
+    pref_like_c = pref / "like" / "Like Low B.flac"
+    pref_like_d = pref / "like" / "Like Mid B.flac"
     pref_dislike_a = pref / "dislike" / "Dislike High.flac"
     pref_dislike_b = pref / "dislike" / "Dislike Very High.flac"
+    pref_dislike_c = pref / "dislike" / "Dislike High B.flac"
+    pref_dislike_d = pref / "dislike" / "Dislike Very High B.flac"
     _tone(ffmpeg, pref_like_a, 220, 2.0, {"title": "Like Low", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_like_b, 440, 2.0, {"title": "Like Mid", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_like_b, 220, 1.7, {"title": "Like Mid", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_like_c, 220, 1.6, {"title": "Like Low B", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_like_d, 220, 1.5, {"title": "Like Mid B", "artist": "Pref Artist"})
     _tone(ffmpeg, pref_dislike_a, 1800, 2.0, {"title": "Dislike High", "artist": "Pref Artist"})
-    _tone(ffmpeg, pref_dislike_b, 3000, 2.0, {"title": "Dislike Very High", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_dislike_b, 1800, 1.7, {"title": "Dislike Very High", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_dislike_c, 1800, 1.6, {"title": "Dislike High B", "artist": "Pref Artist"})
+    _tone(ffmpeg, pref_dislike_d, 1800, 1.5, {"title": "Dislike Very High B", "artist": "Pref Artist"})
     pref_archive = pref / "Archive Dislike.flac"
     _tone(ffmpeg, pref_archive, 1200, 1.0, {"title": "Archive Dislike", "artist": "Pref Artist"})
 
@@ -218,8 +226,12 @@ def build_fixture(root: Path, ffmpeg: str = "ffmpeg") -> Dict[str, str]:
         "pref_dir": f"local:{pref}",
         "pref_like_a": f"local:{pref_like_a}",
         "pref_like_b": f"local:{pref_like_b}",
+        "pref_like_c": f"local:{pref_like_c}",
+        "pref_like_d": f"local:{pref_like_d}",
         "pref_dislike_a": f"local:{pref_dislike_a}",
         "pref_dislike_b": f"local:{pref_dislike_b}",
+        "pref_dislike_c": f"local:{pref_dislike_c}",
+        "pref_dislike_d": f"local:{pref_dislike_d}",
         "pref_archive": f"local:{pref_archive}",
         "album_a": f"local:{api / 'in' / 'Album A'}",
         "album_b": f"local:{api / 'in' / 'Album B'}",

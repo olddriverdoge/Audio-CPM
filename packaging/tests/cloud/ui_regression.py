@@ -3819,8 +3819,12 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)}).then(r => r.json());
                 await post('/api/preference/feedback', {path: fx.pref_like_a, action: 'like', rating: 5, source: 'ui_test'});
                 await post('/api/preference/feedback', {path: fx.pref_like_b, action: 'like', rating: 4, source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_like_c, action: 'like', rating: 5, source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_like_d, action: 'like', rating: 3, source: 'ui_test'});
                 await post('/api/preference/feedback', {path: fx.pref_dislike_a, action: 'dislike', source: 'ui_test'});
                 await post('/api/preference/feedback', {path: fx.pref_dislike_b, action: 'dislike', source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_dislike_c, action: 'dislike', source: 'ui_test'});
+                await post('/api/preference/feedback', {path: fx.pref_dislike_d, action: 'dislike', source: 'ui_test'});
                 await post('/api/preference/train', {force: true});
                 for (let i = 0; i < 120; i++) {
                   const t = await (await fetch('/api/preference/train/state')).json();
@@ -4132,34 +4136,150 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 page.wait_for_timeout(150)
                 self.check("unique main model pinned first with 品味模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, no delete, filters OK")
 
-                # 1b. v6 品味模型：待训练提醒条 + 立即训练按钮 + 风格簇管理面板
+                # 1b. v7 品味模型：待训练提醒条 + 立即训练按钮 + 「我的风格」图鉴（统一列表 / 星图 / 只改名）
                 pend_info = page.evaluate("""() => {
                   const bar = document.querySelector('.pref-pending-bar');
+                  const btn = document.querySelector('.pref-model-item[data-model-kind="main"] [data-model-act="clusters"]');
                   return {exists: !!bar, txt: bar ? bar.textContent : '',
                           btn: !!(bar && bar.querySelector('[data-model-act="pendtrain"]')),
-                          clusterBtn: !!document.querySelector('.pref-model-item[data-model-kind="main"] [data-model-act="clusters"]')};
+                          clusterBtn: !!btn, clusterTxt: btn ? btn.textContent : ''};
                 }""")
                 self.require(pend_info["exists"] and pend_info["btn"] and "待训练" in pend_info["txt"],
                              f"pending-train reminder bar with manual train button missing: {pend_info}")
-                self.require(pend_info["clusterBtn"], "main taste model card must expose 风格簇管理 button")
+                self.require(pend_info["clusterBtn"] and "我的风格" in pend_info["clusterTxt"],
+                             f"main taste model card must expose 我的风格 button: {pend_info}")
                 page.locator('.pref-model-item[data-model-kind="main"] [data-model-act="clusters"]').click()
                 page.wait_for_selector('#pref-cluster-overlay:not(.hidden) .pref-cluster-card', timeout=6000)
-                page.wait_for_timeout(200)
-                csheet = page.evaluate("""() => {
+                page.wait_for_timeout(250)
+                csheet = page.evaluate("""async () => {
                   const ov = document.getElementById('pref-cluster-overlay');
                   const cards = Array.from(ov.querySelectorAll('.pref-cluster-card'));
                   const r = ov.querySelector('.pref-cluster-sheet').getBoundingClientRect();
-                  return {n: cards.length, txt: ov.textContent || '',
-                          names: cards.map(c => (c.querySelector('.pref-cluster-name') || {}).textContent || ''),
-                          inView: r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 2};
+                  const cl = await (await fetch('/api/preference/taste/clusters')).json();
+                  const btnTxt = Array.from(ov.querySelectorAll('button')).map(b => b.textContent || '').join('|');
+                  const names = cards.map(c => (c.querySelector('.pref-cluster-name') || {}).textContent || '');
+                  const chips = cards.map(c => (c.querySelector('.pref-cluster-chip') || {}).textContent || '');
+                  return {n: cards.length, txt: ov.textContent || '', names: names, chips: chips,
+                          tabs: Array.from(ov.querySelectorAll('.pref-style-tab')).map(b => b.textContent),
+                          filters: Array.from(ov.querySelectorAll('.pref-style-filter')).map(b => b.textContent),
+                          hasOldOps: /选来合并|停用|移出/.test(btnTxt) && !btnTxt.includes('移出视野'),
+                          inView: r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 && r.bottom <= innerHeight + 2,
+                          api: {clusters: (cl.clusters || []).length, likes: (cl.clusters || []).filter(c => c.kind !== 'dislike').length,
+                                negs: (cl.clusters || []).filter(c => c.kind === 'dislike').length,
+                                looseL: cl.looseLikeCount || 0, looseD: cl.looseDislikeCount || 0,
+                                points: ((cl.map || {}).points || []).length}};
                 }""")
-                self.require(csheet["n"] >= 2 and "风格簇管理" in csheet["txt"] and "喜欢的风格簇" in csheet["txt"],
-                             f"cluster manager sheet should list like/dislike clusters: {csheet}")
+                api_c = csheet["api"]
+                self.require(csheet["n"] == api_c["clusters"] and csheet["n"] >= 1,
+                             f"style atlas unified list should render all clusters: {csheet}")
+                self.require("我的风格" in csheet["txt"] and "不是两个分区" in csheet["txt"] and
+                             "聚类由模型自己决定" in csheet["txt"] and "改名或恢复自动名" in csheet["txt"],
+                             f"style atlas copy should explain tendency tags + model-owned clustering: {csheet['txt'][:220]}")
+                self.require(csheet["tabs"] == ["列表", "星图"] and len(csheet["filters"]) == 3,
+                             f"style atlas should expose 列表/星图 tabs and 全部/偏爱/避雷 filters: {csheet}")
+                self.require(not csheet["hasOldOps"],
+                             f"old manual cluster operations (merge/disable/remove) must be gone: {csheet['txt'][:400]}")
                 self.require(csheet["inView"] and all(not any(ch.isdigit() for ch in n) for n in csheet["names"]),
-                             f"cluster sheet should fit viewport and use natural cluster names: {csheet}")
+                             f"style atlas should fit viewport and use natural style names: {csheet}")
+                self.require(all(ch in ("偏爱", "避雷") for ch in csheet["chips"]),
+                             f"each style card should carry a 偏爱/避雷 tendency chip, not a separate section: {csheet['chips']}")
+                if api_c["looseL"] + api_c["looseD"] > 0:
+                    self.require("零散收藏" in csheet["txt"] and "个体记忆" in csheet["txt"],
+                                 f"style atlas should explain loose individual anchors: {csheet['txt'][:300]}")
+                # 倾向筛选 + 星图
+                if api_c["likes"]:
+                    page.locator('#pref-cluster-overlay .pref-style-filter[data-kind="like"]').click()
+                    page.wait_for_timeout(150)
+                    n_like = page.locator('#pref-cluster-overlay .pref-cluster-card').count()
+                    self.require(n_like == api_c["likes"], f"like filter should show only like-tendency styles: {n_like} vs {api_c['likes']}")
+                if api_c["negs"]:
+                    page.locator('#pref-cluster-overlay .pref-style-filter[data-kind="dislike"]').click()
+                    page.wait_for_timeout(150)
+                    n_neg = page.locator('#pref-cluster-overlay .pref-cluster-card').count()
+                    self.require(n_neg == api_c["negs"], f"dislike filter should show only dislike-tendency styles: {n_neg} vs {api_c['negs']}")
+                else:
+                    page.locator('#pref-cluster-overlay .pref-style-filter[data-kind="dislike"]').click()
+                    page.wait_for_timeout(120)
+                    self.require(page.locator('#pref-cluster-overlay .pref-style-empty').count() == 1,
+                                 "empty dislike filter should explain instead of faking clusters")
+                page.locator('#pref-cluster-overlay .pref-style-filter[data-kind="all"]').click()
+                page.wait_for_timeout(120)
+                page.locator('#pref-cluster-overlay .pref-style-tab[data-view="map"]').click()
+                page.wait_for_selector('#pref-style-map', timeout=3000)
+                page.wait_for_timeout(300)
+                map_info = page.evaluate("""() => {
+                  const cv = document.getElementById('pref-style-map');
+                  if (!cv) return {ok: false};
+                  const r = cv.getBoundingClientRect();
+                  const ctx = cv.getContext('2d');
+                  let painted = 0;
+                  try {
+                    const data = ctx.getImageData(0, 0, cv.width, cv.height).data;
+                    for (let i = 3; i < data.length; i += 4) if (data[i] > 0) painted++;
+                  } catch (e) {}
+                  const legend = (document.querySelector('.pref-style-map-legend') || {}).textContent || '';
+                  const looseT = document.getElementById('pref-style-show-loose');
+                  return {ok: true, w: r.width, h: r.height, inView: r.left >= -1 && r.right <= innerWidth + 1 &&
+                          r.top >= -1 && r.bottom <= innerHeight + 2, painted: painted, legend: legend,
+                          hasLooseToggle: !!looseT, cvW: cv.clientWidth};
+                }""")
+                self.require(map_info.get("ok") and map_info["w"] > 150 and map_info["h"] > 150 and map_info["inView"],
+                             f"style map canvas should be visible inside viewport: {map_info}")
+                self.require(map_info["painted"] > 500 and "节点越近，听感越像" in map_info["legend"],
+                             f"style map should be painted with distance legend: {map_info}")
+                if api_c["looseL"] + api_c["looseD"] > 0:
+                    self.require(map_info["hasLooseToggle"] and map_info["painted"] > 0,
+                                 f"loose anchors toggle should appear when loose tracks exist: {map_info}")
+                # 点星图节点 → 底部出现对应风格详情卡
+                page.evaluate("""async () => {
+                  const cl = await (await fetch('/api/preference/taste/clusters')).json();
+                  const p = ((cl.map || {}).points || [])[0];
+                  window.__uiMapPick = p;
+                }""")
+                pick = page.evaluate("() => window.__uiMapPick")
+                if pick:
+                    W = page.evaluate("() => document.getElementById('pref-style-map').clientWidth")
+                    px = 46 + float(pick["x"]) * (W - 92)
+                    py = 46 + float(pick["y"]) * (300 - 92)
+                    page.locator('#pref-style-map').click(position={"x": px, "y": py})
+                    page.wait_for_timeout(200)
+                    detail = page.evaluate("""() => {
+                      const d = document.getElementById('pref-style-map-detail');
+                      const card = d ? d.querySelector('.pref-cluster-card') : null;
+                      return {hasCard: !!card, txt: d ? d.textContent : '',
+                              name: card ? ((card.querySelector('.pref-cluster-name') || {}).textContent || '') : ''};
+                    }""")
+                    self.require(detail["hasCard"] and detail["name"] == pick["name"],
+                                 f"clicking a map node should show that style's detail card: pick={pick} detail={detail}")
+                # 管理只允许改名 / 恢复自动名（真实点击走通）
+                page.locator('#pref-cluster-overlay .pref-style-tab[data-view="list"]').click()
+                page.wait_for_timeout(150)
+                first_card = page.locator('#pref-cluster-overlay .pref-style-card').first
+                auto_name = first_card.locator('.pref-cluster-name').inner_text()
+                first_card.locator('[data-cact="rename"]').click()
+                page.wait_for_selector('#pref-cluster-rename-input', timeout=2000)
+                page.locator('#pref-cluster-rename-input').fill("夜色温柔")
+                page.locator('#pref-cluster-overlay [data-cact="rename-save"]').click()
+                page.wait_for_function("""() => {
+                  const n = document.querySelector('#pref-cluster-overlay .pref-style-card .pref-cluster-name');
+                  return n && n.textContent === '夜色温柔';
+                }""", timeout=2500)
+                renamed = page.evaluate("""() => {
+                  const ov = document.getElementById('pref-cluster-overlay');
+                  const card = Array.from(ov.querySelectorAll('.pref-style-card')).find(c =>
+                    ((c.querySelector('.pref-cluster-name') || {}).textContent || '') === '夜色温柔');
+                  return !!card && !!(card.querySelector('[data-cact="reset-name"]'));
+                }""")
+                self.require(renamed, "renamed style should expose 恢复自动名 button")
+                page.locator('#pref-cluster-overlay .pref-style-card [data-cact="reset-name"]').click()
+                page.wait_for_function("""(auto) => {
+                  const names = Array.from(document.querySelectorAll('#pref-cluster-overlay .pref-style-card .pref-cluster-name')).map(n => n.textContent);
+                  return names.indexOf(auto) >= 0 && names.indexOf('夜色温柔') < 0;
+                }""", arg=auto_name, timeout=2500)
                 page.locator('#pref-cluster-overlay [data-cact="close"]').click()
                 page.wait_for_selector("#pref-cluster-overlay", state="hidden", timeout=3000)
-                self.check("taste model panel: pending reminder + manual train, cluster manager sheet lists natural-named clusters", lambda: f"cards={csheet['n']}")
+                self.check("taste model panel: pending reminder + 我的风格 atlas (list/map/filter/rename-reset, no manual merge)",
+                           lambda: f"cards={csheet['n']} points={api_c['points']} loose={api_c['looseL']}+{api_c['looseD']}")
 
                 # 2. 全屏选曲页：层级最顶、全选绑定、全选本页、单首排除记忆、取消零副作用
                 page.locator("#pref-model-add-btn").click()

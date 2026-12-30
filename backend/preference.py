@@ -2595,6 +2595,8 @@ class PreferenceStore:
             "isTaste": bool(algo == taste_model.TASTE_ALGO),
             "seedCount": int(meta.get("seedCount") or 0),
             "negClusterCount": int(meta.get("negClusterCount") or 0),
+            "looseLikeCount": int(meta.get("looseLikeCount") or 0),
+            "looseDislikeCount": int(meta.get("looseDislikeCount") or 0),
             "disabledClusterCount": int(meta.get("disabledClusterCount") or 0),
             "clusterSummary": cluster_summary,
             "selfCheck": meta.get("selfCheck") or {},
@@ -3314,44 +3316,39 @@ class PreferenceStore:
     def _taste_summary_from_weights(self, weights: Dict[str, Any], meta: Dict[str, Any]) -> List[Dict[str, Any]]:
         out = []
         for c in list(weights.get("clusters") or []) + list(weights.get("negClusters") or []):
-            if not isinstance(c, dict):
+            if not isinstance(c, dict) or not (c.get("members") or []):
                 continue
             out.append({
                 "id": str(c.get("id") or ""), "kind": c.get("kind") or "like",
                 "name": str(c.get("name") or ""), "autoName": str(c.get("autoName") or ""),
-                "userNamed": bool(c.get("userNamed")), "status": str(c.get("status") or "formal"),
-                "count": len(c.get("members") or []), "locked": bool(c.get("locked")),
+                "userNamed": bool(c.get("userNamed")), "status": "formal",
+                "count": len(c.get("members") or []),
                 "cohesion": c.get("cohesion"),
+                "description": str(c.get("description") or ""),
+                "keywords": list(c.get("keywords") or []),
             })
         return out
 
-    def _taste_recalibrate(self, w: Dict[str, Any]) -> None:
-        like_clusters = [c for c in (w.get("clusters") or [])
-                         if isinstance(c, dict) and c.get("status") != "disabled" and (c.get("members") or [])]
-        neg_clusters = [c for c in (w.get("negClusters") or [])
-                        if isinstance(c, dict) and c.get("status") != "disabled" and (c.get("members") or [])]
-        likes = [m for c in like_clusters for m in (c.get("members") or [])]
-        dislikes = [m for c in neg_clusters for m in (c.get("members") or [])]
-        th, check = taste_model._calibrate(likes, dislikes, like_clusters, neg_clusters)
-        if not dislikes:
+    def _taste_recalibrate(self, w: Dict[str, Any]) -> Dict[str, Any]:
+        th, check = taste_model.recalibrate(w)
+        if not (w.get("looseDislikes") or []) and not any(c.get("members") for c in (w.get("negClusters") or [])):
             check.setdefault("dislikeRecall", 0.0)
-        w["thresholds"] = th
         return check
 
     def _taste_save(self, m: Dict[str, Any], w: Dict[str, Any], meta: Dict[str, Any],
                     rescore: bool = True) -> None:
         meta = dict(meta or {})
         meta["clusterCount"] = len([c for c in (w.get("clusters") or [])
-                                    if c.get("members") and c.get("status") != "disabled"])
-        meta["seedCount"] = len([c for c in (w.get("clusters") or [])
-                                 if c.get("members") and c.get("status") == "seed"])
+                                    if c.get("members")])
+        meta["seedCount"] = 0
         meta["negClusterCount"] = len([c for c in (w.get("negClusters") or [])
-                                       if c.get("members") and c.get("status") != "disabled"])
-        meta["disabledClusterCount"] = len([c for c in list(w.get("clusters") or []) + list(w.get("negClusters") or [])
-                                            if c.get("status") == "disabled"])
+                                       if c.get("members")])
+        meta["disabledClusterCount"] = 0
+        meta["looseLikeCount"] = len(w.get("looseLikes") or [])
+        meta["looseDislikeCount"] = len(w.get("looseDislikes") or [])
         meta["clusterSummary"] = self._taste_summary_from_weights(w, meta)
-        meta["has_pos"] = bool([c for c in (w.get("clusters") or []) if c.get("members") and c.get("status") != "disabled"])
-        meta["has_neg"] = bool([c for c in (w.get("negClusters") or []) if c.get("members") and c.get("status") != "disabled"])
+        meta["has_pos"] = bool([c for c in (w.get("clusters") or []) if c.get("members")] or w.get("looseLikes"))
+        meta["has_neg"] = bool([c for c in (w.get("negClusters") or []) if c.get("members")] or w.get("looseDislikes"))
         summary = self._build_taste_summary(w, meta)
         with _conn() as c:
             c.execute("UPDATE models SET weights=?, meta=?, summary_text=?, updated_at=? WHERE id=?",
@@ -3365,148 +3362,95 @@ class PreferenceStore:
             self._rescore_cached_rows_fast()
 
     def list_taste_clusters(self, model_id: Any = 0) -> Dict[str, Any]:
+        """我的风格（统一风格图鉴）：正式风格簇 + 平面星图坐标 + 零散收藏数量。"""
         m = self._taste_model(model_id)
         if not m:
             return {"ok": False, "code": "NO_TASTE_MODEL",
-                    "error": "当前品味模型还没有升级为多风格簇架构，请先点「重新训练」"}
+                    "error": "品味模型正在升级为风格图鉴，请稍候或点「重新训练」"}
         w = m.get("weights") or {}
+        smap = taste_model.build_style_map(w)
+        xy = {p["id"]: [p["x"], p["y"]] for p in (smap.get("points") or [])}
         clusters = []
         for c in list(w.get("clusters") or []) + list(w.get("negClusters") or []):
-            if not isinstance(c, dict):
+            if not isinstance(c, dict) or not (c.get("members") or []):
                 continue
+            cid = str(c.get("id") or "")
             members = []
             for mm in c.get("members") or []:
                 members.append({"fingerprint": mm.get("fp") or "", "title": mm.get("title") or "",
                                 "artist": mm.get("artist") or "", "rating": int(mm.get("rating") or 0)})
+            reps = sorted(members, key=lambda x: (-int(x.get("rating") or 0), x.get("title") or ""))[:3]
             clusters.append({
-                "id": str(c.get("id") or ""), "kind": c.get("kind") or "like",
+                "id": cid, "kind": c.get("kind") or "like",
                 "name": str(c.get("name") or ""), "autoName": str(c.get("autoName") or ""),
-                "userNamed": bool(c.get("userNamed")), "status": str(c.get("status") or "formal"),
-                "locked": bool(c.get("locked")), "lastAction": str(c.get("lastAction") or ""),
-                "count": len(members), "members": members,
+                "userNamed": bool(c.get("userNamed")), "status": "formal",
+                "lastAction": str(c.get("lastAction") or ""),
+                "count": len(members),
+                "keywords": list(c.get("keywords") or []),
+                "description": str(c.get("description") or ""),
+                "representatives": reps,
+                "members": members,
+                "xy": xy.get(cid) or [0.5, 0.5],
             })
-        order = {"formal": 0, "seed": 1, "disabled": 2}
-        clusters.sort(key=lambda x: (0 if x["kind"] == "like" else 1,
-                                     order.get(x["status"], 3), -x["count"], x["name"]))
+        clusters.sort(key=lambda x: (0 if x["kind"] == "like" else 1, -x["count"], x["name"]))
         return {"ok": True, "modelId": int(m["id"]), "modelVersion": m.get("version") or "",
-                "clusters": clusters, "pendingTrain": self.pending_train_count(),
+                "clusters": clusters, "map": smap,
+                "looseLikeCount": int(smap.get("looseLikeCount") or 0),
+                "looseDislikeCount": int(smap.get("looseDislikeCount") or 0),
+                "pendingTrain": self.pending_train_count(),
                 "pendingDetail": self.pending_train_detail()}
 
     def taste_cluster_op(self, action: str, data: Dict[str, Any]) -> Dict[str, Any]:
-        """风格簇管理：改名、合并（永久锁住）、停用/启用、移出误入曲目。"""
+        """我的风格管理：模型负责聚类，用户只做轻量信息维护（改名 / 恢复自动名）。"""
         m = self._taste_model(data.get("modelId") or 0)
         if not m:
-            return {"ok": False, "error": "当前品味模型还没有升级为多簇架构，请先重新训练"}
+            return {"ok": False, "error": "品味模型正在升级为风格图鉴，请稍候或点「重新训练」"}
         w = json.loads(json.dumps(m.get("weights") or {}, ensure_ascii=False))
         meta = dict(m.get("meta") or {})
         overrides = w.get("overrides") if isinstance(w.get("overrides"), dict) else {}
-        overrides.setdefault("names", {})
-        overrides.setdefault("disabled", [])
-        overrides.setdefault("removed", {})
+        overrides = {"names": dict(overrides.get("names") or {})}
         w["overrides"] = overrides
-        act = str(action or "").strip().lower()
         like_cs = [c for c in (w.get("clusters") or []) if isinstance(c, dict)]
         neg_cs = [c for c in (w.get("negClusters") or []) if isinstance(c, dict)]
         all_cs = like_cs + neg_cs
+        act = str(action or "").strip().lower()
 
         def find(cid: str):
             return next((c for c in all_cs if str(c.get("id") or "") == str(cid)), None)
 
-        def refresh(c: Dict[str, Any]) -> None:
-            c["centroid"] = taste_model._centroid(c.get("members") or [])
-            c["cohesion"] = round(taste_model._cohesion(c.get("members") or [], c["centroid"]), 4)
-
         if act == "rename":
             c = find(str(data.get("id") or ""))
             if not c:
-                return {"ok": False, "error": "风格簇不存在"}
+                return {"ok": False, "error": "风格不存在，可能模型刚重新训练过"}
             nm = str(data.get("name") or "").strip()
             if not nm or len(nm) > 16:
                 return {"ok": False, "error": "风格名不能为空，且不超过 16 个字"}
             if any(str(x.get("name") or "") == nm and x is not c for x in all_cs):
-                return {"ok": False, "error": "已有同名的风格簇，请换一个更贴切的名字"}
+                return {"ok": False, "error": "已有同名的风格，请换一个更贴切的名字"}
             c["name"] = nm
             c["userNamed"] = True
             overrides["names"][str(c["id"])] = nm
-        elif act == "merge":
-            ids = [str(x) for x in (data.get("ids") or []) if str(x)]
-            if len(ids) != 2:
-                return {"ok": False, "error": "请选择两个风格簇进行合并"}
-            a, b = find(ids[0]), find(ids[1])
-            if not a or not b or a is b:
-                return {"ok": False, "error": "风格簇不存在或重复"}
-            if a.get("kind") != b.get("kind"):
-                return {"ok": False, "error": "喜欢风格簇和差评风格簇不能合并"}
-            if len(a.get("members") or []) < len(b.get("members") or []):
-                a, b = b, a
-            fpa = {mm.get("fp") for mm in a.get("members") or []}
-            for mm in b.get("members") or []:
-                if mm.get("fp") not in fpa:
-                    a.setdefault("members", []).append(mm)
-                    fpa.add(mm.get("fp"))
-            if b.get("userNamed") and not a.get("userNamed"):
-                a["name"], a["autoName"], a["userNamed"] = b.get("name"), b.get("autoName"), True
-                overrides["names"][str(a["id"])] = a.get("name") or ""
-            a["locked"] = True  # 人工合并默认永久锁住，后续训练不再拆开
-            a["status"] = "formal" if "formal" in (a.get("status"), b.get("status")) else "seed"
-            a["lastAction"] = "merged"
-            refresh(a)
-            lst = like_cs if a.get("kind") == "like" else neg_cs
-            lst.remove(b)
-            # 清理覆盖项里被合并掉的 id
-            overrides["disabled"] = [x for x in overrides.get("disabled") or [] if str(x) != str(b["id"])]
-            overrides.get("removed", {}).pop(str(b["id"]), None)
-            overrides.get("names", {}).pop(str(b["id"]), None)
-            w["clusters"] = like_cs
-            w["negClusters"] = neg_cs
-        elif act == "toggle":
+        elif act in ("reset_name", "reset"):
             c = find(str(data.get("id") or ""))
             if not c:
-                return {"ok": False, "error": "风格簇不存在"}
-            disable = bool(data.get("disabled"))
-            dis = set(str(x) for x in overrides.get("disabled") or [])
-            if disable:
-                if c.get("status") != "disabled":
-                    c["status_before_disable"] = c.get("status") or "formal"
-                c["status"] = "disabled"
-                dis.add(str(c["id"]))
-            else:
-                c["status"] = str(c.get("status_before_disable") or ("formal" if len(c.get("members") or []) >= taste_model.PROMOTE_MIN_MEMBERS else "seed"))
-                c.pop("status_before_disable", None)
-                dis.discard(str(c["id"]))
-            overrides["disabled"] = sorted(dis)
-        elif act in ("remove_track", "remove"):
-            c = find(str(data.get("id") or ""))
-            fp = str(data.get("fingerprint") or "")
-            if not c or not fp:
-                return {"ok": False, "error": "参数不完整"}
-            before = len(c.get("members") or [])
-            c["members"] = [mm for mm in (c.get("members") or []) if mm.get("fp") != fp]
-            if len(c["members"]) == before:
-                return {"ok": False, "error": "该曲目不在这个风格簇里"}
-            overrides.setdefault("removed", {}).setdefault(str(c["id"]), [])
-            if fp not in overrides["removed"][str(c["id"])]:
-                overrides["removed"][str(c["id"])].append(fp)
-            refresh(c)
-            c["lastAction"] = "member_removed"
-            if not c["members"]:
-                lst = like_cs if c.get("kind") == "like" else neg_cs
-                lst.remove(c)
-                w.setdefault("retiredClusters", []).append({
-                    "id": c.get("id"), "kind": c.get("kind"), "name": c.get("name") or "",
-                    "count": 0, "retiredV": str(w.get("trainedV") or ""), "reason": "manual_removed_all"})
-            w["clusters"] = like_cs
-            w["negClusters"] = neg_cs
+                return {"ok": False, "error": "风格不存在，可能模型刚重新训练过"}
+            used = {str(x.get("name") or "") for x in all_cs if x is not c}
+            auto = str(c.get("autoName") or "").strip()
+            if not auto or auto in used:
+                auto = taste_model.name_cluster(c.get("members") or [], exclude=used, kind=c.get("kind") or "like")
+            c["autoName"] = auto
+            c["name"] = auto
+            c["userNamed"] = False
+            overrides["names"].pop(str(c["id"]), None)
         else:
-            return {"ok": False, "error": "不支持的操作"}
+            return {"ok": False,
+                    "error": "风格由模型自动聚类维护，只支持改名或恢复自动名"}
 
-        # 管理操作后按当前簇重新校准阈值并立即重评所有已缓存分析结果
-        check = self._taste_recalibrate(w)
-        meta["selfCheck"] = check or {}
-        meta["thresholds"] = w.get("thresholds") or {}
+        w["clusters"] = like_cs
+        w["negClusters"] = neg_cs
+        meta["clusterSummary"] = self._taste_summary_from_weights(w, meta)
         self._taste_save(m, w, meta, rescore=True)
-        out = self.list_taste_clusters(int(m["id"]))
-        return out
+        return self.list_taste_clusters(int(m["id"]))
 
     def _snapshot_cached(self, path: str) -> Dict[str, Any]:
         now = time.time()
@@ -4145,39 +4089,42 @@ class PreferenceStore:
 
     def _build_taste_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],
                              samples: Optional[List[Dict[str, Any]]] = None) -> str:
-        """品味模型的自然语言理解报告：只描述风格簇的气质感与喜好边界，不列曲名、不暴露技术指标。"""
-        like_cs = [c for c in (weights.get("clusters") or []) if isinstance(c, dict)]
-        neg_cs = [c for c in (weights.get("negClusters") or []) if isinstance(c, dict)]
+        """品味模型的自然语言理解报告：风格为主、喜恶为倾向，不列曲名、不暴露技术指标。"""
+        like_cs = [c for c in (weights.get("clusters") or []) if isinstance(c, dict) and (c.get("members") or [])]
+        neg_cs = [c for c in (weights.get("negClusters") or []) if isinstance(c, dict) and (c.get("members") or [])]
+        loose_likes = weights.get("looseLikes") or []
+        loose_dis = weights.get("looseDislikes") or []
 
         def _names(cs, limit=4):
-            formal = [c for c in cs if str(c.get("status") or "") != "disabled"
-                      and (c.get("members") or [])]
-            formal.sort(key=lambda c: (-(1 if c.get("status") == "formal" else 0), -len(c.get("members") or [])))
+            cs = sorted(cs, key=lambda c: -len(c.get("members") or []))
             return ["「%s」（%d 首）" % (str(c.get("name") or "未命名簇"), len(c.get("members") or []))
-                    for c in formal[:limit]]
+                    for c in cs[:limit]]
 
-        liked_names = _names(like_cs, 4)
-        dis_names = _names(neg_cs, 3)
-        n_pos = int(meta.get("n_pos") or sum(len(c.get("members") or []) for c in like_cs))
-        n_neg = int(meta.get("n_neg") or sum(len(c.get("members") or []) for c in neg_cs))
+        n_pos = int(meta.get("n_pos") or sum(len(c.get("members") or []) for c in like_cs) + len(loose_likes))
+        n_neg = int(meta.get("n_neg") or sum(len(c.get("members") or []) for c in neg_cs) + len(loose_dis))
         lines = []
-        lines.append("我目前对你的理解：你喜欢 %d 首歌、明确不喜欢 %d 首，这些喜好没有被揉成一个平均口味，"
-                     "而是按音色、节奏、器乐与人声气质分成了 %d 个风格簇。" % (
-                         n_pos, n_neg, len([c for c in like_cs if str(c.get("status") or "") != "disabled" and (c.get("members") or [])])))
+        lines.append("我目前对你的理解：你喜欢 %d 首歌、明确不喜欢 %d 首。我没有把它们揉成一个平均口味，"
+                     "而是把每一首都作为独立记忆保留，再从共同点里提炼出成熟风格簇。" % (n_pos, n_neg))
+        liked_names = _names(like_cs, 4)
         if liked_names:
-            lines.append("你喜欢的风格包括 " + "、".join(liked_names) +
-                         (" 等，越往后打星，这些簇会继续细分、合并，名字也会跟着声音气质更新。" if n_pos > 8
-                          else " 等；样本还不多，多打几首歌的星会让每个风格簇更有代表性。"))
+            lines.append("目前你喜欢的风格有 " + "、".join(liked_names) +
+                         "；这些是你反复打星、彼此有明显共同点的风格。" +
+                         ("另外还有 %d 首喜欢的零散收藏，还没有形成稳定风格，但照样参与判断。" % len(loose_likes) if loose_likes else ""))
         else:
-            lines.append("你的喜欢风格还在积累，给一些打动你的歌打星后，这里会按风格自动长出簇。")
+            lines.append("目前喜欢的歌还不够长成稳定风格簇（需要至少 4 首彼此贴近、且和已有风格分得开的歌）；"
+                         "这 %d 首喜欢已作为个体记忆保留，照样参与判断。" % len(loose_likes) if loose_likes
+                         else "你的喜欢风格还在积累，给一些打动你的歌打星后，这里会按共同点慢慢长出风格簇。")
+        dis_names = _names(neg_cs, 3)
         if dis_names:
             lines.append("你不太喜欢的是 " + "、".join(dis_names) +
-                         " 这类感觉：只有一首歌同时贴近这些差评风格、又明显离你喜欢的风格更远时，才会被判为不喜欢。")
+                         " 这类感觉；只有一首歌同时贴近这些差评记忆、又明显离你喜欢的风格更远时，才会被判为不喜欢。" +
+                         ("另有 %d 首零散差评同样作为个体记忆参考。" % len(loose_dis) if loose_dis else ""))
+        elif n_neg:
+            lines.append("目前不喜欢的歌还比较零散（%d 首），我会逐首记住，不会急着把它们硬归成一类风格。" % n_neg)
         else:
-            lines.append("目前还没有明确的差评风格簇，所以暂时不会轻易把歌判为不喜欢。")
-        lines.append("每个风格簇都有一个偏意境的风格名（来自你喜欢的器乐、人声与整体氛围），不是参数标签；"
-                     "你可以在「风格簇管理」里给簇改名、把相近的簇合并（合并后会一直锁在一起）、停用某个簇，"
-                     "或把误归进来的曲目移出这个簇。重训时会保留这些管理结果，并记录新簇、合并、拆分与淘汰的变化。")
+            lines.append("目前还没有明确的差评记忆，所以暂时不会轻易把歌判为不喜欢。")
+        lines.append("每个风格簇的名字来自声音气质、音色、节奏与氛围，不是参数标签；聚类由模型自己决定，"
+                     "你可以在「我的风格」列表或星图里查看、给喜欢的风格改名或恢复自动名，重训会保留你的改名。")
         return "\n".join(lines)
 
     def _build_summary(self, weights: Dict[str, Any], meta: Dict[str, Any],

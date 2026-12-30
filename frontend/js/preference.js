@@ -764,11 +764,11 @@ const PrefUI = (() => {
               (Number(m.conflictCount) ? (' · 滤冲突 ' + m.conflictCount) : '') + '</span></div>')
         : '';
       const upgradeNote = m.needsUpgrade
-        ? '<div class="pref-upgrade-note">旧版模型 · 后台自动升级中（或点「重新训练」立即升级为神经音色模型）</div>'
+        ? '<div class="pref-upgrade-note">旧版模型 · 后台自动升级中（或点「重新训练」立即升级为风格图鉴）</div>'
         : '';
       const actions = [trainBtn, pubBtn, act('tracks', isMain ? '查看曲目' : '选曲/歌单', isMain ? '' : 'primary')];
       if (isMain && m.isTaste && m.hasWeights) {
-        actions.splice(2, 0, act('clusters', '风格簇管理', '', '查看、改名、合并、停用风格簇，或移出误入的曲目'));
+        actions.splice(2, 0, act('clusters', '我的风格', '', '用列表和星图查看模型记住的几种风格，给风格改名或恢复自动名'));
       }
       if (!isMain) {
         actions.push('<button type="button" class="small" data-model-act="stylepick" data-id="' + Number(m.id) + '" title="用该风格模型的风格参考集给文件夹曲目挑歌排序"' +
@@ -794,78 +794,95 @@ const PrefUI = (() => {
     paintTraining();
   }
 
-  /* ---------- 风格簇管理（品味模型的多风格原型记忆） ---------- */
+  /* ---------- 我的风格（风格图鉴：统一列表 + 听感距离星图） ---------- */
   let clusterModelId = 0;
   let clusterSheetData = null;
-  let clusterSelected = new Set();
   let clusterRenaming = '';
   let clusterBusy = false;
+  let atlasKindFilter = 'all';
+  let atlasView = 'list';
+  let atlasShowLoose = false;
+  let atlasSelectedId = '';
+  let atlasMapHits = [];
 
   function closeClusterSheet() {
     const ov = document.getElementById('pref-cluster-overlay');
     if (ov) ov.classList.add('hidden');
     clusterRenaming = '';
-    clusterSelected = new Set();
   }
 
   async function openClusterManager(mid) {
     clusterModelId = Number(mid || 0);
-    clusterSelected = new Set();
     clusterRenaming = '';
+    atlasSelectedId = '';
     try {
       const r = await Api.prefTasteClusters(clusterModelId);
-      if (!r || !r.ok) throw new Error((r && r.error) || '读取风格簇失败');
+      if (!r || !r.ok) throw new Error((r && r.error) || '读取我的风格失败');
       clusterSheetData = r;
       renderClusterSheet();
     } catch (e) {
-      Utils.toast('读取风格簇失败: ' + (e.message || e), 'err');
+      Utils.toast('读取我的风格失败: ' + (e.message || e), 'err');
     }
   }
 
-  function clusterStatusWord(st) {
-    return st === 'formal' ? '成熟' : (st === 'seed' ? '萌芽中' : (st === 'disabled' ? '已停用' : st));
+  function atlasKindWord(k) { return k === 'dislike' ? '避雷' : '偏爱'; }
+  function atlasActionWord(a) {
+    return ({new: '新听出来的风格', joined: '有新歌归进来', merged: '合并了很像的风格',
+      split: '自动分成了两簇', kept: ''})[a] || '';
   }
-  function clusterActionWord(a) {
-    return ({new: '新长出', joined: '有新歌归入', merged: '刚合并', split: '刚拆分',
-      promoted: '刚转为成熟', demoted: '回到萌芽中', kept: '', member_removed: '移出过曲目'})[a] || '';
+
+  function atlasFilteredClusters() {
+    const cs = (clusterSheetData && clusterSheetData.clusters) || [];
+    return cs.filter(c => atlasKindFilter === 'all' ||
+      (atlasKindFilter === 'like' ? c.kind !== 'dislike' : c.kind === 'dislike'));
   }
 
   function clusterCardHtml(c) {
-    const isSel = clusterSelected.has(c.id);
-    const dis = c.status === 'disabled';
+    const k = c.kind === 'dislike' ? 'dislike' : 'like';
     const renaming = clusterRenaming === c.id;
-    const stWord = clusterStatusWord(c.status);
-    const actWord = clusterActionWord(c.lastAction);
+    const actWord = atlasActionWord(c.lastAction);
     const head = renaming
       ? '<input type="text" class="pref-cluster-rename-input" id="pref-cluster-rename-input" maxlength="16" value="' + esc(c.name) + '">' +
         '<button type="button" class="small primary" data-cact="rename-save" data-cid="' + esc(c.id) + '">保存</button>' +
         '<button type="button" class="small" data-cact="rename-cancel">取消</button>'
       : '<b class="pref-cluster-name">' + esc(c.name || '未命名风格') + '</b>' +
-        '<span class="pref-cluster-chip st-' + esc(c.status) + '">' + esc(stWord) + '</span>' +
-        (c.locked ? '<span class="pref-cluster-chip locked" title="人工合并后会永久锁在一起，后续训练不再拆开">已锁定</span>' : '') +
+        '<span class="pref-cluster-chip k-' + k + '">' + atlasKindWord(k) + '</span>' +
         '<span class="pref-cluster-count">' + Number(c.count || 0) + ' 首</span>' +
         (actWord ? '<span class="pref-cluster-act">' + esc(actWord) + '</span>' : '');
     const btns = renaming ? '' :
       '<div class="pref-cluster-btns">' +
       '<button type="button" class="small" data-cact="rename" data-cid="' + esc(c.id) + '">改名</button>' +
-      '<button type="button" class="small' + (isSel ? ' primary' : '') + '" data-cact="pick" data-cid="' + esc(c.id) + '"' +
-      (dis ? ' disabled' : '') + '>' + (isSel ? '已选合并' : '选来合并') + '</button>' +
-      '<button type="button" class="small" data-cact="toggle" data-cid="' + esc(c.id) + '">' + (dis ? '重新启用' : '停用') + '</button>' +
+      (c.userNamed ? '<button type="button" class="small" data-cact="reset-name" data-cid="' + esc(c.id) + '">恢复自动名</button>' : '') +
       '</div>';
+    const kws = (c.keywords || []).slice(0, 3).map(w => '<span class="pref-style-kw">' + esc(w) + '</span>').join('');
+    const reps = (c.representatives || []).slice(0, 3).map(mm =>
+      '<span class="pref-style-rep">' + esc(mm.title || '未命名曲目') + (mm.artist ? ' <i>' + esc(mm.artist) + '</i>' : '') + '</span>'
+    ).join('');
     const members = (c.members || []).map(mm =>
       '<div class="pref-cluster-member">' +
       '<span class="pref-cluster-mtitle">' + esc(mm.title || '未命名曲目') + (mm.artist ? ' <i>' + esc(mm.artist) + '</i>' : '') + '</span>' +
-      '<button type="button" class="small danger-ghost" data-cact="remove" data-cid="' + esc(c.id) + '" data-fp="' + esc(mm.fingerprint) + '"' +
-      ' title="把这首歌移出这个风格簇（不会改动你的打星，下次训练它会重新归位）">移出</button></div>'
-    ).join('') || '<div class="pref-cluster-member muted">这个簇里暂时没有曲目</div>';
-    return '<div class="pref-cluster-card' + (dis ? ' is-disabled' : '') + '" data-cluster-id="' + esc(c.id) + '">' +
-      '<div class="pref-cluster-head">' + head + '</div>' + btns +
+      (Number(mm.rating) ? '<span class="pref-style-star">★' + Number(mm.rating) + '</span>' : '') + '</div>'
+    ).join('') || '<div class="pref-cluster-member muted">这个风格里暂时没有曲目</div>';
+    return '<div class="pref-cluster-card pref-style-card kind-' + k + '" data-cluster-id="' + esc(c.id) + '">' +
+      '<div class="pref-cluster-head">' + head + '</div>' +
+      (c.description ? '<div class="pref-style-desc">' + esc(c.description) + '</div>' : '') +
+      (kws ? '<div class="pref-style-kws">' + kws + '</div>' : '') +
+      (reps ? '<div class="pref-style-reps"><span class="pref-style-reps-label">代表曲目</span>' + reps + '</div>' : '') +
+      btns +
       '<details class="pref-cluster-details"><summary>看看里面有哪些歌（' + Number(c.count || 0) + ' 首）</summary>' +
       '<div class="pref-cluster-members">' + members + '</div></details></div>';
   }
 
+  function atlasMapDetailHtml() {
+    const cs = atlasFilteredClusters();
+    const sel = cs.find(c => c.id === atlasSelectedId);
+    if (sel) return clusterCardHtml(sel);
+    if (!cs.length) return '<div class="pref-style-empty">还没有形成成熟风格簇。模型会继续按共同点观察，至少 4 首彼此贴近的新歌才会长成新风格。</div>';
+    return '<div class="pref-style-map-hint">点一下星图上的风格节点，查看它的名字、气质和代表曲目。</div>';
+  }
+
   function renderClusterSheet() {
-    const d = clusterSheetData || {clusters: []};
+    const d = clusterSheetData || {clusters: [], map: {points: [], loose: []}};
     let ov = document.getElementById('pref-cluster-overlay');
     if (!ov) {
       ov = document.createElement('div');
@@ -874,29 +891,160 @@ const PrefUI = (() => {
       document.body.appendChild(ov);
     }
     const cs = d.clusters || [];
-    const likes = cs.filter(c => c.kind !== 'dislike');
-    const negs = cs.filter(c => c.kind === 'dislike');
-    const sel = Array.from(clusterSelected);
-    const sameKindSel = sel.length === 2 && (() => {
-      const a = cs.find(c => c.id === sel[0]), b = cs.find(c => c.id === sel[1]);
-      return a && b && a.kind === b.kind;
-    })();
+    const likesN = cs.filter(c => c.kind !== 'dislike').length;
+    const negsN = cs.filter(c => c.kind === 'dislike').length;
+    const shown = atlasFilteredClusters();
     const pend = Number(d.pendingTrain || 0);
+    const looseLikes = Number(d.looseLikeCount || 0);
+    const looseNegs = Number(d.looseDislikeCount || 0);
+    const looseTotal = looseLikes + looseNegs;
+    const tab = (v, label) => '<button type="button" class="pref-style-tab' + (atlasView === v ? ' on' : '') +
+      '" data-cact="view" data-view="' + v + '">' + label + '</button>';
+    const filter = (k, label, n) => '<button type="button" class="pref-style-filter' + (atlasKindFilter === k ? ' on' : '') +
+      '" data-cact="filter" data-kind="' + k + '">' + label + ' ' + n + '</button>';
+    let body;
+    if (atlasView === 'map') {
+      body = '<div class="pref-style-map-wrap">' +
+        '<canvas id="pref-style-map" class="pref-style-map" aria-label="风格星图"></canvas>' +
+        '<div class="pref-style-map-legend"><span><i class="pref-style-dot like"></i>偏爱</span>' +
+        '<span><i class="pref-style-dot dislike"></i>避雷</span>' +
+        '<span>节点越近，听感越像；越大，记住的歌越多</span></div>' +
+        (looseTotal ? '<label class="pref-style-loose-toggle"><input type="checkbox" id="pref-style-show-loose"' +
+          (atlasShowLoose ? ' checked' : '') + '> 显示零散收藏（' + looseTotal + ' 首，未成风格）</label>' : '') +
+        '</div><div id="pref-style-map-detail" class="pref-style-map-detail">' + atlasMapDetailHtml() + '</div>';
+    } else if (shown.length) {
+      body = shown.map(clusterCardHtml).join('');
+    } else {
+      body = '<div class="pref-style-empty">' + (cs.length ? '这个倾向下还没有风格簇。' :
+        '还没有形成成熟风格簇：至少 4 首彼此贴近、且和已有风格分得开的歌，模型才会把它当成一种新风格。') + '</div>';
+    }
     ov.innerHTML =
-      '<div class="pref-cluster-sheet" role="dialog" aria-modal="true" aria-label="风格簇管理">' +
-      '<div class="pref-cluster-sheet-head"><b>风格簇管理</b>' +
+      '<div class="pref-cluster-sheet" role="dialog" aria-modal="true" aria-label="我的风格">' +
+      '<div class="pref-cluster-sheet-head"><b>我的风格</b>' +
       '<button type="button" class="small" data-cact="close">关闭</button></div>' +
-      '<div class="pref-cluster-sheet-sub">这些簇就是你品味模型记住的多风格喜好；名字来自声音气质与氛围，不是参数标签。重训会保留你的改名、合并（永久锁定）、停用与移出操作。' +
+      '<div class="pref-cluster-sheet-sub">这是模型自己听出来的几种风格：喜欢 / 不喜欢只是每种风格的倾向，不是两个分区。' +
+      '名字来自声音气质与氛围；聚类由模型自己决定，你只能给它改名或恢复自动名。' +
       (pend > 0 ? (' 当前有 <b>' + pend + '</b> 首新变化待训练。') : '') + '</div>' +
-      '<div class="pref-cluster-sec-title">喜欢的风格簇 <span>' + likes.length + ' 个</span></div>' +
-      (likes.length ? likes.map(clusterCardHtml).join('') : '<div class="pref-cluster-empty">还没有喜欢的风格簇，先给喜欢的歌打星并训练一次。</div>') +
-      '<div class="pref-cluster-sec-title">不喜欢的风格簇 <span>' + negs.length + ' 个</span></div>' +
-      (negs.length ? negs.map(clusterCardHtml).join('') : '<div class="pref-cluster-empty">还没有不喜欢的风格簇，点“不喜欢”的歌会在这里聚成避雷风格。</div>') +
-      '<div class="pref-cluster-foot">' +
-      '<button type="button" class="small primary" data-cact="merge"' + (sameKindSel ? '' : ' disabled') + '>' +
-      (sameKindSel ? '合并所选的 2 个簇（永久锁定）' : '先选 2 个同类簇再合并') + '</button>' +
-      '<button type="button" class="small" data-cact="refresh">刷新</button></div></div>';
+      '<div class="pref-style-toolbar">' +
+      '<div class="pref-style-tabs" role="tablist">' + tab('list', '列表') + tab('map', '星图') + '</div>' +
+      '<div class="pref-style-filters">' + filter('all', '全部', cs.length) +
+      filter('like', '偏爱', likesN) + filter('dislike', '避雷', negsN) + '</div></div>' +
+      (looseTotal ? '<div class="pref-style-loose-note">另有 ' + looseLikes + ' 首偏爱的零散收藏、' + looseNegs +
+        ' 首避雷的零散记录还没形成稳定风格，它们仍会作为个体记忆参与判断。</div>' : '') +
+      '<div class="pref-style-body">' + body + '</div>' +
+      '<div class="pref-cluster-foot"><button type="button" class="small" data-cact="refresh">刷新</button></div></div>';
     ov.classList.remove('hidden');
+    if (atlasView === 'map') {
+      const cv = document.getElementById('pref-style-map');
+      if (cv) cv.addEventListener('click', onStyleMapClick);
+      requestAnimationFrame(drawStyleMap);
+    }
+  }
+
+  function drawStyleMap() {
+    atlasMapHits = [];
+    const cv = document.getElementById('pref-style-map');
+    if (!cv) return;
+    const W = Math.max(260, cv.clientWidth || 320);
+    const H = 300;
+    const dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    cv.style.height = H + 'px';
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const d = clusterSheetData || {};
+    const map = d.map || {};
+    const shownIds = new Set(atlasFilteredClusters().map(c => c.id));
+    const pts = (map.points || []).filter(p => shownIds.has(p.id));
+    const loose = atlasShowLoose ? (map.loose || []).filter(p => {
+      const k = p.kind === 'dislike' ? 'dislike' : 'like';
+      return atlasKindFilter === 'all' || (atlasKindFilter === 'like' ? k === 'like' : k === 'dislike');
+    }) : [];
+    const pad = 46;
+    const px = x => pad + Math.max(0, Math.min(1, Number(x) || 0.5)) * (W - 2 * pad);
+    const py = y => pad + Math.max(0, Math.min(1, Number(y) || 0.5)) * (H - 2 * pad);
+    // 淡淡的坐标底纹，提示这是一张听感距离图（越靠越近越像）
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,.05)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 3; i++) {
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, Math.min(W, H) * 0.13 * i, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+    if (!pts.length) {
+      ctx.fillStyle = 'rgba(226,232,240,.62)';
+      ctx.font = '13px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('还没有形成成熟风格簇', W / 2, H / 2 - 8);
+      ctx.font = '11px sans-serif';
+      ctx.fillStyle = 'rgba(148,163,184,.85)';
+      ctx.fillText('至少 4 首彼此贴近的新歌才会长成一种新风格', W / 2, H / 2 + 14);
+      return;
+    }
+    // 零散收藏：小点，不抢风格节点的视觉
+    for (const lp of loose) {
+      const x = px(lp.x), y = py(lp.y);
+      ctx.beginPath();
+      ctx.arc(x, y, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = lp.kind === 'dislike' ? 'rgba(201,122,134,.6)' : 'rgba(240,179,84,.62)';
+      ctx.fill();
+    }
+    const ordered = pts.slice().sort((a, b) => (a.id === atlasSelectedId ? 1 : 0) - (b.id === atlasSelectedId ? 1 : 0));
+    for (const p of ordered) {
+      const x = px(p.x), y = py(p.y);
+      const count = Number(p.count || 1);
+      const r = Math.max(12, Math.min(28, 8 + Math.sqrt(count) * 2.2));
+      const isDis = p.kind === 'dislike';
+      const sel = p.id === atlasSelectedId;
+      ctx.beginPath();
+      ctx.arc(x, y, r + (sel ? 5 : 0), 0, Math.PI * 2);
+      ctx.fillStyle = sel ? 'rgba(255,255,255,.16)' : (isDis ? 'rgba(201,122,134,.10)' : 'rgba(240,179,84,.10)');
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = isDis ? 'rgba(201,122,134,.88)' : 'rgba(240,179,84,.9)';
+      ctx.fill();
+      ctx.lineWidth = sel ? 3 : 1.5;
+      ctx.strokeStyle = sel ? '#ffffff' : (isDis ? 'rgba(255,214,220,.75)' : 'rgba(255,240,208,.8)');
+      ctx.stroke();
+      ctx.fillStyle = isDis ? '#2b161b' : '#2b2008';
+      ctx.font = '600 11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(count), x, y);
+      // 风格名标签（太长做截断，避免压到别的节点）
+      let label = String(p.name || '未命名风格');
+      if (label.length > 12) label = label.slice(0, 11) + '…';
+      ctx.font = '600 11px sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(8,12,24,.82)';
+      ctx.strokeText(label, x, y + r + 5);
+      ctx.fillStyle = '#eef2f8';
+      ctx.fillText(label, x, y + r + 5);
+      atlasMapHits.push({id: p.id, x, y, r: Math.max(r, 16)});
+    }
+  }
+
+  function onStyleMapClick(e) {
+    const cv = document.getElementById('pref-style-map');
+    if (!cv || !atlasMapHits.length) return;
+    const rect = cv.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    let hit = null, best = 1e9;
+    for (const h of atlasMapHits) {
+      const dd = (h.x - x) * (h.x - x) + (h.y - y) * (h.y - y);
+      if (dd <= h.r * h.r && dd < best) { best = dd; hit = h; }
+    }
+    if (!hit) return;
+    atlasSelectedId = hit.id;
+    renderClusterSheet();
   }
 
   async function clusterOp(payload, okMsg) {
@@ -906,7 +1054,6 @@ const PrefUI = (() => {
       const r = await Api.prefTasteClusterOp(Object.assign({modelId: clusterModelId}, payload));
       if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
       clusterSheetData = r;
-      clusterSelected = new Set();
       clusterRenaming = '';
       renderClusterSheet();
       Utils.toast(okMsg || '已更新');
@@ -922,56 +1069,41 @@ const PrefUI = (() => {
   document.addEventListener('click', e => {
     const b = e.target.closest ? e.target.closest('[data-cact]') : null;
     if (!b || b.disabled) return;
-    const act = b.dataset.cact;
-    const cid = b.dataset.cid || '';
     const ov = document.getElementById('pref-cluster-overlay');
     if (!ov || !ov.contains(b)) return;
     e.preventDefault();
     e.stopPropagation();
+    const act = b.dataset.cact;
+    const cid = b.dataset.cid || '';
     if (act === 'close') { closeClusterSheet(); return; }
     if (act === 'refresh') { openClusterManager(clusterModelId); return; }
-    if (act === 'rename') { clusterRenaming = cid; renderClusterSheet(); const inp = document.getElementById('pref-cluster-rename-input'); if (inp) { inp.focus(); inp.select(); } return; }
+    if (act === 'view') { atlasView = b.dataset.view === 'map' ? 'map' : 'list'; renderClusterSheet(); return; }
+    if (act === 'filter') { atlasKindFilter = b.dataset.kind || 'all'; atlasSelectedId = ''; renderClusterSheet(); return; }
+    if (act === 'rename') {
+      clusterRenaming = cid;
+      renderClusterSheet();
+      const inp = document.getElementById('pref-cluster-rename-input');
+      if (inp) { inp.focus(); inp.select(); }
+      return;
+    }
     if (act === 'rename-cancel') { clusterRenaming = ''; renderClusterSheet(); return; }
     if (act === 'rename-save') {
       const inp = document.getElementById('pref-cluster-rename-input');
       const nm = inp ? String(inp.value || '').trim() : '';
       if (!nm) { Utils.toast('风格名不能为空', 'warn'); return; }
       clusterRenaming = '';
-      clusterOp({action: 'rename', id: cid, name: nm}, '已改名，新名字会用在解释和重评结果里');
+      clusterOp({action: 'rename', id: cid, name: nm}, '改好了，新名字会用在解释和重评结果里');
       return;
     }
-    if (act === 'pick') {
-      if (clusterSelected.has(cid)) clusterSelected.delete(cid);
-      else {
-        // 只允许同类型（喜欢/差评）选两个合并
-        const cs = (clusterSheetData && clusterSheetData.clusters) || [];
-        const me = cs.find(c => c.id === cid);
-        const other = cs.find(c => clusterSelected.has(c.id));
-        if (other && me && other.kind !== me.kind) {
-          Utils.toast('喜欢风格簇和差评风格簇不能合并', 'warn');
-          return;
-        }
-        if (clusterSelected.size >= 2) clusterSelected = new Set();
-        clusterSelected.add(cid);
-      }
+    if (act === 'reset-name') {
+      clusterOp({action: 'reset_name', id: cid}, '已恢复自动命名');
+    }
+  });
+
+  document.addEventListener('change', e => {
+    if (e.target && e.target.id === 'pref-style-show-loose') {
+      atlasShowLoose = !!e.target.checked;
       renderClusterSheet();
-      return;
-    }
-    if (act === 'merge') {
-      const ids = Array.from(clusterSelected);
-      if (ids.length !== 2) return;
-      clusterOp({action: 'merge', ids: ids}, '已合并成一个风格簇，之后训练会一直锁在一起不再拆开');
-      return;
-    }
-    if (act === 'toggle') {
-      const cs = (clusterSheetData && clusterSheetData.clusters) || [];
-      const c = cs.find(x => x.id === cid);
-      const disable = c && c.status !== 'disabled';
-      clusterOp({action: 'toggle', id: cid, disabled: disabled}, disable ? '已停用这个风格簇，不再参与打分与解释' : '已重新启用这个风格簇');
-      return;
-    }
-    if (act === 'remove') {
-      clusterOp({action: 'remove_track', id: cid, fingerprint: b.dataset.fp || ''}, '已把这首歌移出该簇；你的打星没有变，下次训练会重新判断归属');
     }
   });
 

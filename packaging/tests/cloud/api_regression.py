@@ -863,11 +863,13 @@ class ApiRegression:
         fx = self.fx
 
         def feedback_and_archive():
-            for ref, rating in ((fx["pref_like_a"], 5), (fx["pref_like_b"], 4)):
+            for ref, rating in ((fx["pref_like_a"], 5), (fx["pref_like_b"], 4),
+                                (fx["pref_like_c"], 5), (fx["pref_like_d"], 3)):
                 d = self.jpost("/api/preference/feedback", {
                     "path": ref, "action": "like", "rating": rating, "source": "api_test"})
                 self.require(d.get("ok") is True, f"like failed {ref}: {d}")
-            for ref in (fx["pref_dislike_a"], fx["pref_dislike_b"]):
+            for ref in (fx["pref_dislike_a"], fx["pref_dislike_b"],
+                        fx["pref_dislike_c"], fx["pref_dislike_d"]):
                 d = self.jpost("/api/preference/feedback", {
                     "path": ref, "action": "dislike", "source": "api_test"})
                 self.require(d.get("ok") is True, f"dislike failed {ref}: {d}")
@@ -886,7 +888,7 @@ class ApiRegression:
             self.require(lab and lab.get("disliked") is True and lab.get("pathExists") is False,
                          f"deleted dislike label missing: {lab}")
             self.require(int(st2["counts"]["unavailable"]) >= 1, f"unavailable count: {st2['counts']}")
-            return f"likes=2 dislikes=2 archive={before} persists after file delete"
+            return f"likes=4 dislikes=4 archive={before} persists after file delete"
 
         self.check("preference explicit feedback + sealed dislike archive", feedback_and_archive)
 
@@ -909,13 +911,14 @@ class ApiRegression:
                          f"natural-language summary missing: {summary[:160]}")
             for bad in ("AUC", "损失值", "准确率", "model comparison"):
                 self.require(bad not in summary, f"technical metric leaked into summary: {bad}")
-            for title in ("Like Low", "Like Mid", "Dislike High", "Dislike Very High"):
+            for title in ("Like Low", "Like Mid", "Like Low B", "Like Mid B",
+                          "Dislike High", "Dislike Very High", "Dislike High B", "Dislike Very High B"):
                 self.require(title not in summary, f"report should not list track titles: {title}")
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(mm.get("modelArch") == "v6-taste-map" and mm.get("algo") == "taste_map_v1",
-                         f"active main model should be v6 taste-map: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(mm.get("modelArch") == "v7-style-atlas" and mm.get("algo") == "taste_map_v2",
+                         f"active main model should be v7 style-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
             self.require(int(mm.get("clusterCount") or 0) >= 1 and
                          int(mm.get("negClusterCount") or 0) >= 1,
                          f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
@@ -932,6 +935,8 @@ class ApiRegression:
                          f"semantic concept vector missing: {mm}")
             self.require(int((st.get("counts") or {}).get("semanticEmbedded") or 0) >= 4,
                          f"YAMNet semantic cache not populated: {st.get('counts')}")
+            self.require("聚类由模型自己决定" in summary and "改名" in summary,
+                         f"taste summary should state model-owned clustering + rename-only maintenance: {summary[-200:]}")
             self.require(int(mm.get("summaryVersion") or 0) >= 2, f"summary report version missing: {mm}")
             self.require("重新分配权重" not in summary and "较常见" not in summary,
                          f"misleading semantic wording should be gone: {summary[:400]}")
@@ -1805,16 +1810,26 @@ class ApiRegression:
             lst = self.jget("/api/preference/models")
             main = next(m for m in (lst.get("models") or []) if m.get("kind") != "sub")
             mid = int(main["id"])
-            self.require(main.get("isTaste") is True and int(main.get("clusterCount") or 0) >= 1,
-                         f"main model should expose taste cluster metadata: {main}")
+            self.require(main.get("isTaste") is True,
+                         f"main model should expose taste metadata: {main}")
             cl0 = self.jget("/api/preference/taste/clusters")
-            self.require(cl0.get("ok") is True and len(cl0.get("clusters") or []) >= 2,
-                         f"taste clusters list missing: {cl0}")
+            self.require(cl0.get("ok") is True and len(cl0.get("clusters") or []) >= 1,
+                         f"style clusters list missing: {cl0}")
+            self.require(cl0.get("looseLikeCount", 0) >= 1,
+                         f"restarred odd track should stay as individual anchor, not be forced into a cluster: {cl0}")
+            mp = cl0.get("map") or {}
+            self.require(isinstance(mp.get("points"), list) and len(mp.get("points") or []) == len(cl0["clusters"]),
+                         f"style map should expose 2D coordinates for every cluster: {mp}")
             for c in cl0["clusters"]:
                 nm = str(c.get("name") or "")
                 self.require(bool(nm) and "bpm" not in nm.lower() and
                              not any(ch.isdigit() for ch in nm),
                              f"cluster name should be natural language without technical tokens: {nm}")
+                self.require(bool(c.get("description")) and isinstance(c.get("keywords"), list) and
+                             isinstance(c.get("xy"), list) and len(c.get("xy")) == 2,
+                             f"cluster should expose description/keywords/map xy: {c}")
+                self.require(0 <= float(c["xy"][0]) <= 1 and 0 <= float(c["xy"][1]) <= 1,
+                             f"cluster map xy out of range: {c.get('xy')}")
 
             def cached_state():
                 return self.jget("/api/preference/analysis_cache", params={
@@ -1838,7 +1853,7 @@ class ApiRegression:
             self.require(not re.search(r"%|阈值|维度|相似度\d", str(mv0.get("explain") or "")),
                          f"explanation leaked technical tokens: {mv0.get('explain')}")
             target_cid = mv0["clusterId"]
-            target_name = mv0["clusterName"]
+            auto_name = next(c["autoName"] for c in cl0["clusters"] if c["id"] == target_cid)
             rename_to = "夜色温柔"
             r = self.jpost("/api/preference/taste/clusters/op", {
                 "action": "rename", "id": target_cid, "name": rename_to})
@@ -1850,40 +1865,25 @@ class ApiRegression:
                                      for v in (row1.get("voteDetail") or []) if v.get("kind") == "main"),
                          f"rename should immediately refresh cached explanation: {mv1}")
 
-            likes = [c for c in r["clusters"] if c["kind"] == "like" and c["status"] != "disabled"]
-            others = [c for c in likes if c["id"] != target_cid]
-            self.require(bool(others), f"need another like cluster to merge: {likes}")
-            other = others[0]
-            total_n = int(next(c["count"] for c in likes if c["id"] == target_cid)) + int(other["count"])
-            mg = self.jpost("/api/preference/taste/clusters/op", {
-                "action": "merge", "ids": [target_cid, other["id"]]})
-            merged = next((c for c in (mg.get("clusters") or []) if c["id"] == target_cid), None)
-            self.require(mg.get("ok") is True and merged is not None and merged.get("locked") is True and
-                         int(merged["count"]) == total_n,
-                         f"merge should lock and combine clusters: {merged} / {mg}")
-            self.require(not any(c["id"] == other["id"] for c in mg.get("clusters") or []),
-                         "merged-away cluster should disappear from active list")
+            # 模型自决：旧的手动拆分/合并/停用/移出接口必须拒绝
+            for bad_payload in (
+                {"action": "merge", "ids": [target_cid, target_cid]},
+                {"action": "toggle", "id": target_cid, "disabled": True},
+                {"action": "remove_track", "id": target_cid, "fingerprint": "x"},
+                {"action": "split", "id": target_cid},
+            ):
+                resp = self.post("/api/preference/taste/clusters/op", bad_payload)
+                try:
+                    bad = resp.json()
+                except Exception:
+                    bad = {"text": resp.text[:160]}
+                self.require(resp.status_code in (200, 400) and bad.get("ok") is False and
+                             "模型" in str(bad.get("error") or ""),
+                             f"manual cluster override must be rejected ({bad_payload}): {resp.status_code} {bad}")
 
-            tg = self.jpost("/api/preference/taste/clusters/op", {
-                "action": "toggle", "id": target_cid, "disabled": True})
-            dis_c = next(c for c in tg["clusters"] if c["id"] == target_cid)
-            self.require(tg.get("ok") is True and dis_c["status"] == "disabled", f"disable cluster failed: {dis_c}")
-            tg2 = self.jpost("/api/preference/taste/clusters/op", {
-                "action": "toggle", "id": target_cid, "disabled": False})
-            en_c = next(c for c in tg2["clusters"] if c["id"] == target_cid)
-            self.require(en_c["status"] != "disabled", f"re-enable cluster failed: {en_c}")
-
-            rm_fp = (en_c.get("members") or [{}])[0].get("fingerprint")
-            rm = self.jpost("/api/preference/taste/clusters/op", {
-                "action": "remove_track", "id": target_cid, "fingerprint": rm_fp})
-            rm_c = next((c for c in (rm.get("clusters") or []) if c["id"] == target_cid), None)
-            self.require(rm.get("ok") is True and rm_c is not None and int(rm_c["count"]) == total_n - 1 and
-                         all(m.get("fingerprint") != rm_fp for m in rm_c.get("members") or []),
-                         f"remove track from cluster failed: {rm_c} / {rm}")
-
-            # 重训：人工改名与锁定合并保留，被移出的误入曲不会回到这个簇
+            # 重训：人工改名保留（按簇 id 沿用），不产生手动锁定等旧状态
             tr = self.jpost("/api/preference/models/%d/train" % mid, {})
-            self.require(tr.get("ok") is True, f"retrain main after cluster ops failed to start: {tr}")
+            self.require(tr.get("ok") is True, f"retrain main after rename failed to start: {tr}")
             deadline = time.time() + 60
             t = {}
             while time.time() < deadline:
@@ -1891,17 +1891,122 @@ class ApiRegression:
                 if not t.get("running"):
                     break
                 time.sleep(0.15)
-            self.require(t.get("phase") == "done", f"retrain after cluster ops failed: {t}")
+            self.require(t.get("phase") == "done", f"retrain after rename failed: {t}")
             cl1 = self.jget("/api/preference/taste/clusters")
             kept = next((c for c in (cl1.get("clusters") or []) if c["id"] == target_cid), None)
             self.require(kept is not None and kept.get("name") == rename_to and kept.get("userNamed") is True and
-                         kept.get("locked") is True,
-                         f"cluster rename & locked merge should persist across retrain: {kept}")
-            self.require(all(m.get("fingerprint") != rm_fp for m in kept.get("members") or []),
-                         f"removed misclassified track should not return to cluster after retrain: {kept}")
-            return "clusters: natural names, explanation refreshed on rename, merge locked, toggle, remove & retrain persistence"
+                         not kept.get("locked"),
+                         f"cluster rename should persist across retrain without old manual lock: {kept}")
+            rs = self.jpost("/api/preference/taste/clusters/op", {
+                "action": "reset_name", "id": target_cid})
+            rs_c = next((c for c in (rs.get("clusters") or []) if c["id"] == target_cid), None)
+            self.require(rs.get("ok") is True and rs_c is not None and rs_c.get("userNamed") is False and
+                         rs_c.get("name") == auto_name,
+                         f"reset_name should restore automatic style name: {rs_c} / auto={auto_name}")
+            # 还原后再改回夜色温柔，便于后续页面只做展示
+            self.jpost("/api/preference/taste/clusters/op", {
+                "action": "rename", "id": target_cid, "name": rename_to})
+            return "style atlas: unified list + map xy, rename persists, reset auto name, manual overrides rejected"
 
-        self.check("taste model clusters: explanation, rename/merge/toggle/remove persist across retrain", taste_clusters_explain_and_manage)
+        self.check("taste style atlas: explanation, rename/reset, map coords, model-owned clustering", taste_clusters_explain_and_manage)
+
+        def taste_v7_algorithm_rules():
+            """纯算法回归：个体锚点保留、保守成簇、自然拆分、旧 v6 改名迁移、星图距离合理。"""
+            import sys as _sys
+            from pathlib import Path as _P
+            repo = _P(__file__).resolve().parents[3]
+            if str(repo) not in _sys.path:
+                _sys.path.insert(0, str(repo))
+            from backend import taste_model as tm
+
+            def vec(base, seed=0, noise=0.02):
+                v = [0.0] * 96
+                v[base] = 1.0
+                for k in range(4):
+                    v[(base + 1 + k + seed) % 96] = noise * (1 if (seed + k) % 2 == 0 else -1)
+                return tm._unit(v)
+
+            def like_sample(fp, v, concepts=None, rating=5):
+                return {"fingerprint": fp, "kind": "like", "rating": rating,
+                        "title": fp, "artist": "Algo", "concepts": concepts or [0.0] * 23,
+                        "profile": {"energy": 0.5, "rhythm": 0.1, "brightness": 0.4},
+                        "rep": {"mx": v}}
+
+            samples = []
+            for i in range(5):
+                samples.append(like_sample("A%d" % i, vec(0, i), [0.8, 0.2] + [0.0] * 21))
+            for i in range(5):
+                samples.append(like_sample("B%d" % i, vec(10, i), [0.0] * 5 + [0.8] + [0.0] * 17, 4))
+            for i, d in enumerate((30, 50)):
+                samples.append(like_sample("U%d" % i, vec(d, 0), rating=3))
+            for i in range(5):
+                samples.append({"fingerprint": "D%d" % i, "kind": "dislike", "rating": 0,
+                                "title": "D%d" % i, "artist": "Algo", "rep": {"mx": vec(60, i)}})
+            samples.append({"fingerprint": "DU0", "kind": "dislike", "rating": 0,
+                            "title": "DU0", "artist": "Algo", "rep": {"mx": vec(80, 0)}})
+            w, meta = tm.train_taste_map(samples, {"algo": "taste_map_v1"}, "algo-v1")
+            self.require(len(w["clusters"]) == 2 and len(w["negClusters"]) == 1,
+                         f"5 cohesive songs should form a style cluster, odd songs stay loose: "
+                         f"like={len(w['clusters'])} neg={len(w['negClusters'])} loose={len(w['looseLikes'])}/{len(w['looseDislikes'])}")
+            self.require(len(w["looseLikes"]) == 2 and len(w["looseDislikes"]) == 1,
+                         f"individual anchors should be preserved outside clusters: {len(w['looseLikes'])}/{len(w['looseDislikes'])}")
+            names = [c["name"] for c in w["clusters"] + w["negClusters"]]
+            self.require(len(names) == len(set(names)) and all("其二" not in n for n in names) and
+                         all(not any(ch.isdigit() for ch in n) for n in names),
+                         f"cluster names must be unique natural language without 其二/numbers: {names}")
+            t_a = tm.score_taste(w, vec(0, 1))
+            self.require(t_a["vote"] == "liked" and t_a["explainKind"] == "like" and t_a["clusterName"],
+                         f"new song near style A should be liked with style name: {t_a}")
+            t_u = tm.score_taste(w, vec(30, 0))
+            self.require(t_u["vote"] == "liked" and t_u["explainKind"] == "individual" and
+                         "固定风格" in t_u["explain"],
+                         f"unique loose favorite should still be liked via individual anchor: {t_u}")
+            t_d = tm.score_taste(w, vec(60, 1))
+            self.require(t_d["vote"] == "disliked" and t_d["explainKind"] == "dislike",
+                         f"new song near dislike style should be disliked: {t_d}")
+
+            # 保守成簇：只新增 2 首相似新歌，不足以立新风格，仍留在个体池
+            samples2 = list(samples) + [like_sample("C0", vec(20, 0)), like_sample("C1", vec(20, 1))]
+            w2, _ = tm.train_taste_map(samples2, w, "algo-v2")
+            self.require(len(w2["clusters"]) == 2 and len(w2["looseLikes"]) == 4,
+                         f"2 extra similar songs must not create a new style cluster: {len(w2['clusters'])} / {len(w2['looseLikes'])}")
+            # 再补 2 首（共 4 首）才保守地长成第三种风格
+            samples3 = list(samples2) + [like_sample("C2", vec(20, 2)), like_sample("C3", vec(20, 3))]
+            w3, meta3 = tm.train_taste_map(samples3, w2, "algo-v3")
+            self.require(len(w3["clusters"]) == 3 and len(w3["looseLikes"]) == 2,
+                         f"4 cohesive songs should grow a 3rd style cluster: {len(w3['clusters'])} / {len(w3['looseLikes'])}")
+
+            # 旧 v6 人工改名按成员重合度迁移
+            old_v6 = {
+                "algo": "taste_map_v1", "clusters": [{
+                    "id": "c1", "kind": "like", "name": "旧名也温柔", "autoName": "旧名",
+                    "userNamed": True, "status": "formal",
+                    "members": [{"fp": "A%d" % i, "v": vec(0, i)} for i in range(5)],
+                }], "negClusters": [],
+            }
+            wm, _ = tm.train_taste_map(samples, old_v6, "algo-vm")
+            self.require(any(c["userNamed"] and c["name"] == "旧名也温柔" for c in wm["clusters"]),
+                         f"old v6 user-renamed cluster should migrate by member overlap: {[c['name'] for c in wm['clusters']]}")
+
+            # 星图：同风格更近、异风格更远；坐标范围 0..1
+            mp = tm.build_style_map(w)
+            pts = {p["id"]: p for p in mp["points"]}
+            cs = w["clusters"] + w["negClusters"]
+            by_name = {c["name"]: pts[c["id"]] for c in cs}
+            nA = next(c["name"] for c in w["clusters"] if any(m["fp"] == "A0" for m in c["members"]))
+            nB = next(c["name"] for c in w["clusters"] if any(m["fp"] == "B0" for m in c["members"]))
+            nD = next(c["name"] for c in w["negClusters"])
+
+            def dd(a, b):
+                return ((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5
+            self.require(dd(by_name[nA], by_name[nB]) < dd(by_name[nA], by_name[nD]),
+                         f"map should put similar styles closer than unlike styles: {by_name}")
+            self.require(all(0 <= p["x"] <= 1 and 0 <= p["y"] <= 1 for p in mp["points"] + mp["loose"]),
+                         f"map coordinates should stay in 0..1: {mp}")
+            return "v7 rules: conservative >=4 clustering, loose anchors scored, rename migration, map distance sane"
+
+        self.check("taste model v7 conservative clustering + individual anchors + style map", taste_v7_algorithm_rules)
+
 
         def auto_train_follows_same_gate():
             for ref, rating in ((fx["pref_like_a"], 4), (fx["pref_like_b"], 3)):

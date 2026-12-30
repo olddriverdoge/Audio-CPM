@@ -895,3 +895,42 @@ button.pref-danger-solid{background:rgba(220,38,38,.9)!important; color:#fff!imp
 .pref-cluster-empty{color:var(--muted); font-size:var(--fs-caption); padding:4px 2px}
 .pref-cluster-foot{display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; padding-top:8px; border-top:1px solid var(--glass-8)}
 .pref-cluster-foot .small{flex:1 1 auto; min-height:38px}
+
+/* ---------- 我的风格（风格图鉴：统一列表 + 听感距离星图） ---------- */
+/* 全部限定在 #pref-cluster-overlay 内，避免与旧「按风格挑歌」的同名类冲突 */
+#pref-cluster-overlay .pref-style-toolbar{display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap}
+#pref-cluster-overlay .pref-style-tabs,#pref-cluster-overlay .pref-style-filters{display:flex; gap:3px; padding:3px; border-radius:9px; background:var(--glass-4); border:1px solid var(--glass-8)}
+#pref-cluster-overlay .pref-style-tab,#pref-cluster-overlay .pref-style-filter{
+  border:0; background:transparent; color:var(--muted); font-size:var(--fs-caption);
+  padding:5px 10px; border-radius:7px; min-height:30px; cursor:pointer; white-space:nowrap;
+}
+#pref-cluster-overlay .pref-style-tab.on,#pref-cluster-overlay .pref-style-filter.on{background:var(--accent-10); color:var(--text-strong); box-shadow:inset 0 0 0 1px var(--accent-30)}
+#pref-cluster-overlay .pref-style-body{display:flex; flex-direction:column; gap:8px}
+#pref-cluster-overlay .pref-style-loose-note{color:var(--muted); font-size:var(--fs-caption); line-height:1.5; padding:6px 8px; border-radius:8px; background:var(--glass-4); border:1px dashed var(--glass-12)}
+#pref-cluster-overlay .pref-cluster-chip.k-like{color:#f0b354; border-color:rgba(240,179,84,.45); background:rgba(240,179,84,.12)}
+#pref-cluster-overlay .pref-cluster-chip.k-dislike{color:#e3a2ab; border-color:rgba(201,122,134,.45); background:rgba(201,122,134,.14)}
+#pref-cluster-overlay .pref-style-card.kind-dislike{border-color:rgba(201,122,134,.24)}
+#pref-cluster-overlay .pref-style-desc{color:var(--text); font-size:var(--fs-caption); line-height:1.55}
+#pref-cluster-overlay .pref-style-kws{display:flex; gap:5px; flex-wrap:wrap}
+#pref-cluster-overlay .pref-style-kw{font-size:var(--fs-tiny); color:var(--muted); padding:1px 7px; border-radius:999px; background:var(--glass-4); border:1px solid var(--glass-8)}
+#pref-cluster-overlay .pref-style-reps{display:flex; gap:5px; align-items:center; flex-wrap:wrap}
+#pref-cluster-overlay .pref-style-reps-label{color:var(--muted); font-size:var(--fs-tiny); flex:0 0 auto}
+#pref-cluster-overlay .pref-style-rep{font-size:var(--fs-tiny); color:var(--text); padding:2px 7px; border-radius:6px; background:var(--glass-4); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#pref-cluster-overlay .pref-style-rep i{font-style:normal; color:var(--muted); margin-left:3px}
+#pref-cluster-overlay .pref-style-star{flex:0 0 auto; color:#f0b354; font-size:var(--fs-tiny)}
+#pref-cluster-overlay .pref-style-empty{color:var(--muted); font-size:var(--fs-caption); line-height:1.6; padding:14px 8px; text-align:center}
+#pref-cluster-overlay .pref-style-map-wrap{position:relative; display:flex; flex-direction:column; gap:6px}
+#pref-cluster-overlay .pref-style-map{
+  width:100%; height:300px; display:block; touch-action:manipulation;
+  background:radial-gradient(circle at 50% 45%, rgba(105,132,190,.12), rgba(8,12,24,.35) 72%);
+  border:1px solid var(--glass-12); border-radius:12px;
+}
+#pref-cluster-overlay .pref-style-map-legend{display:flex; gap:10px; flex-wrap:wrap; align-items:center; color:var(--muted); font-size:var(--fs-tiny); line-height:1.4}
+#pref-cluster-overlay .pref-style-map-legend span{display:inline-flex; align-items:center; gap:4px}
+#pref-cluster-overlay .pref-style-dot{display:inline-block; width:9px; height:9px; border-radius:50%}
+#pref-cluster-overlay .pref-style-dot.like{background:rgba(240,179,84,.95)}
+#pref-cluster-overlay .pref-style-dot.dislike{background:rgba(201,122,134,.95)}
+#pref-cluster-overlay .pref-style-loose-toggle{display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-size:var(--fs-caption); min-height:32px}
+#pref-cluster-overlay .pref-style-loose-toggle input{width:16px; height:16px; margin:0}
+#pref-cluster-overlay .pref-style-map-hint{color:var(--muted); font-size:var(--fs-caption); text-align:center; padding:6px 4px}
+#pref-cluster-overlay .pref-style-map-detail{display:flex; flex-direction:column; gap:8px}
