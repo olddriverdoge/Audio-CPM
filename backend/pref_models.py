@@ -1,21 +1,27 @@
 # -*- coding: utf-8 -*-
 """Audio-CPM 音乐模型核心算法层（纯 Python 标准库，无 numpy/torch 依赖）。
 
-0.14.0 / v10 MusicNN 原生高维架构：
+0.16.0 / v11 MusicNN + YAMNet 多模态融合架构：
 1. 多模态曲目表征 cv（851 维单位向量，点积即余弦相似度）：
    - MusicNN 双词表（MTT+MSD）753 维音色表征（mean/max pool 球面归一融合）15%；
    - 32 维四组可读语义概念（乐器 10 / 人声 4 / 风格 10 / 情绪 8）共 75%（乐器 25% + 人声 10% + 风格 25% + 情绪 15%）；
    - 66 维 16kHz 声学特征 10%（节奏/动态/响度/MFCC/谱形/色度等，只作辅助）。
-   主模型输入 mx 96 维（32 声学投影 + 64 语义/音色投影），语义主导，黑盒嵌入与声学不抢主导权。
+   风格子模型消费 cv；主品味模型不再走旧 96 维 mx 通道。
 2. 子模型 = 风格参考集度量模型（只推荐不排斥）：
    - 0.15.0 起 `sub_style_metric_v4` 为 MusicNN + YAMNet 双引擎交叉校验：两个引擎各自用
      参考集度量 + 多子簇原型 + top-k kNN + 留一/背景校准，只有两边都判定贴合才投 👍，任一
      边没把握就弃权（宁可少推也不乱推）；旧 `sub_style_metric_v3`（MusicNN 单引擎）继续兼容；
    - 训练前先做参考集一致性校验（整体内聚 + 严重离群曲目），不通过不形成/更新模型；
    - 输出 styleMatch 与 topRefs，绝不投 👎。
-3. 品味主体（`taste_map_v5` / `v10-musicnn-native-atlas`）不再走 96 维 mx 通道：
-   - 直接把 MusicNN 100 维原始标签概率 + 753 维逐曲去均值音色嵌入 + 66 维低权重声学拼接为 919 维单位向量；
-   - 个体锚点 + 保守多风格簇 + 绝对语义相似度对称边界与显式待定带，只有品味模型可投 👎。
+3. 品味主体（`taste_map_v6` / `v11-musicnn-yamnet-native-atlas`）：
+   - 1966 维 MusicNN + YAMNet 融合单位向量：MusicNN 100 标签突出度 35%（单曲内减均值去基线）
+     + YAMNet 23 音乐概念突出度 30% + MusicNN 753 维去均值音色嵌入 15%
+     + YAMNet 1024 维去均值音色嵌入 10% + 66 维低权重声学 10%；
+   - 0.16.0 起主品味模型训练/打分强制要求 MusicNN 与 YAMNet 双引擎完整画像，缺任一侧
+     直接报错或投待定，不再静默退化单引擎；
+   - 每次训练从全部喜欢/不喜欢锚点用确定性平均层次聚类从零重聚（不再携带旧簇骨架），
+     新簇保守形成、个体锚点始终参与打分；打分沿用绝对余弦阈值 + 对称 margin + 显式待定带；
+     旧模型 (v1-v5) 只在后台等待重训升级，不再用旧 919 维向量打分。
 4. 统一投票聚合 aggregate_votes 保持唯一口径，避免分析缓存与重新分析分叉。
 """
 import math
@@ -25,6 +31,7 @@ from array import array
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import semantic as semantic_lib
+from . import semantic_yamnet as semantic_yamnet_lib
 from . import yamnet_meta as yamnet_meta_lib
 
 MODEL_ARCH = 'v6-neural-musicnn'
@@ -124,6 +131,21 @@ NATIVE_W_TAG = 0.65       # 乐器/人声/风格/情绪标签（语义主导）
 NATIVE_W_EMB = 0.25       # MusicNN 音色嵌入（不替代语义，只补足同类风格内部差异）
 NATIVE_W_AC = 0.10        # 声学技术特征（仅作辅助）
 NATIVE_TAG_STD_FLOOR = 0.05
+
+# 0.16.0 品味模型多模态融合表征：MusicNN 语义 + YAMNet 音乐概念/音色 + 声学辅助
+# 语义标签 65%（MusicNN 100 标签 35% + YAMNet 23 概念 30%），两种引擎的音色嵌入 25%
+# （MusicNN 15% + YAMNet 10%），声学 10%。两块语义都做单曲内突出度去基线，压掉共享正分基线。
+TASTE_FEATURE_VERSION = 'musicnn-yamnet-fused-v1'
+YAMNET_TASTE_CONCEPT_DIM = 23
+YAMNET_TASTE_CONCEPT_KEYS = tuple(c['key'] for c in semantic_yamnet_lib._concept_defs())
+TASTE_FUSED_DIM = NATIVE_TAG_DIM + YAMNET_TASTE_CONCEPT_DIM + EMB_DIM + YAMNET_EMB_DIM + AC_DIM  # 1966
+TASTE_W_MN_TAG = 0.35
+TASTE_W_YN_CONCEPT = 0.30
+TASTE_W_MN_EMB = 0.15
+TASTE_W_YN_EMB = 0.10
+TASTE_W_AC = 0.10
+TASTE_MN_TAG_CONTRAST = 0.02
+TASTE_YN_CONCEPT_CONTRAST = 0.005
 
 
 def _centered_unit(seg: Sequence[float], min_contrast: float = 0.02) -> List[float]:
@@ -307,6 +329,110 @@ def build_native(sem: Optional[Dict[str, Any]], prof: Optional[Dict[str, Any]],
     return v
 
 
+def _prominent_unit(raw: Sequence[float], min_contrast: float = 0.02) -> List[float]:
+    """单曲内突出度去基线：只保留高于本曲平均的正向突出项，再 L2 单位化。
+
+    与四组概念走同一思路，但这里用于整块词表（MusicNN 100 标签 / YAMNet 23 概念）：
+    抹掉“每首歌都有的泛标签正分基线”，保留真正有辨识度的乐器、人声、风格与情绪项。
+    """
+    vals = [max(0.0, min(1.0, float(x or 0.0))) for x in (raw or [])]
+    if not vals:
+        return []
+    if max(vals) - min(vals) < float(min_contrast):
+        return [0.0] * len(vals)
+    mean = sum(vals) / len(vals)
+    z = [max(0.0, x - mean) for x in vals]
+    if l2_norm(z) <= 1e-9:
+        return [0.0] * len(vals)
+    return unit(z)
+
+
+def has_musicnn_profile(sem: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(sem, dict):
+        return False
+    return (len(sem.get('scores') or []) >= NATIVE_TAG_DIM and
+            len(sem.get('emb') or []) >= EMB_DIM)
+
+
+def yamnet_concept_values(sem_y: Optional[Dict[str, Any]]) -> List[float]:
+    """按固定顺序取 YAMNet 的 23 个可读音乐概念（优先已存 concepts，其次由 521 标签换算）。"""
+    if not isinstance(sem_y, dict):
+        return [0.0] * YAMNET_TASTE_CONCEPT_DIM
+    cp = sem_y.get('concepts')
+    if isinstance(cp, dict) and all(k in cp for k in YAMNET_TASTE_CONCEPT_KEYS):
+        return [max(0.0, min(1.0, float(cp.get(k) or 0.0))) for k in YAMNET_TASTE_CONCEPT_KEYS]
+    scores = sem_y.get('scores') or []
+    if len(scores) >= YAMNET_TAG_DIM:
+        try:
+            calc = semantic_yamnet_lib._scores_to_concepts([float(x or 0.0) for x in scores[:YAMNET_TAG_DIM]])
+            return [max(0.0, min(1.0, float(calc.get(k) or 0.0))) for k in YAMNET_TASTE_CONCEPT_KEYS]
+        except Exception:
+            pass
+    return [0.0] * YAMNET_TASTE_CONCEPT_DIM
+
+
+def has_yamnet_profile(sem_y: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(sem_y, dict):
+        return False
+    if len(sem_y.get('emb') or []) < YAMNET_EMB_DIM:
+        return False
+    if isinstance(sem_y.get('concepts'), dict) and all(k in (sem_y.get('concepts') or {}) for k in YAMNET_TASTE_CONCEPT_KEYS):
+        return True
+    return len(sem_y.get('scores') or []) >= YAMNET_TAG_DIM
+
+
+def build_taste_vector(sem: Optional[Dict[str, Any]], sem_y: Optional[Dict[str, Any]],
+                       prof: Optional[Dict[str, Any]], vec: Optional[Sequence[float]],
+                       stats: Optional[Dict[str, Any]] = None,
+                       return_parts: bool = False) -> Any:
+    """构建 1966 维多模态品味表征（MusicNN + YAMNet 融合，单位向量，点积即余弦相似度）。
+
+    缺少任一引擎的完整画像时返回 []，调用方据此保持待定/提示安装依赖，绝不静默降级成单引擎。
+    """
+    if not has_musicnn_profile(sem) or not has_yamnet_profile(sem_y):
+        return []
+    sem = sem or {}
+    sem_y = sem_y or {}
+    mn_scores = [max(0.0, min(1.0, float(x or 0.0))) for x in (sem.get('scores') or [])[:NATIVE_TAG_DIM]]
+    mn_tag = _prominent_unit(mn_scores, TASTE_MN_TAG_CONTRAST)
+    yn_tag = _prominent_unit(yamnet_concept_values(sem_y), TASTE_YN_CONCEPT_CONTRAST)
+    mn_emb = _centered_emb([float(x or 0.0) for x in (sem.get('emb') or [])[:EMB_DIM]])
+    yn_emb = _centered_emb([float(x or 0.0) for x in (sem_y.get('emb') or [])[:YAMNET_EMB_DIM]])
+    ac_v = acoustic_block(vec or [], prof)
+    v = unit(
+        [math.sqrt(TASTE_W_MN_TAG) * x for x in mn_tag]
+        + [math.sqrt(TASTE_W_YN_CONCEPT) * x for x in yn_tag]
+        + [math.sqrt(TASTE_W_MN_EMB) * x for x in mn_emb]
+        + [math.sqrt(TASTE_W_YN_EMB) * x for x in yn_emb]
+        + [math.sqrt(TASTE_W_AC) * x for x in ac_v]
+    )
+    if return_parts:
+        return {"v": v, "mnTag": mn_tag, "ynConcept": yn_tag, "mnEmb": mn_emb,
+                "ynEmb": yn_emb, "ac": ac_v, "dim": len(v)}
+    return v
+
+
+def fused_native_stats(base: Optional[Dict[str, Any]], sem_y_list: Optional[Sequence[Optional[Dict[str, Any]]]] = None
+                       ) -> Dict[str, Any]:
+    """在 MusicNN 命名统计量基础上补充多模态特征元数据（不改写命名用的 tagMean/tagStd）。"""
+    st = dict(base or {})
+    ny = sum(1 for x in (sem_y_list or []) if has_yamnet_profile(x))
+    st.update({
+        "version": TASTE_FEATURE_VERSION,
+        "dim": TASTE_FUSED_DIM,
+        "fused": True,
+        "mnTagDim": NATIVE_TAG_DIM,
+        "ynConceptDim": YAMNET_TASTE_CONCEPT_DIM,
+        "mnEmbDim": EMB_DIM,
+        "ynEmbDim": YAMNET_EMB_DIM,
+        "acDim": AC_DIM,
+        "wMnTag": TASTE_W_MN_TAG, "wYnConcept": TASTE_W_YN_CONCEPT,
+        "wMnEmb": TASTE_W_MN_EMB, "wYnEmb": TASTE_W_YN_EMB, "wAc": TASTE_W_AC,
+        "nYamnetProfiles": ny,
+    })
+    return st
+
+
 def native_concept_prominence(sem: Optional[Dict[str, Any]],
                               stats: Optional[Dict[str, Any]]) -> List[float]:
     """按曲库基线计算 32 个可读概念的相对突出度（只取正向突出），用于簇命名与自然语言解释。
@@ -467,9 +593,9 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
     w = m.get('weights') or {}
     algo = str(w.get('algo') or '')
     arch = str(meta.get('modelArch') or '') or str(w.get('modelArch') or '')
-    # 0.14.0 起只有原生高维品味模型（taste_map_v5 / v10）与当前风格子模型算当前架构；
-    # 旧的 96 维 mx 品味模型（v4/v3/v2/v1）必须触发后台无损重训，绝不能用旧权重配新特征硬算。
-    if algo == 'taste_map_v5' and arch == 'v10-musicnn-native-atlas':
+    # 0.16.0 起只有多模态融合品味模型（taste_map_v6 / v11）与当前风格子模型算当前架构；
+    # 旧的 MusicNN 单模态品味模型（v5/v4/v3/v2/v1）必须触发后台无损重训，绝不能用旧权重配新特征硬算。
+    if algo == 'taste_map_v6' and arch == 'v11-musicnn-yamnet-native-atlas':
         return True
     if algo in STYLE_ALGOS:
         return True

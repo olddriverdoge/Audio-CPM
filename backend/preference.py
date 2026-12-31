@@ -2843,6 +2843,7 @@ class PreferenceStore:
             "bgFalseRate": meta.get("bgFalseRate"),
             "algo": algo,
             "dualEngine": bool(isinstance(weights.get("yamnet"), dict)),
+            "multimodal": bool(meta.get("multimodalMode") or weights.get("multimodalMode")),
             "engines": list(weights.get("engines") or []),
             "consistency": meta.get("consistency") if isinstance(meta.get("consistency"), dict) else None,
             "isTaste": bool(algo in ((taste_model.TASTE_ALGO,) + taste_model.LEGACY_TASTE_ALGOS)),
@@ -3081,6 +3082,9 @@ class PreferenceStore:
         if not model:
             return {"ok": False, "error": "模型不存在"}
         want = bool(published)
+        if model.get("kind") == "main" and not want:
+            return {"ok": False,
+                    "error": "品味模型不再支持暂停打分；如需清空旧模型从头训练，请点「删除并重新训练」"}
         if want and not model.get("hasWeights"):
             return {"ok": False, "error": "模型还没有训练完成，训练完成后会自动参与打分"}
         with _conn() as c:
@@ -3094,21 +3098,44 @@ class PreferenceStore:
             pass
         return {"ok": True, "model": self._get_model_by_id(int(mid))}
 
-    def delete_model(self, mid: Any) -> Dict[str, Any]:
+    def delete_model(self, mid: Any, retrain: bool = False) -> Dict[str, Any]:
         model = self._get_model_by_id(int(mid))
         if not model:
             return {"ok": False, "error": "模型不存在"}
         if model.get("kind") == "main":
-            # 主模型唯一保留：删除主模型等价于清空其训练权重并重置名称为「主模型」，不留下第二个主模型位
+            if retrain:
+                with self._lock:
+                    if self._train_state.get("running"):
+                        return {"ok": False, "error": "正在训练中，请等待当前训练完成后再删除并重新训练"}
+                gate = self._require_model_deps("品味模型重新训练", require_yamnet=True)
+                if gate:
+                    return gate
+            # 主模型唯一保留：清空旧权重/旧簇骨架/旧改名/旧评分摘要，从头开始真正重训；
+            # 打星、不喜欢、封存、曲库文件与风格子模型都不受影响。
             entries = self._liked_entries()
+            now = time.time()
             with _conn() as c:
                 c.execute(
                     "UPDATE models SET version='', weights='{}', meta='{}', summary_text='', "
-                    "name='品味模型', kind='main', train_tracks=?, status='published', updated_at=? WHERE id=?",
-                    (json.dumps(entries, ensure_ascii=False), time.time(), int(mid)))
+                    "name='品味模型', kind='main', train_tracks=?, status='draft', updated_at=? WHERE id=?",
+                    (json.dumps(entries, ensure_ascii=False), now, int(mid)))
             self._meta_set("default_main_model_id", int(mid))
+            self._meta_set("active_model_id", int(mid))
             self._main_ensured_at = 0
-            return {"ok": True, "reset": True, "model": self._get_model_by_id(int(mid))}
+            try:
+                self._voter_ctx_cache.clear()
+            except Exception:
+                pass
+            self._cache_maps = {}
+            out: Dict[str, Any] = {"ok": True, "reset": True, "model": self._get_model_by_id(int(mid))}
+            if retrain:
+                tr = self.start_model_training(int(mid), source="reset")
+                if not tr.get("ok"):
+                    return {"ok": False, "reset": True,
+                            "error": tr.get("error") or "重新训练启动失败"}
+                out["started"] = bool(tr.get("started"))
+                out["training"] = tr.get("state") or self.training_state()
+            return out
         with _conn() as c:
             cur = c.execute("DELETE FROM models WHERE id=?", (int(mid),))
             if cur.rowcount == 0:
@@ -3182,7 +3209,7 @@ class PreferenceStore:
         首次触发时若没有任何主模型，自动创建「主模型」（默认已发布，保持旧版训练后即可打分的行为）；
         之后每次触发原地重训该主模型（全选当前打星曲目 + 共享不喜欢），行 id 不变、版本号更新。
         """
-        gate = self._require_model_deps("模型训练")
+        gate = self._require_model_deps("模型训练", require_yamnet=True)
         if gate:
             return gate
         self._migrate_unnamed_models()
@@ -3289,7 +3316,7 @@ class PreferenceStore:
             if with_yamnet:
                 with _conn() as c:
                     sem_y = self._get_yamnet(c, fp)
-                # YAMNet 只在风格模型训练时按需补算（不要求依赖已装在主模型训练路径里）
+                # 主品味模型与风格模型都需要 YAMNet；按 fingerprint 缓存，缺缓存时按需分析
                 if (sem_y is None or not sem_y.get("emb")) and p and os.path.isfile(p) and yamnet_lib.available():
                     try:
                         ynew = yamnet_lib.analyze_file(p)
@@ -3328,6 +3355,19 @@ class PreferenceStore:
         if ids:
             return deps_lib.require_or_error(ids, feature_label)
         return {}
+
+    @staticmethod
+    def _models_need_yamnet(models: List[Dict[str, Any]]) -> bool:
+        for m in models or []:
+            w = m.get("weights") or {}
+            kind = m.get("kind") or "main"
+            if kind == "main":
+                # 0.16.0「强制安装双引擎」：当前融合主模型与待升级旧主模型都必须先有 MusicNN+YAMNet，
+                # 避免旧主模型缺 YAMNet 时分析出全屏待定/旧向量错位结果。
+                return True
+            elif w.get("algo") == pref_models.SUB_ALGO and isinstance(w.get("yamnet"), dict):
+                return True
+        return False
 
     def _real_rating_map(self) -> Dict[str, int]:
         try:
@@ -3501,6 +3541,10 @@ class PreferenceStore:
                 elif kind == "main":
                     if w.get("algo") == taste_model.TASTE_ALGO:
                         item["arch"] = "main_v6"
+                        mm = bool(w.get("multimodalMode") or
+                                  (isinstance(w.get("native"), dict) and w["native"].get("fused")))
+                        item["multimodal"] = mm
+                        item["needYamnet"] = mm
                     else:
                         item["arch"] = "main_v5"
                 else:
@@ -3533,19 +3577,34 @@ class PreferenceStore:
                     "explain": "品味模型正在按新的声音理解方式升级，这首歌先保持待定，升级完成后会自动重新判断",
                 })
             elif arch == "main_v6":
-                if w.get("nativeMode") and isinstance(w.get("native"), dict):
+                if vc.get("multimodal"):
+                    qv = pref_models.build_taste_vector(sem or {}, sem_y, prof, vec or [], w.get("native"))
+                    if not qv:
+                        vote_detail.append({
+                            "id": vc["id"], "name": vc["name"], "kind": "main", "vote": "uncertain",
+                            "likeScore": 50.0, "dislikeScore": 50.0,
+                            "explainKind": "uncertain", "engineMissing": "yamnet",
+                            "explain": "这首歌的精细听感还没分析完，先保持待定，完成后会自动重新判断",
+                            "ver": vc["version"],
+                        })
+                        continue
+                elif w.get("nativeMode") and isinstance(w.get("native"), dict):
                     qv = pref_models.build_native(sem or {}, prof, vec or [], w.get("native"))
                 else:
                     qv = rep.get("mx") or []
                 tr = taste_model.score_taste(w, qv)
-                vote_detail.append({
+                entry = {
                     "id": vc["id"], "name": vc["name"], "kind": "main", "vote": tr["vote"],
                     "likeScore": tr["likeScore"], "dislikeScore": tr["dislikeScore"],
                     "clusterId": tr["clusterId"], "clusterName": tr["clusterName"],
                     "clusterStatus": tr["clusterStatus"], "explainKind": tr["explainKind"],
                     "explain": tr["explain"], "competingName": tr["competingName"],
                     "ver": vc["version"],
-                })
+                }
+                if vc.get("multimodal"):
+                    entry["multimodal"] = True
+                    entry["engines"] = ["musicnn", "yamnet"]
+                vote_detail.append(entry)
             elif arch == "main_v5":
                 vote, lp, dp = pref_models.score_main_model(
                     w, rep["mx"], rep["mc"], vc["has_pos"], vc["has_neg"])
@@ -4077,7 +4136,7 @@ class PreferenceStore:
                 vctx_list = self._prepare_voter_ctx(models)
                 if not vctx_list:
                     return 0
-                need_yamnet = any(vc.get("dualEngine") for vc in vctx_list)
+                need_yamnet = any(vc.get("dualEngine") or vc.get("needYamnet") for vc in vctx_list)
                 yamnet_ready = yamnet_lib.available() if need_yamnet else False
                 yn_progress = [0]
                 models_meta = [{"id": m["id"], "name": m.get("name") or "", "kind": m.get("kind") or "main"}
@@ -4267,7 +4326,7 @@ class PreferenceStore:
                     break
             if not need:
                 return
-            if self._require_model_deps("模型升级"):
+            if self._require_model_deps("模型升级", require_yamnet=True):
                 return
             self._legacy_upgrade_scheduled = True
             threading.Thread(target=self._legacy_upgrade_worker, daemon=True).start()
@@ -4276,6 +4335,9 @@ class PreferenceStore:
 
     def _legacy_upgrade_worker(self) -> None:
         try:
+            if not yamnet_lib.available():
+                # 主模型多模态融合与双引擎风格模型都需要 YAMNet；缺失时等用户安装后再升级
+                return
             with _conn() as c:
                 ids = [int(r[0]) for r in c.execute("SELECT id FROM models ORDER BY id ASC").fetchall()]
             prev_active = int(self._meta_get("active_model_id", 0) or 0)
@@ -4316,8 +4378,7 @@ class PreferenceStore:
                 m0 = self._get_model_by_id(int(mid))
             except Exception:
                 m0 = None
-            is_sub0 = bool(m0 and m0.get("kind") == "sub")
-            gate = self._require_model_deps("模型训练", require_yamnet=is_sub0)
+            gate = self._require_model_deps("模型训练", require_yamnet=True)
             if gate:
                 return gate
         with self._lock:
@@ -4392,18 +4453,25 @@ class PreferenceStore:
 
             if is_main:
                 labels = liked + disliked
-                samples, unavailable, semantic_missing = self._build_train_samples(labels)
+                samples, unavailable, semantic_missing = self._build_train_samples(labels, with_yamnet=True)
                 if len(samples) < MIN_TRAIN_SAMPLES:
                     raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
+                missing_y = sum(1 for s in samples
+                                if not pref_models.has_yamnet_profile(s.get("semantic_y")))
+                if semantic_missing or missing_y:
+                    raise RuntimeError(
+                        "有 %d 首曲目还没完成 MusicNN 与 YAMNet 双引擎听感分析（缺失 %d 首），"
+                        "请确认两个听感引擎已安装、音频可正常解码后重试" %
+                        (max(semantic_missing, missing_y), max(semantic_missing, missing_y)))
                 self._train_state.update({"phase": "train",
-                                          "message": "整理「%s」的多风格簇记忆…" % (name or "品味模型"),
+                                          "message": "用 MusicNN + YAMNet 双引擎整理「%s」的多风格簇记忆…" % (name or "品味模型"),
                                           "done": len(samples), "total": len(labels)})
                 vtag = "v%d" % int(started)
                 bg_samples = self._background_taste_samples(
                     {str(s.get("fingerprint") or "") for s in samples})
                 weights, meta_extra = taste_model.train_taste_map(
                     samples, prev_weights=(model.get("weights") or {}), vtag=vtag,
-                    background=bg_samples)
+                    background=bg_samples, require_fused=True)
                 meta = {
                     "encoder": MODEL_VERSION,
                     "modelArch": taste_model.TASTE_ARCH,
@@ -4412,6 +4480,10 @@ class PreferenceStore:
                     "rep_feature_version": pref_models.FEATURE_VERSION,
                     "semantic_model": semantic_lib.SEMANTIC_MODEL,
                     "semantic_version": semantic_lib.SEMANTIC_VERSION,
+                    "yamnet_model": yamnet_lib.SEMANTIC_MODEL,
+                    "yamnet_version": yamnet_lib.SEMANTIC_VERSION,
+                    "multimodalMode": True,
+                    "engines": ["musicnn", "yamnet"],
                     "modelName": name, "kind": "main",
                     "unavailable": unavailable,
                     "semanticMissing": semantic_missing,
@@ -4490,7 +4562,7 @@ class PreferenceStore:
 
             version = "pref-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(started)) + ("-%05d" % ((time.time_ns() // 100000) % 100000))
             prev_status = str(model.get("status") or "published")
-            new_status = prev_status if is_upgrade else "published"
+            new_status = (prev_status if (is_upgrade and not is_main) else "published")
             with _conn() as c:
                 c.execute(
                     "UPDATE models SET version=?, weights=?, meta=?, summary_text=?, train_tracks=?, status=?, updated_at=? WHERE id=?",
@@ -6193,12 +6265,12 @@ class PreferenceStore:
             return {"ok": False, "error": "目录不存在或不是本地目录"}
         if not _allowed_local_path(p):
             return {"ok": False, "error": "目录不在允许的本地范围内"}
-        gate = self._require_model_deps("喜好分析")
-        if gate:
-            return gate
         models = self._voting_models()
         if not models:
             return {"ok": False, "error": "还没有已发布的模型参与打分，请先在「个人喜好」训练模型并点击「发布」"}
+        gate = self._require_model_deps("喜好分析", require_yamnet=self._models_need_yamnet(models))
+        if gate:
+            return gate
         primary = models[0]
         inc = bool(include_subdirs)
         files = self._collect_folder(p, inc)
@@ -6504,12 +6576,12 @@ class PreferenceStore:
     def resume_folder_analysis(self, job_id: str = "", directory: Any = "",
                                include_subdirs: bool = True) -> Dict[str, Any]:
         """继续已停止的分析任务：优先复用内存中的断点任务，应用重启后从 partial 缓存续跑。"""
-        gate = self._require_model_deps("喜好分析")
-        if gate:
-            return gate
         models = self._voting_models()
         if not models:
             return {"ok": False, "error": "还没有已发布的模型参与打分，请先在「个人喜好」训练模型并点击「发布」"}
+        gate = self._require_model_deps("喜好分析", require_yamnet=self._models_need_yamnet(models))
+        if gate:
+            return gate
         active = models[0]
         job: Optional[Dict[str, Any]] = None
         with self._lock:
@@ -7091,7 +7163,19 @@ class PreferenceStore:
                             pub_models = self._voting_models()
                             vctx_list = self._prepare_voter_ctx(pub_models) if pub_models else []
                             rep = pref_models.build_rep(vec or [], prof, sem)
-                            sem_y = self._get_yamnet(c, fp) if any(v.get("dualEngine") for v in vctx_list) else None
+                            need_y = any(v.get("dualEngine") or v.get("needYamnet") for v in vctx_list)
+                            sem_y = self._get_yamnet(c, fp) if need_y else None
+                            if need_y and (not sem_y or not sem_y.get("emb")) and yamnet_lib.available():
+                                npf = _norm_local_file(r.get("path") or "")
+                                if npf and os.path.isfile(npf):
+                                    try:
+                                        sy_new = yamnet_lib.analyze_file(npf)
+                                        if sy_new:
+                                            self._save_yamnet(c, fp, sy_new)
+                                            c.commit()
+                                            sem_y = sy_new
+                                    except Exception:
+                                        pass
                             agg = self._score_with_vctx(rep, vec or [], prof, sem, vctx_list, sem_y=sem_y)
                             r.update(agg)
                             r["predictedRating"] = round(r.get("likeScore", 0.0) / 20.0, 2)

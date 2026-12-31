@@ -200,7 +200,8 @@ async def pref_model_publish(request: Request):
 
 
 async def pref_model_delete(request: Request):
-    out = await run_in_threadpool(preference.delete_model, _mid(request))
+    retrain = qs(request, "retrain", "0") in ("1", "true", "True")
+    out = await run_in_threadpool(preference.delete_model, _mid(request), retrain)
     if not out.get("ok"):
         return _json(out, 400)
     return _json(out)

@@ -265,7 +265,7 @@ def main():
             'description': '音乐专用本地识别模型包：MTT/MSD 双词表 MusicNN 输出乐器、人声、流派、情绪和 753 维音色表征，语义主导品味模型与风格模型；含 Android TFLite C 推理运行库。',
             'license': 'MusicNN (Apache-2.0 PyTorch conversion; MTT/MSD datasets) + TensorFlow Lite (Apache-2.0)',
         }
-        # YAMNet 精细听感引擎（0.15.0 起风格模型第二引擎，可选下载；全量构建必须一并产出，避免刷新 manifest 时丢包）
+        # YAMNet 精细听感引擎（0.16.0 起主品味模型融合 + 风格子模型双引擎均强制要求；由依赖中心下载不内置 APK；全量构建必须一并产出，避免刷新 manifest 时丢包）
         ymodel = args.yamnet_model
         if not ymodel:
             ymodel = os.path.join(out_dir, 'src', 'yamnet.tflite')
@@ -277,7 +277,7 @@ def main():
         if not os.path.isfile(ymodel):
             raise RuntimeError(
                 '缺少 YAMNet TFLite 模型：请用 --yamnet-model 指定官方 YAMNet Lite 模型 yamnet.tflite'
-                '（0.15.0 起风格模型双引擎必须随全量依赖桶一起发布，可复用本地缓存 ~/.cache/audio-cpm-test-deps/yamnet/yamnet.tflite）')
+                '（0.16.0 起主品味模型与风格子模型双引擎必须随全量依赖桶一起发布，可复用本地缓存 ~/.cache/audio-cpm-test-deps/yamnet/yamnet.tflite）')
         y_ver = '2.0.0'
         y_zip = os.path.join(out_dir, 'deps-yamnet-%s.zip' % y_ver)
         _, y_sz, y_sha = _write_pkg_zip(

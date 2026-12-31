@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Audio-CPM 品味模型（v10 原生高维）：个体锚点 + 共识风格簇 + 显式待定边界。
+"""Audio-CPM 品味模型（0.16.0 / v11 多模态原生高维）：个体锚点 + 从零重聚的风格簇 + 显式待定边界。
 
 设计原则（对应产品共识「求同存异」）：
 - 每首歌永远保留为个体锚点（个体相似度参与打分），不会被强行塞进某个风格；
   风格簇只是「共同点」的提炼：只有足够多首歌反复呈现同一种听感、且与已有风格明显分得开时，
   才保守地长成一个成熟风格簇；其余歌曲作为零散收藏留在个体池里，照样参与打分与解释。
-- 风格簇由模型自动维护：自动归入、保守成簇、自然裂变式拆分、近重复合并、空/过小簇解散；
-  用户只做轻量信息维护（改名 / 恢复自动名），不提供手动拆分、合并、移出、停用。
+- 0.16.0：主模型训练/打分统一使用 MusicNN + YAMNet 融合的 1966 维向量（require_fused=True，
+  缺任一引擎画像直接 ValueError，不静默降级）；每次训练从当前全部喜欢/不喜欢锚点重新做
+  确定性平均层次聚类，不再沿用旧簇成员/旧簇骨架；旧大簇因此会被自动重分。
+- 风格簇由模型自动决定：用户只做轻量信息维护（改名 / 恢复自动名），改名按新簇与旧簇的
+  成员最大重合度迁移并沿用旧簇 ID/自动名；不提供手动拆分、合并、移出、停用。
 - 打分：喜欢证据 = max(最相近喜欢风格簇, 个体最近喜欢歌曲集合 × 0.97)；
   差评证据同理；仅当差评证据达标且明显高于喜欢证据时才 👎，喜欢证据达标且不被差评反超才 👍。
   阈值由留一法自动校准（每次校准都排除查询自身，不拿自己给自己刷分）。
@@ -20,11 +23,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import pref_models
 
-TASTE_ALGO = 'taste_map_v5'
+TASTE_ALGO = 'taste_map_v6'
+PREV_TASTE_ALGO = 'taste_map_v5'
 OLD_TASTE_ALGO = 'taste_map_v4'
 OLDER_TASTE_ALGOS = ('taste_map_v3', 'taste_map_v2', 'taste_map_v1')
-LEGACY_TASTE_ALGOS = (OLD_TASTE_ALGO,) + OLDER_TASTE_ALGOS
-TASTE_ARCH = 'v10-musicnn-native-atlas'
+LEGACY_TASTE_ALGOS = (PREV_TASTE_ALGO, OLD_TASTE_ALGO) + OLDER_TASTE_ALGOS
+TASTE_ARCH = 'v11-musicnn-yamnet-native-atlas'
+CLUSTER_AVG_LINK_T = 0.70  # 1966 维融合空间平均层次聚类阈值：足够区分风格、又不把同一风格切碎
 KNN_K = 8
 JOIN_T = 0.72            # 新歌归入已有簇的门槛（簇主题相似度）
 LOCAL_T = 0.68           # 新歌与簇内具体成员的最高相似度门槛（要求有真实共同点）
@@ -112,10 +117,18 @@ def _anchor_weight(kind: str, rating: Any) -> float:
     return 0.88
 
 
+def _yamnet_of(s: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    return s.get('semantic_y') or s.get('semantic_yamnet')
+
+
 def _sample_vector(s: Dict[str, Any], stats: Optional[Dict[str, Any]]) -> List[float]:
-    """取曲目在原生高维空间的向量；纯算法单测可用预先放好的 rep.nv / rep.mx 兼容。"""
+    """取曲目在模型特征空间的向量；纯算法单测可用预先放好的 rep.nv / rep.mx 兼容。"""
     if stats is not None:
-        # 原生模式下所有样本必须同一维度 919：缺语义的样本只用声学块占位，绝不回退 96 维 mx
+        if stats.get('fused'):
+            v = pref_models.build_taste_vector(
+                s.get('semantic') or {}, _yamnet_of(s), s.get('profile'), s.get('vec'), stats)
+            return v or [0.0] * int(stats.get('dim') or pref_models.TASTE_FUSED_DIM)
+        # 兼容旧 MusicNN 原生单测；正式训练要求 MusicNN+YAMNet 融合模式
         return pref_models.build_native(s.get('semantic') or {}, s.get('profile'), s.get('vec'), stats)
     rep = s.get('rep') or {}
     v = rep.get('nv') or rep.get('mx')
@@ -841,39 +854,122 @@ def _grow_clusters(pool: List[Dict[str, Any]], kind: str, existing: List[Dict[st
     return out, remaining, next_id
 
 
+def _avg_linkage_groups(members: List[Dict[str, Any]],
+                        link_t: float = CLUSTER_AVG_LINK_T) -> Tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """从零重新聚类：确定性平均层次聚类 + 最小簇规模约束，不沿用任何旧簇成员骨架。
+
+    平均连接（average linkage）只有在两簇成员的平均余弦相似度仍达到阈值时才合并，既不靠单点
+    链式吞并，也不会被单个大群体的高相似度阈值提走。平均相似度低于阈值的簇自然断开。
+    """
+    n = len(members)
+    if n < NEW_CLUSTER_MIN:
+        return [], list(members)
+    vecs = [m.get('v') or [] for m in members]
+    sims: Dict[Tuple[int, int], float] = {}
+    for i in range(n):
+        vi = vecs[i]
+        for j in range(i + 1, n):
+            vj = vecs[j]
+            sims[(i, j)] = _dot(vi, vj) if (vi and len(vi) == len(vj)) else 0.0
+    groups: Dict[int, List[int]] = {i: [i] for i in range(n)}
+    sizes: Dict[int, int] = {i: 1 for i in range(n)}
+    active = set(range(n))
+    while len(active) > 1:
+        best: Optional[Tuple[float, int, int]] = None
+        al = sorted(active)
+        for ai in range(len(al)):
+            a = al[ai]
+            for bi in range(ai + 1, len(al)):
+                b = al[bi]
+                key = (a, b) if a < b else (b, a)
+                sim = sims.get(key, 0.0)
+                if sim < link_t:
+                    continue
+                if best is None or sim > best[0] + 1e-12 or (
+                        abs(sim - best[0]) <= 1e-12 and key < (best[1], best[2])):
+                    best = (sim, key[0], key[1])
+        if best is None:
+            break
+        _sim, a, b = best
+        sa, sb = sizes[a], sizes[b]
+        olda = {c: sims[(min(a, c), max(a, c))] for c in active if c not in (a, b)}
+        oldb = {c: sims[(min(b, c), max(b, c))] for c in active if c not in (a, b)}
+        groups[a] = groups[a] + groups[b]
+        sizes[a] = sa + sb
+        del groups[b]
+        del sizes[b]
+        active.remove(b)
+        for key in [key for key in sims if a in key or b in key]:
+            del sims[key]
+        for c in active:
+            if c == a:
+                continue
+            new_sim = (sa * olda[c] + sb * oldb[c]) / float(sa + sb)
+            sims[(min(a, c), max(a, c))] = new_sim
+    out: List[List[Dict[str, Any]]] = []
+    loose: List[Dict[str, Any]] = []
+    for i in sorted(groups):
+        mem = [members[k] for k in groups[i]]
+        if len(mem) >= NEW_CLUSTER_MIN:
+            out.append(mem)
+        else:
+            loose.extend(mem)
+    out.sort(key=lambda g: (-len(g), min(str(m.get('fp') or '') for m in g)))
+    loose.sort(key=lambda m: str(m.get('fp') or ''))
+    return out, loose
+
+
 def train_taste_map(samples: List[Dict[str, Any]],
                     prev_weights: Optional[Dict[str, Any]] = None,
                     vtag: str = '',
-                    background: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """训练品味模型：保留个体锚点，保守聚簇；风格由模型自决，人工只保留簇改名。
+                    background: Optional[List[Dict[str, Any]]] = None,
+                    require_fused: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """训练品味模型：保留个体锚点，多模态融合从零重聚；风格由模型自决，人工只保留簇改名。
 
-    background: 曲库里未打标签的普通歌曲（semantic/vec/profile），只参与：
-      1) 计算逐标签均值/标准差，供簇命名时挑选“相对你曲库更突出”的声音概念；
-      2) 自检统计普通曲库歌里有多少保持待定（只报告，不参与阈值校准）。
-    不参与锚点/聚簇，也不改变原生向量本身。
+    require_fused=True 时强制要求 MusicNN + YAMNet 双引擎完整画像（0.16 生产主模型路径），
+    缺任一侧会直接报错而不是静默退化。旧权重的簇成员只用于按成员重合度继承人工改名/审计，
+    不再作为新簇的硬骨架携带。
     """
     prev_raw = prev_weights if isinstance(prev_weights, dict) else {}
-    prev_is_new = prev_raw.get('algo') == TASTE_ALGO
-    prev_is_old = prev_raw.get('algo') in LEGACY_TASTE_ALGOS
-    prev = prev_raw if prev_is_new else {}
-    overrides_in = prev_raw.get('overrides') if isinstance(prev_raw.get('overrides'), dict) else {}
-    overrides = {'names': dict(overrides_in.get('names') or {})}
+    like_samples_raw = [s for s in samples if isinstance(s, dict) and s.get('kind') == 'like']
+    dis_samples_raw = [s for s in samples if isinstance(s, dict) and s.get('kind') == 'dislike']
+
+    def has_mn(s: Dict[str, Any]) -> bool:
+        if pref_models.has_musicnn_profile(s.get('semantic')):
+            return True
+        rep = s.get('rep') or {}
+        return bool(rep.get('nv') or rep.get('mx'))
+
+    if require_fused:
+        bad = [s for s in like_samples_raw + dis_samples_raw
+               if not pref_models.has_musicnn_profile(s.get('semantic')) or
+               not pref_models.has_yamnet_profile(_yamnet_of(s))]
+        if bad:
+            raise ValueError("有 %d 首曲目缺少完整的 MusicNN / YAMNet 特征，请确认两个听感引擎均已安装且音频可正常解码后重试" % len(bad))
+    cand = [s for s in like_samples_raw + dis_samples_raw if has_mn(s)]
+    fused_mode = bool(require_fused or (cand and all(
+        pref_models.has_musicnn_profile(s.get('semantic')) and pref_models.has_yamnet_profile(_yamnet_of(s))
+        for s in cand)))
 
     def usable(s: Dict[str, Any]) -> bool:
         if not isinstance(s, dict):
             return False
+        if not has_mn(s):
+            return False
+        if fused_mode:
+            return (pref_models.has_musicnn_profile(s.get('semantic')) and
+                    pref_models.has_yamnet_profile(_yamnet_of(s)))
         sem = s.get('semantic')
         if isinstance(sem, dict) and len(sem.get('emb') or []) >= pref_models.EMB_DIM:
             return True
         rep = s.get('rep') or {}
         return bool(rep.get('nv') or rep.get('mx'))
 
-    like_samples = [s for s in samples if s.get('kind') == 'like' and usable(s)]
-    dis_samples = [s for s in samples if s.get('kind') == 'dislike' and usable(s)]
+    like_samples = [s for s in like_samples_raw if usable(s)]
+    dis_samples = [s for s in dis_samples_raw if usable(s)]
     labeled_fps = {str(s.get('fingerprint') or '') for s in like_samples + dis_samples}
     bg_list = [b for b in (background or []) if isinstance(b, dict) and
                str(b.get('fingerprint') or '') not in labeled_fps]
-    # 控制训练耗时：背景最多取 160 首（按调用方顺序，通常按最近分析时间倒序）
     bg_list = bg_list[:160]
     sem_pool: List[Optional[Dict[str, Any]]] = []
     for s in like_samples + dis_samples:
@@ -882,17 +978,20 @@ def train_taste_map(samples: List[Dict[str, Any]],
     for b in bg_list:
         if isinstance(b.get('semantic'), dict):
             sem_pool.append(b.get('semantic'))
-    stats = pref_models.native_stats(sem_pool)
+    base_stats = pref_models.native_stats(sem_pool)
+    stats = pref_models.fused_native_stats(base_stats, [_yamnet_of(s) for s in like_samples + dis_samples]) if fused_mode else base_stats
     likes = [_member_from_sample(s, 'like', stats) for s in like_samples]
     dislikes = [_member_from_sample(s, 'dislike', stats) for s in dis_samples]
     dis_fps = {m['fp'] for m in dislikes}
     likes = [m for m in likes if m['fp'] not in dis_fps]
-    like_fps = {m['fp'] for m in likes}
-    like_map = {m['fp']: m for m in likes}
     dis_map = {m['fp']: m for m in dislikes}
     bg_vecs: List[List[float]] = []
     for b in bg_list:
-        if stats is not None:
+        v: List[float] = []
+        if fused_mode:
+            v = pref_models.build_taste_vector(
+                b.get('semantic'), _yamnet_of(b), b.get('profile'), b.get('vec'), stats)
+        elif stats is not None:
             v = pref_models.build_native(b.get('semantic') or {}, b.get('profile'), b.get('vec'), stats)
         else:
             rep = b.get('rep') or {}
@@ -904,125 +1003,53 @@ def train_taste_map(samples: List[Dict[str, Any]],
     retired_history: List[Dict[str, Any]] = list(prev_raw.get('retiredClusters') or [])[-40:]
     changes = {'newClusters': 0, 'merged': 0, 'split': 0, 'promoted': 0,
                'demoted': 0, 'retired': 0, 'joined': 0}
-    assigned: Dict[str, str] = {}
 
-    # ---------- 1) 新架构沿用旧簇骨架（保持 id / 人工改名）；旧 v1 整簇重置重聚 ----------
-    def carry(old_cs: List[Dict[str, Any]], kind: str, member_map: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for oc in old_cs:
+    # 旧权重（无论新/旧算法版本）只用于人工改名的成员重合迁移与流转审计，不再决定新簇成员。
+    old_named: List[Tuple[str, str, set, str, str]] = []
+    old_clusters: Dict[str, List[Dict[str, Any]]] = {'like': [], 'dislike': []}
+    overrides_in = prev_raw.get('overrides') if isinstance(prev_raw.get('overrides'), dict) else {}
+    override_names = dict(overrides_in.get('names') or {})
+    for kind, key in (('like', 'clusters'), ('dislike', 'negClusters')):
+        for oc in prev_raw.get(key) or []:
             if not isinstance(oc, dict):
                 continue
-            cid = str(oc.get('id') or '')
-            if not cid:
-                cid = ('c' if kind == 'like' else 'd') + str(next_id); next_id += 1
-            mem, seen = [], set()
-            for oldm in oc.get('members') or []:
-                fp = str(oldm.get('fp') or '')
-                if fp and fp in member_map and fp not in seen:
-                    seen.add(fp)
-                    mem.append(member_map[fp])
-            if len(mem) < NEW_CLUSTER_MIN:
-                retired_history.append({'id': cid, 'kind': kind, 'name': oc.get('name') or '',
-                                        'count': len(mem), 'retiredV': vtag, 'reason': 'too_small'})
-                changes['retired'] += 1
+            old_clusters[kind].append(oc)
+            fps = {str(m.get('fp') or '') for m in (oc.get('members') or []) if m.get('fp')}
+            if not fps:
                 continue
-            uname = str(oc.get('name') or '') if oc.get('userNamed') else ''
-            if oc.get('userNamed') and overrides['names'].get(cid):
-                uname = str(overrides['names'][cid])
-            c = {
-                'id': cid, 'kind': kind, 'members': mem,
-                'name': uname or str(oc.get('name') or ''),
-                'autoName': str(oc.get('autoName') or ''),
-                'userNamed': bool(oc.get('userNamed') and uname),
-                'status': 'formal',
-                'description': str(oc.get('description') or ''),
-                'keywords': list(oc.get('keywords') or []),
-                'createdV': str(oc.get('createdV') or vtag), 'changedV': vtag,
-                'lastAction': 'kept',
-            }
-            _recompute(c)
-            out.append(c)
-            for m in mem:
-                assigned[m['fp']] = cid
-        return out
+            nm = ''
+            if oc.get('userNamed') and oc.get('name'):
+                nm = str(oc.get('name') or '').strip()
+            if not nm and oc.get('id') and override_names.get(str(oc.get('id'))):
+                nm = str(override_names.get(str(oc.get('id')))).strip()
+            if nm:
+                old_named.append((kind, nm, fps, str(oc.get('id') or ''), str(oc.get('autoName') or '')))
 
-    old_like = list(prev_raw.get('clusters') or []) if prev_is_new else []
-    old_neg = list(prev_raw.get('negClusters') or []) if prev_is_new else []
-    new_like = carry(old_like, 'like', like_map)
-    new_neg = carry(old_neg, 'dislike', dis_map)
+    like_groups, loose_likes = _avg_linkage_groups(likes)
+    neg_groups, loose_dis = _avg_linkage_groups(dislikes)
 
-    # 旧 v1 用户改名：先记录，等新聚簇完成后按成员重合度继承
-    old_named: List[Tuple[str, str, set]] = []
-    if prev_is_old:
-        for kind, key in (('like', 'clusters'), ('dislike', 'negClusters')):
-            for oc in prev_raw.get(key) or []:
-                if isinstance(oc, dict) and oc.get('userNamed') and oc.get('name'):
-                    fps = {str(m.get('fp') or '') for m in (oc.get('members') or []) if m.get('fp')}
-                    if fps:
-                        old_named.append((kind, str(oc.get('name') or '').strip(), fps))
-
-    # ---------- 2) 新歌先尝试归入已有风格簇（要求主题相近 + 与具体成员有共同点） ----------
-    # 按同类锚点相似度分布自适应标定成簇门槛（去基线后不同曲库尺度不同）
-    like_link_t, like_coh_t = _adaptive_thresholds(likes)
-    neg_link_t, neg_coh_t = _adaptive_thresholds(dislikes)
-
-    def join_existing(cs: List[Dict[str, Any]], member_map: Dict[str, Dict[str, Any]],
-                      join_t: float = JOIN_T, local_t: float = LOCAL_T) -> List[Dict[str, Any]]:
-        orphan: List[Dict[str, Any]] = []
-        for fp in sorted(member_map.keys()):
-            m = member_map[fp]
-            if fp in assigned:
-                continue
-            best_c, best_s = None, -1.0
-            for c in cs:
-                if (not c.get('members')) or len(c.get('members') or []) < NEW_CLUSTER_MIN:
-                    continue
-                theme_s = _cluster_sim(c, m['v'])
-                if theme_s < join_t:
-                    continue
-                local_s = _local_support(m, c)
-                if local_s < local_t:
-                    continue
-                if theme_s > best_s or (theme_s == best_s and best_c is not None and str(c.get('id')) < str(best_c.get('id'))):
-                    best_s, best_c = theme_s, c
-            if best_c is not None:
-                best_c['members'].append(m)
-                best_c['lastAction'] = 'joined'
-                best_c['changedV'] = vtag
-                _recompute(best_c)
-                assigned[fp] = str(best_c.get('id') or '')
-                changes['joined'] += 1
-            else:
-                orphan.append(m)
-        return orphan
-
-    orphan_likes = join_existing(new_like, like_map, join_t=like_link_t, local_t=max(0.60, like_link_t - 0.04))
-    orphan_dis = join_existing(new_neg, dis_map, join_t=neg_link_t, local_t=max(0.60, neg_link_t - 0.04))
-
-    # ---------- 3) 零散池保守成簇；未成簇的歌留在个体池 ----------
-    grown_like, loose_likes, next_id = _grow_clusters(orphan_likes, 'like', new_like, next_id, vtag, changes,
-                                                      link_t=like_link_t, cohesion_t=like_coh_t)
-    for c in grown_like:
-        new_like.append(c)
-        for m in c['members']:
-            assigned[m['fp']] = c['id']
-    grown_neg, loose_dis, next_id = _grow_clusters(orphan_dis, 'dislike', new_neg, next_id, vtag, changes,
-                                                   link_t=neg_link_t, cohesion_t=neg_coh_t)
-    for c in grown_neg:
-        new_neg.append(c)
-        for m in c['members']:
-            assigned[m['fp']] = c['id']
-
-    # ---------- 4) 仅合并近重复簇（阈值很高，不做连锁吞并） ----------
-    def merge_near_duplicates(cs: List[Dict[str, Any]], kind: str) -> None:
+    def make_clusters(groups: List[List[Dict[str, Any]]], kind: str) -> Tuple[List[Dict[str, Any]], int]:
         nonlocal next_id
+        out: List[Dict[str, Any]] = []
+        for g in groups[:MAX_CLUSTERS]:
+            c = _new_cluster(next_id, kind, list(g), vtag)
+            next_id += 1
+            out.append(c)
+        for g in groups[MAX_CLUSTERS:]:
+            (loose_likes if kind == 'like' else loose_dis).extend(g)
+        return out, next_id
+
+    new_like, next_id = make_clusters(like_groups, 'like')
+    new_neg, next_id = make_clusters(neg_groups, 'dislike')
+
+    def merge_near_duplicates(cs: List[Dict[str, Any]], kind: str) -> None:
         while True:
             best_pair, best_sim = None, MERGE_T
             for i in range(len(cs)):
                 for j in range(i + 1, len(cs)):
-                    s = _dot(cs[i].get('centroid') or [], cs[j].get('centroid') or [])
-                    if s >= best_sim:
-                        best_sim, best_pair = s, (cs[i], cs[j])
+                    s_ij = _dot(cs[i].get('centroid') or [], cs[j].get('centroid') or [])
+                    if s_ij >= best_sim:
+                        best_sim, best_pair = s_ij, (cs[i], cs[j])
             if not best_pair:
                 break
             a, b = best_pair
@@ -1033,16 +1060,10 @@ def train_taste_map(samples: List[Dict[str, Any]],
                 if m['fp'] not in fp_a:
                     a['members'].append(m)
                     fp_a.add(m['fp'])
-            if b.get('userNamed') and not a.get('userNamed'):
-                a['name'], a['userNamed'] = b.get('name'), True
-                overrides['names'][a['id']] = a.get('name') or ''
             a['lastAction'] = 'merged'
             a['changedV'] = vtag
-            a['createdV'] = min(str(a.get('createdV') or vtag), str(b.get('createdV') or vtag))
             _recompute(a)
             cs.remove(b)
-            for m in a['members']:
-                assigned[m['fp']] = a['id']
             retired_history.append({'id': b.get('id'), 'kind': kind, 'name': b.get('name') or '',
                                     'count': len(b.get('members') or []), 'retiredV': vtag, 'reason': 'merged'})
             changes['merged'] += 1
@@ -1050,82 +1071,91 @@ def train_taste_map(samples: List[Dict[str, Any]],
     merge_near_duplicates(new_like, 'like')
     merge_near_duplicates(new_neg, 'dislike')
 
-    # ---------- 5) 自动拆分内部明显分成两拨的大簇（只在有强证据时） ----------
-    def auto_split(cs: List[Dict[str, Any]], kind: str) -> None:
-        nonlocal next_id
-        idx = 0
-        while idx < len(cs):
-            c = cs[idx]
-            idx += 1
-            if len(c.get('members') or []) < SPLIT_MIN_MEMBERS:
-                continue
-            sp = _two_split(c['members'])
-            if not sp:
-                continue
-            g0, g1 = sp
-            if len(g0) >= len(g1):
-                big, small = g0, g1
-            else:
-                big, small = g1, g0
-            c['members'] = big
-            c['lastAction'] = 'split'
-            c['changedV'] = vtag
-            _recompute(c)
-            nc = _new_cluster(next_id, kind, small, vtag)
-            next_id += 1
-            nc['lastAction'] = 'split'
-            cs.append(nc)
-            changes['split'] += 1
-            for m in big:
-                assigned[m['fp']] = c['id']
-            for m in small:
-                assigned[m['fp']] = nc['id']
-
-    auto_split(new_like, 'like')
-    auto_split(new_neg, 'dislike')
-
-    # ---------- 6) 解散过小簇（成员回到个体池，继续参与打分） ----------
-    def dissolve_small(cs: List[Dict[str, Any]], kind: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        out, loose = [], []
-        for c in cs:
-            mem = list(c.get('members') or [])
-            if len(mem) < NEW_CLUSTER_MIN:
-                loose.extend(mem)
-                retired_history.append({'id': c.get('id'), 'kind': kind, 'name': c.get('name') or '',
-                                        'count': len(mem), 'retiredV': vtag, 'reason': 'too_small'})
-                changes['retired'] += 1
-                continue
-            _recompute(c)
-            out.append(c)
-        return out, loose
-
-    new_like, extra_loose = dissolve_small(new_like, 'like')
-    loose_likes.extend(extra_loose)
-    new_neg, extra_loose_neg = dissolve_small(new_neg, 'dislike')
-    loose_dis.extend(extra_loose_neg)
-
-    # ---------- 7) 命名：人工改名保留；迁移旧 v1 改名；自动名全局不撞名 ----------
-    all_cs = new_like + new_neg
+    # ---------- 人工改名按成员最大重合继承到新簇（即使旧大簇被拆分也落到主要子簇） ----------
     used_names = set()
-    for c in all_cs:
-        if c.get('userNamed') and c.get('name'):
-            used_names.add(c['name'])
-    # 旧 v1 人工改名迁移：按成员重合度找最匹配的新簇
-    for kind, nm, fps in old_named:
-        if not nm or nm in used_names:
+    claimed_old_ids = set()
+    overrides = {'names': {}}
+    for kind, nm, fps, old_id, old_auto in old_named:
+        if not nm:
             continue
         cs = new_like if kind == 'like' else new_neg
         best_c, best_ov = None, 0
         for c in cs:
             ov = len(fps & {m['fp'] for m in c.get('members') or []})
-            if ov > best_ov or (ov == best_ov and ov > 0 and best_c is not None and
-                                len(c.get('members') or []) > len(best_c.get('members') or [])):
+            if (ov > best_ov) or (ov == best_ov and ov > 0 and best_c is not None and
+                                  len(c.get('members') or []) > len(best_c.get('members') or [])):
                 best_ov, best_c = ov, c
-        if best_c is not None and best_ov >= min(2, len(fps)):
+        if best_c is not None and best_ov >= min(2, len(fps)) and nm not in used_names:
+            # 人工改名跟着最大重合的新簇走；同时沿用旧簇 ID / 自动名，界面与 reset_name 才能稳定衔接
+            if old_id and old_id not in claimed_old_ids and not any(
+                    str(x.get('id') or '') == old_id for x in new_like + new_neg if x is not best_c):
+                best_c['id'] = old_id
+                claimed_old_ids.add(old_id)
+            if old_auto:
+                best_c['autoName'] = old_auto
             best_c['name'] = nm
             best_c['userNamed'] = True
             overrides['names'][best_c['id']] = nm
             used_names.add(nm)
+
+    # ---------- 流转审计：按新旧簇成员重合标注 new/kept/joined/split/merged ----------
+    for kind, cs in (('like', new_like), ('dislike', new_neg)):
+        old_cs = old_clusters[kind]
+        for c in cs:
+            new_fps = {m['fp'] for m in c.get('members') or []}
+            overlaps: List[Tuple[int, Dict[str, Any], set]] = []
+            for oc in old_cs:
+                ofps = {str(m.get('fp') or '') for m in (oc.get('members') or []) if m.get('fp')}
+                ov = len(new_fps & ofps)
+                if ov > 0:
+                    overlaps.append((ov, oc, ofps))
+            overlaps.sort(key=lambda x: (-x[0], str(x[1].get('id') or '')))
+            if not overlaps or overlaps[0][0] < min(2, len(new_fps)):
+                c['lastAction'] = 'new'
+                changes['newClusters'] += 1
+                continue
+            ov, dom, dom_fps = overlaps[0]
+            contributing_old = [x for x in overlaps if x[0] >= 2]
+            if len(contributing_old) >= 2:
+                c['lastAction'] = 'merged'
+                changes['merged'] += 1
+                continue
+            # 旧簇的成员是否被分到别的多个新簇
+            spread = 0
+            for oc2 in old_cs:
+                if oc2 is not dom:
+                    continue
+                ofps2 = {str(m.get('fp') or '') for m in (oc2.get('members') or []) if m.get('fp')}
+                for other in cs:
+                    if other is c:
+                        continue
+                    overlap2 = len(ofps2 & {m['fp'] for m in other.get('members') or []})
+                    if overlap2 >= min(2, len(ofps2)):
+                        spread += 1
+                break
+            if spread >= 1:
+                c['lastAction'] = 'split'
+                changes['split'] += 1
+            elif new_fps - dom_fps:
+                c['lastAction'] = 'joined'
+                changes['joined'] += 1
+            else:
+                c['lastAction'] = 'kept'
+        for oc in old_cs:
+            ofps = {str(m.get('fp') or '') for m in (oc.get('members') or []) if m.get('fp')}
+            if not ofps:
+                continue
+            best_ov = 0
+            for c in cs:
+                best_ov = max(best_ov, len(ofps & {m['fp'] for m in c.get('members') or []}))
+            if best_ov < min(2, len(ofps)):
+                retired_history.append({'id': oc.get('id'), 'kind': kind,
+                                        'name': oc.get('name') or '', 'count': len(ofps),
+                                        'retiredV': vtag, 'reason': 'repartitioned'})
+                changes['retired'] += 1
+
+    # ---------- 自动命名：人工改名保留；自动名全局不撞名 ----------
+    all_cs = new_like + new_neg
     auto_used = set()
     for c in all_cs:
         if c.get('userNamed') and c.get('name'):
@@ -1141,7 +1171,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
         used_names.add(nm)
         auto_used.add(nm)
 
-    # ---------- 8) 描述与气质关键词（用私有概念/画像字段，随后清理） ----------
+    # ---------- 描述与气质关键词 ----------
     for c in all_cs:
         kws: List[str] = []
         c['description'] = describe_cluster(c.get('members') or [], c['kind'], c['name'], keywords=kws)
@@ -1156,7 +1186,6 @@ def train_taste_map(samples: List[Dict[str, Any]],
             m.pop('_c', None)
             m.pop('_prof', None)
 
-    # 个体池也保存完整锚点（title/artist/rating/v），参与打分与星图散点
     def clean_loose(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out, seen = [], set()
         for m in items:
@@ -1172,7 +1201,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
     loose_likes = clean_loose(loose_likes)
     loose_dis = clean_loose(loose_dis)
 
-    # ---------- 9) 阈值校准（留一，排除查询自身） ----------
+    # ---------- 阈值校准（留一，排除查询自身） ----------
     likes_all = [m for c in new_like for m in (c.get('members') or [])] + loose_likes
     dis_all = [m for c in new_neg for m in (c.get('members') or [])] + loose_dis
     thresholds, self_check = _calibrate(
@@ -1180,8 +1209,12 @@ def train_taste_map(samples: List[Dict[str, Any]],
     if not dislikes:
         self_check.setdefault('dislikeRecall', 0.0)
     feat_dim = len((likes_all[0].get('v') if likes_all else []) or (dis_all[0].get('v') if dis_all else []) or [])
+    native_mode = bool(stats is not None and feat_dim in (pref_models.NATIVE_DIM, pref_models.TASTE_FUSED_DIM))
     self_check['featureDim'] = int(feat_dim)
-    self_check['nativeMode'] = bool(stats is not None and feat_dim == pref_models.NATIVE_DIM)
+    self_check['nativeMode'] = bool(native_mode)
+    self_check['multimodalMode'] = bool(fused_mode)
+    self_check['engines'] = ['musicnn', 'yamnet'] if fused_mode else ['musicnn']
+    link_t = CLUSTER_AVG_LINK_T
 
     weights = {
         'algo': TASTE_ALGO, 'modelArch': TASTE_ARCH,
@@ -1189,14 +1222,19 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'looseLikes': loose_likes, 'looseDislikes': loose_dis,
         'retiredClusters': retired_history[-40:],
         'thresholds': thresholds, 'knnK': KNN_K,
-        'native': stats if self_check['nativeMode'] else None,
-        'nativeMode': bool(self_check['nativeMode']),
-        'clusterThresholds': {'likeLink': like_link_t, 'likeCohesion': like_coh_t,
-                              'negLink': neg_link_t, 'negCohesion': neg_coh_t},
+        'native': stats if native_mode else None,
+        'nativeMode': bool(native_mode),
+        'multimodalMode': bool(fused_mode),
+        'featureVersion': pref_models.TASTE_FEATURE_VERSION if fused_mode else pref_models.FEATURE_VERSION,
+        'engines': ['musicnn', 'yamnet'] if fused_mode else ['musicnn'],
+        'clusterThresholds': {'likeLink': link_t, 'likeCohesion': link_t,
+                              'negLink': link_t, 'negCohesion': link_t},
         'overrides': overrides, 'nextId': next_id,
         'trainedV': vtag,
-        'n_in': pref_models.NATIVE_DIM if self_check['nativeMode'] else pref_models.MAIN_IN_DIM, 'n_hidden': 8,
-        'acoustic_dim': pref_models.AC_DIM, 'concept_dim': pref_models.NATIVE_TAG_DIM,
+        'n_in': (pref_models.TASTE_FUSED_DIM if fused_mode else
+                 (pref_models.NATIVE_DIM if native_mode else pref_models.MAIN_IN_DIM)), 'n_hidden': 8,
+        'acoustic_dim': pref_models.AC_DIM,
+        'concept_dim': pref_models.YAMNET_TASTE_CONCEPT_DIM if fused_mode else pref_models.NATIVE_TAG_DIM,
     }
     meta_extra = {
         'algo': TASTE_ALGO, 'modelArch': TASTE_ARCH,
@@ -1210,7 +1248,7 @@ def train_taste_map(samples: List[Dict[str, Any]],
             'autoName': c.get('autoName') or '', 'userNamed': bool(c.get('userNamed')),
             'status': 'formal', 'count': len(c.get('members') or []),
             'cohesion': c.get('cohesion'), 'description': c.get('description') or '',
-            'keywords': list(c.get('keywords') or []),
+            'keywords': list(c.get('keywords') or []), 'lastAction': c.get('lastAction') or 'new',
         } for c in (new_like + new_neg)],
         'selfCheck': self_check,
         'changeSummary': changes,
@@ -1218,12 +1256,15 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'clusterThresholds': weights.get('clusterThresholds'),
         'embedding_dim': pref_models.EMB_DIM, 'embedding_dim_max': pref_models.EMB_DIM,
         'model_in_dim': weights.get('n_in'),
-        'acoustic_dim': pref_models.AC_DIM, 'concept_dim': pref_models.NATIVE_TAG_DIM,
+        'acoustic_dim': pref_models.AC_DIM,
+        'concept_dim': weights.get('concept_dim'),
         'featureDim': self_check.get('featureDim'),
         'nativeMode': bool(self_check.get('nativeMode')),
+        'multimodalMode': bool(fused_mode),
+        'engines': ['musicnn', 'yamnet'] if fused_mode else ['musicnn'],
         'hidden_dim': 8,
         'semantic_version': 'musicnn-dual-tflite-1',
-        'rep_feature_version': pref_models.FEATURE_VERSION,
+        'rep_feature_version': pref_models.TASTE_FEATURE_VERSION if fused_mode else pref_models.FEATURE_VERSION,
     }
     return weights, meta_extra
 

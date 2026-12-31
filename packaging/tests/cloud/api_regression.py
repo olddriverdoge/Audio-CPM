@@ -1006,11 +1006,13 @@ class ApiRegression:
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(mm.get("modelArch") == "v10-musicnn-native-atlas" and mm.get("algo") == "taste_map_v5",
-                         f"active main model should be v10 native musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
-            self.require(bool(mm.get("nativeMode")) and int(mm.get("featureDim") or 0) == 919,
-                         f"active main model should use 919-dim native MusicNN features: "
-                         f"{mm.get('nativeMode')}/{mm.get('featureDim')}")
+            self.require(mm.get("modelArch") == "v11-musicnn-yamnet-native-atlas" and mm.get("algo") == "taste_map_v6",
+                         f"active main model should be v11 multimodal taste_map_v6: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(bool(mm.get("nativeMode")) and bool(mm.get("multimodalMode")) and
+                         int(mm.get("featureDim") or 0) == 1966 and
+                         (mm.get("engines") or []) == ["musicnn", "yamnet"],
+                         f"active main model should fuse MusicNN+YAMNet 1966-dim features: "
+                         f"{mm.get('nativeMode')}/{mm.get('multimodalMode')}/{mm.get('featureDim')}/{mm.get('engines')}")
             self.require(int(mm.get("clusterCount") or 0) >= 1 and
                          int(mm.get("negClusterCount") or 0) >= 1,
                          f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
@@ -2289,6 +2291,116 @@ class ApiRegression:
         self.check("taste model v10 native MusicNN feature space and explicit uncertainty", taste_v10_native_feature_space_and_uncertainty)
 
 
+        def taste_v11_multimodal_fused_and_recluster():
+            """0.16.0 回归：MusicNN+YAMNet 融合 1966 维、从零重聚拆分多风格、旧大簇重训不粘附。"""
+            import random as _random
+            import sys as _sys
+            from pathlib import Path as _P
+            repo = _P(__file__).resolve().parents[3]
+            if str(repo) not in _sys.path:
+                _sys.path.insert(0, str(repo))
+            from backend import pref_models as pm
+            from backend import semantic as semlib
+            from backend import taste_model as tm
+
+            rng = _random.Random(202616)
+            mn_idx = {c["key"]: i for i, c in enumerate(semlib._concept_defs())}
+            yn_keys = list(pm.YAMNET_TASTE_CONCEPT_KEYS)
+            styles = {
+                "A": (["piano", "strings", "classical_style", "ensemble"],
+                      ["orchestra", "strings", "piano", "classical"], 0),
+                "B": (["guitar", "drums", "rock_metal", "male_vocal"],
+                      ["guitar", "drums", "rock_metal", "bass_guitar"], 140),
+                "C": (["synth", "electronic_style", "energetic", "drums"],
+                      ["synth", "electronic", "percussive", "drums"], 280),
+            }
+
+            def mk(style):
+                mn_peaks, yn_peaks, base = styles[style]
+                scores = [0.06 + rng.uniform(-0.01, 0.01) for _ in range(100)]
+                for pk in mn_peaks:
+                    for k, idx in mn_idx.items():
+                        if pk in k:
+                            scores[idx] = min(0.95, 0.72 + rng.uniform(-0.04, 0.04))
+                emb = [0.12 + rng.uniform(0.0, 0.02) for _ in range(pm.EMB_DIM)]
+                for j in range(base, base + 80):
+                    emb[j] += 0.85 + rng.uniform(-0.05, 0.05)
+                sem = {"scores": scores, "emb": emb, "concepts": semlib._scores_to_concepts(scores)}
+                ycp = {k: 0.08 + rng.uniform(-0.015, 0.015) for k in yn_keys}
+                for pk in yn_peaks:
+                    ycp[pk] = min(0.95, 0.78 + rng.uniform(-0.04, 0.04))
+                yemb = [0.08 + rng.uniform(0.0, 0.015) for _ in range(pm.YAMNET_EMB_DIM)]
+                for j in range(base, base + 100):
+                    yemb[j] += 0.85 + rng.uniform(-0.05, 0.05)
+                sy = {"scores": [0.02] * pm.YAMNET_TAG_DIM, "emb": yemb, "concepts": ycp}
+                prof = {"energy": 0.5, "brightness": 0.4, "dynamics": 0.45, "rhythm": 0.1, "harmonicity": 0.5}
+                return sem, sy, prof
+
+            samples = []
+            # 不均衡双喜欢风格：A 20 首 + B 5 首；另外 dislikes 4 首
+            for st, kind, n in (("A", "like", 20), ("B", "like", 5), ("C", "dislike", 4)):
+                for i in range(n):
+                    sem, sy, prof = mk(st)
+                    samples.append({
+                        "fingerprint": "%s%d" % (st, i), "kind": kind,
+                        "rating": 4 if kind == "like" else 0, "title": "%s%d" % (st, i),
+                        "artist": "Algo", "semantic": sem, "semantic_y": sy,
+                        "profile": prof, "vec": [0.1] * 66,
+                    })
+            bg = []
+            for i in range(8):
+                sem, sy, prof = mk("A" if i < 4 else "B")
+                bg.append({"fingerprint": "BG%d" % i, "semantic": sem, "semantic_y": sy,
+                           "profile": prof, "vec": [0.1] * 66})
+
+            w6, m6 = tm.train_taste_map(samples, None, "v11-test", background=bg, require_fused=True)
+            self.require(m6["multimodalMode"] is True and m6["featureDim"] == pm.TASTE_FUSED_DIM == 1966 and
+                         m6["selfCheck"].get("engines") == ["musicnn", "yamnet"],
+                         f"v11 must use fused 1966-dim features: {m6.get('featureDim')} {m6.get('engines')}")
+            self.require(m6["clusterCount"] >= 2 and m6["negClusterCount"] == 1,
+                         f"imbalanced two-like-style library must still split minority style: "
+                         f"like={m6['clusterCount']} neg={m6['negClusterCount']} loose={m6['looseLikeCount']}/{m6['looseDislikeCount']}")
+            anchors = [m for c in w6["clusters"] + w6["negClusters"] for m in c.get("members") or []]
+            self.require(anchors and all(len(m.get("v") or []) == pm.TASTE_FUSED_DIM for m in anchors),
+                         "all fused anchors must be full 1966-dim vectors")
+
+            def qvec(style):
+                sem, sy, prof = mk(style)
+                return pm.build_taste_vector(sem, sy, prof, [0.1] * 66, w6["native"])
+            for st, want in (("A", "liked"), ("B", "liked"), ("C", "disliked")):
+                out = tm.score_taste(w6, qvec(st))
+                self.require(out["vote"] == want, f"fused style {st} should be {want}, got {out}")
+
+            # 旧单一大簇 + 人工改名：重训必须从零重聚，不能继续沿用旧簇成员；改名落到最大重叠子簇
+            all_like_fps = [s["fingerprint"] for s in samples if s["kind"] == "like"]
+            old_mega = {
+                "algo": "taste_map_v5",
+                "clusters": [{"id": "c9", "kind": "like", "name": "我的旧管弦夜", "userNamed": True,
+                              "members": [{"fp": fp} for fp in all_like_fps]}],
+                "negClusters": [],
+            }
+            w7, m7 = tm.train_taste_map(samples, old_mega, "v11-mig", background=bg, require_fused=True)
+            self.require(m7["clusterCount"] >= 2 and m7["looseLikeCount"] < 25,
+                         f"old merged mega cluster should re-partition from scratch: clusters={m7['clusterCount']} loose={m7['looseLikeCount']}")
+            named = [c for c in w7["clusters"] if c.get("userNamed")]
+            self.require(len(named) == 1 and named[0].get("name") == "我的旧管弦夜",
+                         f"old user rename should follow the largest-overlap new cluster: {[c.get('name') for c in w7['clusters']]}")
+            self.require(not any((c.get("lastAction") == "kept" and len(c.get("members") or []) == len(all_like_fps))
+                                 for c in w7["clusters"]), "old mega cluster must not be carried as a single kept cluster")
+
+            # 强制双引擎：缺少 YAMNet 画像必须拒绝，不能静默降级为单引擎
+            bad = [dict(samples[0], semantic_y=None)]
+            try:
+                tm.train_taste_map(bad, None, "v11-bad", require_fused=True)
+                self.require(False, "require_fused must reject samples missing YAMNet")
+            except ValueError:
+                pass
+            return ("1966-dim MusicNN+YAMNet fused training splits imbalanced two-style likes, "
+                    "legacy mega cluster re-partitions with rename migration, missing YAMNet rejected")
+
+        self.check("taste model v11 multimodal fused features + fresh re-clustering", taste_v11_multimodal_fused_and_recluster)
+
+
         def auto_train_follows_same_gate():
             for ref, rating in ((fx["pref_like_a"], 4), (fx["pref_like_b"], 3)):
                 d = self.jpost("/api/preference/feedback", {
@@ -2599,6 +2711,56 @@ class ApiRegression:
             return f"unique main + folder bind/exclude/incremental sync + auto-publish + vote invariants({mcount} models) + pause/resume"
 
         self.check("multi-model lifecycle: unique main, folder sync, vote invariants", multi_model_lifecycle_and_vote)
+
+        def main_delete_and_true_retrain():
+            lst = self.jget("/api/preference/models")
+            main = [m for m in lst.get("models") or [] if (m.get("kind") or "main") != "sub"][0]
+            mid = int(main["id"])
+            old_ver = str(main.get("version") or "")
+            self.require(main.get("hasWeights") is True and main.get("multimodal") is True and
+                         str(main.get("status") or "") == "published",
+                         f"main model should be published multimodal before reset: {main.get('status')}/"
+                         f"{main.get('multimodal')}")
+            rn = self.jpost("/api/preference/models/%d/rename" % mid, {"name": "旧品味名"})
+            self.require(rn.get("ok") is True and rn["model"]["name"] == "旧品味名", f"rename main failed: {rn}")
+            # 主模型不允许再暂停打分（暂停入口已换成删除并重新训练）
+            pf = self.post("/api/preference/models/%d/publish" % mid, {"published": False})
+            self.require(pf.status_code == 400 and "删除并重新训练" in pf.text,
+                         f"main model pause should be rejected with reset guidance: {pf.status_code} {pf.text[:120]}")
+            r = self.client.delete("/api/preference/models/%d?retrain=1" % mid)
+            self.require(r.status_code == 200, f"main delete+retrain HTTP failed: {r.status_code} {r.text[:200]}")
+            d = r.json()
+            self.require(d.get("ok") is True and d.get("reset") is True and d.get("started") is True,
+                         f"main delete+retrain should reset and start training: {d}")
+            deadline = time.time() + 120
+            t = {}
+            while time.time() < deadline:
+                t = self.jget("/api/preference/train/state").get("training") or {}
+                if not t.get("running"):
+                    break
+                time.sleep(0.2)
+            self.require(t.get("phase") == "done" and int(t.get("modelId") or 0) == mid,
+                         f"main true retrain should finish on same main id: {t}")
+            after = [m for m in self.jget("/api/preference/models")["models"] if int(m["id"]) == mid][0]
+            self.require(after.get("name") == "品味模型" and after.get("hasWeights") is True and
+                         str(after.get("status") or "") == "published" and
+                         str(after.get("version") or "") != old_ver and after.get("multimodal") is True and
+                         int((after.get("selfCheck") or {}).get("featureDim") or 0) == 1966,
+                         f"reset+retrain should clear old name/weights and rebuild multimodal model: {after}")
+            # 旧缓存最后必须按新主模型版本刷新，不能保留已删除旧模型的票
+            cc = self.jget("/api/preference/analysis_cache", params={"dir": fx["ui_pref_dir"], "includeSubdirs": "1"})
+            if cc.get("hit") is True:
+                st = cc.get("state") or {}
+                rows = (st.get("liked") or []) + (st.get("disliked") or []) + (st.get("uncertain") or [])
+                stale = []
+                for row in rows:
+                    for v in row.get("voteDetail") or []:
+                        if v.get("kind") == "main" and str(v.get("ver") or "") != str(after.get("version") or ""):
+                            stale.append((v.get("name"), v.get("ver")))
+                self.require(not stale, f"cached main votes kept old version after true retrain: {stale[:3]}")
+            return f"main DELETE?retrain=1 cleared name/weights ({old_ver} -> {after.get('version')}), rebuilt 1966-dim multimodal model"
+
+        self.check("main taste model delete + true retrain resets old model and refreshes cached votes", main_delete_and_true_retrain)
 
         def style_consistency_and_dual_engine():
             """0.15.0：风格模型训练前参考集一致性校验（离群/混杂拦截+一键剔除重训）+ 双引擎（MusicNN+YAMNet）交叉校验。"""

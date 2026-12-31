@@ -744,7 +744,7 @@ const PrefUI = (() => {
             (folders.length > 4 ? '<span class="pref-f-tag">+' + (folders.length - 4) + '</span>' : '') + '</div>')
         : '';
       const voteLine = isPub && m.hasWeights
-        ? '<div class="pref-model-vote on">● 正在参与打分：' + (isMain ? '判定整体 👍 / 👎' : ('只投 👍 风格推荐或弃权，不投 👎' + (m.dualEngine ? ' · 两种听感引擎交叉核对' : ''))) + '</div>'
+        ? '<div class="pref-model-vote on">● 正在参与打分：' + (isMain ? ((m.multimodal || (m.engines || []).length >= 2) ? '两种听感引擎融合判断整体 👍 / 👎' : '判定整体 👍 / 👎') : ('只投 👍 风格推荐或弃权，不投 👎' + (m.dualEngine ? ' · 两种听感引擎交叉核对' : ''))) + '</div>'
         : (m.hasWeights
           ? '<div class="pref-model-vote draft">○ 已暂停打分：点「恢复打分」重新加入投票</div>'
           : '<div class="pref-model-vote off">○ 尚未训练：训练完成后会自动开启打分</div>');
@@ -753,7 +753,7 @@ const PrefUI = (() => {
         (title ? ' title="' + esc(title) + '"' : '') + (busy ? ' disabled' : '') + '>' + label + '</button>';
       const trainBtn = act('train', m.hasWeights ? '重新训练' : '开始训练', (!isPub || !m.hasWeights) ? 'primary' : '',
         isMain ? '全选全部打星喜欢 + 共享差评重新训练' : '自动同步绑定文件夹新曲后重新训练');
-      const pubBtn = act('publish', isPub && m.hasWeights ? '暂停打分' : (m.hasWeights ? '恢复打分' : '训练并打分'), '', '切换该模型是否参与打分投票');
+      const pubBtn = isMain ? '' : act('publish', isPub && m.hasWeights ? '暂停打分' : (m.hasWeights ? '恢复打分' : '训练并打分'), '', '切换该模型是否参与打分投票');
       const strictRow = (!isMain && m.isV5 && m.hasWeights)
         ? ('<div class="pref-strict-row"><span class="pref-strict-label">风格松紧</span>' +
             [['loose', '宽松'], ['standard', '标准'], ['strict', '严格']].map(([k, lab]) =>
@@ -766,7 +766,16 @@ const PrefUI = (() => {
       const upgradeNote = m.needsUpgrade
         ? '<div class="pref-upgrade-note">旧版模型 · 后台自动升级中（或点「重新训练」立即升级为风格图鉴）</div>'
         : '';
-      const actions = [trainBtn, pubBtn, act('tracks', isMain ? '查看曲目' : '选曲/歌单', isMain ? '' : 'primary')];
+      let resetBtn = '';
+      if (isMain) {
+        const confirmingMain = pendingDelConfirm.id === Number(m.id) && pendingDelConfirm.until > Date.now();
+        resetBtn = act('del', confirmingMain ? '确认删除并重训?' : '删除并重新训练',
+          confirmingMain ? 'danger-ghost pref-danger-solid' : 'danger-ghost',
+          '清空旧品味模型的权重、旧簇骨架与改名，从全部打星记录从零重新训练（不会删除你的打星、不喜欢和曲库文件；需连点两次确认）');
+      }
+      const actions = isMain
+        ? [trainBtn, resetBtn, act('tracks', '查看曲目', '')]
+        : [trainBtn, pubBtn, act('tracks', '选曲/歌单', 'primary')];
       const cons = (m.consistency && !m.consistency.ok)
         ? m.consistency
         : ((tr.errorCode === 'REF_INCONSISTENT' && Number(tr.modelId || 0) === Number(m.id) && tr.consistency) ? tr.consistency : null);
@@ -1789,6 +1798,10 @@ const PrefUI = (() => {
 
   async function publishModel(id, forceWant) {
     const m = findModelById(id);
+    if (m && m.kind !== 'sub') {
+      Utils.toast('品味模型不再支持暂停打分；如需清空旧模型从头训练，请点「删除并重新训练」', 'warn');
+      return;
+    }
     const want = typeof forceWant === 'boolean' ? forceWant : !(m && m.status === 'published');
     if (want && m && !m.hasWeights) {
       Utils.toast('「' + modelDisplayName(m) + '」尚未训练：先开始训练，完成后自动参与打分');
@@ -1854,16 +1867,24 @@ const PrefUI = (() => {
     setTimeout(() => { try { input.focus(); input.select(); } catch (_) {} }, 30);
   }
 
-  async function deleteModel(id) {
+  async function deleteModel(id, retrain) {
     const m = findModelById(id);
-    if (!m || m.kind !== 'sub') { Utils.toast('品味模型全局唯一，不能删除（可点「重新训练」更新）', 'warn'); return; }
+    if (!m) return;
+    const isMain = m.kind !== 'sub';
     try {
-      const r = await Api.prefModelDelete(id);
+      const r = await Api.prefModelDelete(id, !!(isMain && retrain));
       if (!r || !r.ok) throw new Error((r && r.error) || '删除失败');
-      Utils.toast('已删除风格模型「' + modelDisplayName(m) + '」');
-      await refreshModels();
-      try { if (bprefActive) bprefLoad(); } catch (_) {}
+      if (isMain) {
+        Utils.toast('已清空旧品味模型，正在从全部打星记录从零重新训练');
+        try { stopTrainingPoll(); } catch (_) {}
+        startModelPoll();
+      } else {
+        Utils.toast('已删除风格模型「' + modelDisplayName(m) + '」');
+        await refreshModels();
+        try { if (bprefActive) bprefLoad(); } catch (_) {}
+      }
     } catch (e) {
+      if (isDepMissing(e)) { openDepsMissing(e); return; }
       Utils.toast('删除失败: ' + (e.message || e), 'err');
     }
   }
@@ -1904,7 +1925,8 @@ const PrefUI = (() => {
         const now = Date.now();
         if (pendingDelConfirm.id === id && pendingDelConfirm.until > now) {
           pendingDelConfirm = {id: 0, until: 0};
-          deleteModel(id);
+          const mDel = findModelById(id);
+          deleteModel(id, !!(mDel && mDel.kind !== 'sub'));
           return;
         }
         pendingDelConfirm = {id: id, until: now + 3000};

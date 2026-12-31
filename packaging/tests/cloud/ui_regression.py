@@ -4130,14 +4130,19 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                   const cards = Array.from(document.querySelectorAll('.pref-model-item'));
                   const mains = cards.filter(c => c.dataset.modelKind === 'main');
                   const first = cards[0];
+                  const delBtn = mains[0] && mains[0].querySelector('[data-model-act="del"]');
                   return {total: cards.length, mainCount: mains.length,
                           firstIsMain: !!(first && first.dataset.modelKind === 'main'),
                           mainTxt: mains[0] ? mains[0].textContent : '',
-                          mainHasDel: !!(mains[0] && mains[0].querySelector('[data-model-act="del"]')),
+                          mainHasDel: !!delBtn,
+                          mainDelText: delBtn ? delBtn.textContent.trim() : '',
+                          mainHasPublish: !!(mains[0] && mains[0].querySelector('[data-model-act="publish"]')),
                           mainTracksBtn: mains[0] && mains[0].querySelector('[data-model-act="tracks"]') ? mains[0].querySelector('[data-model-act="tracks"]').textContent : ''};
                 }""")
                 self.require(m_init["mainCount"] == 1 and m_init["firstIsMain"], f"exactly one main model and must be first card: {m_init}")
-                self.require("品味模型 · 唯一" in m_init["mainTxt"] and not m_init["mainHasDel"], f"main card must show 品味模型·唯一 and no delete button: {m_init}")
+                self.require("品味模型 · 唯一" in m_init["mainTxt"] and m_init["mainHasDel"] and
+                             "删除并重新训练" in m_init["mainDelText"] and not m_init["mainHasPublish"],
+                             f"main card must show 品味模型·唯一 + 删除并重新训练 and no pause button: {m_init}")
                 self.require("查看曲目" in m_init["mainTracksBtn"], f"main card tracks button must be 查看曲目: {m_init}")
 
                 page.locator('#pref-models-kind-filter [data-mf-kind="sub"]').click()
@@ -4150,7 +4155,7 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                              "main filter must show only the single main card")
                 page.locator('#pref-models-kind-filter [data-mf-kind="all"]').click()
                 page.wait_for_timeout(150)
-                self.check("unique main model pinned first with 品味模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, no delete, filters OK")
+                self.check("unique main model pinned first with 品味模型·唯一 badge and kind filters work via real clicks", lambda: "main=1, delete+retrain instead of pause, filters OK")
 
                 # 1b. v7 品味模型：待训练提醒条 + 立即训练按钮 + 「我的风格」图鉴（统一列表 / 星图 / 只改名）
                 pend_info = page.evaluate("""() => {
@@ -5379,6 +5384,69 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                 shutil.rmtree(work, ignore_errors=True)
 
         self.check("preference: running job visible in task center + inline progress bar", task_center_running_job_ui)
+
+        def main_model_delete_retrain_ui():
+            def wait_idle():
+                page.wait_for_function("""async () => {
+                  try { const r = await fetch('/api/preference/train/state'); const d = await r.json(); return !((d.training || {}).running); }
+                  catch (e) { return false; }
+                }""", timeout=120000)
+                page.wait_for_timeout(350)
+
+            def models_now():
+                r = page.request.get(self.base + "/api/preference/models", timeout=20000)
+                return r.json().get("models") or []
+
+            page.evaluate("App.openModule('pref')")
+            wait_idle()
+            page.wait_for_function("""() => {
+              const b = document.querySelector('.pref-model-item[data-model-kind="main"] [data-model-act="del"]');
+              return !!(b && b.textContent.trim() === '删除并重新训练' && !b.disabled);
+            }""", timeout=10000)
+            before = next(m for m in models_now() if (m.get("kind") or "main") != "sub")
+            info0 = page.evaluate("""() => {
+              const c = document.querySelector('.pref-model-item[data-model-kind="main"]');
+              const v = c.querySelector('.pref-model-vote');
+              return {vote: v ? v.textContent : '', publish: !!c.querySelector('[data-model-act="publish"]')};
+            }""")
+            self.require("融合" in info0["vote"] and not info0["publish"],
+                         f"main card should show fused dual-engine line and no pause button: {info0}")
+            first = page.locator('.pref-model-item[data-model-kind="main"] [data-model-act="del"]').first
+            first.scroll_into_view_if_needed()
+            first.click()
+            page.wait_for_function("""() => {
+              const b = document.querySelector('.pref-model-item[data-model-kind="main"] [data-model-act="del"]');
+              return !!(b && b.textContent.trim() === '确认删除并重训?');
+            }""", timeout=4000)
+            with page.expect_response(lambda r: "/api/preference/models/" in r.url and r.request.method == "DELETE" and "retrain=1" in r.url, timeout=10000) as del_resp:
+                page.locator('.pref-model-item[data-model-kind="main"] [data-model-act="del"]').first.click()
+            self.require(del_resp.value.status == 200, f"main delete+retrain HTTP {del_resp.value.status}: {del_resp.value.text()[:160]}")
+            deadline = time.time() + 150
+            after = None
+            while time.time() < deadline:
+                try:
+                    ms = models_now()
+                    cur = next(m for m in ms if (m.get("kind") or "main") != "sub")
+                    if (cur.get("hasWeights") is True and str(cur.get("status") or "") == "published" and
+                            str(cur.get("version") or "") and str(cur.get("version") or "") != str(before.get("version") or "") and
+                            cur.get("name") == "品味模型" and cur.get("multimodal") is True):
+                        st = page.request.get(self.base + "/api/preference/train/state", timeout=20000).json()
+                        if not (st.get("training") or {}).get("running"):
+                            after = cur
+                            break
+                except Exception:
+                    pass
+                time.sleep(0.35)
+            self.require(after is not None, "main delete+retrain UI did not finish into a fresh multimodal model")
+            page.wait_for_function("""() => {
+              const c = document.querySelector('.pref-model-item[data-model-kind="main"]');
+              const b = c && c.querySelector('[data-model-act="del"]');
+              const v = c && c.querySelector('.pref-model-vote');
+              return !!(b && b.textContent.trim() === '删除并重新训练' && v && v.textContent.indexOf('融合') >= 0);
+            }""", timeout=12000)
+            return (f"UI double-confirm delete+retrain: {before.get('version')} -> {after.get('version')}, "
+                    "old name cleared, fused voting card restored")
+        self.check("preference: main model delete + retrain via double-confirm UI", main_model_delete_retrain_ui)
 
 
     def test_space_ui(self):

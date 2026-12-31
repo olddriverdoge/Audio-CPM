@@ -130,7 +130,7 @@ const Api = (() => {
     prefModelTrain: id => jpost('/api/preference/models/' + enc(id) + '/train', {}),
     prefModelDropOutliers: (id, paths) => jpost('/api/preference/models/' + enc(id) + '/exclude-outliers', {paths: paths || []}),
     prefModelPublish: (id, published) => jpost('/api/preference/models/' + enc(id) + '/publish', {published: !!published}),
-    prefModelDelete: id => jfetch('/api/preference/models/' + enc(id), {method: 'DELETE'}),
+    prefModelDelete: (id, retrain) => jfetch('/api/preference/models/' + enc(id) + (retrain ? '?retrain=1' : ''), {method: 'DELETE'}),
     prefRollback: () => jpost('/api/preference/rollback', {}),
     prefAnalyze: (dir, includeSubdirs) => jpost('/api/preference/analyze', {dir, includeSubdirs: includeSubdirs !== false}),
     prefAnalysisState: (job, dir) => jfetch('/api/preference/analysis_state?job=' + enc(job || '') +

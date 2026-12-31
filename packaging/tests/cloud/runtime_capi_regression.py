@@ -450,7 +450,7 @@ def run_runtime_capi() -> dict:
                         os.environ[k] = v
 
     def style_model_requires_yamnet_dep_gate():
-        """0.15.0：训练/更新风格模型必须携带 yamnet 精细听感引擎；缺失时返回结构化 DEPENDENCY_MISSING（主模型不受影响）。"""
+        """0.16.0：主品味模型与风格子模型训练都必须携带 yamnet 精细听感引擎（强制全部安装）；缺失返回结构化 DEPENDENCY_MISSING。"""
         import shutil
         from backend import deps as deps_mod, ffbin
         from backend.preference import preference
@@ -465,13 +465,15 @@ def run_runtime_capi() -> dict:
             os.environ['AC2_DEPS_DIR'] = td
             try:
                 deps_mod._STATUS_CACHE.clear()
-                g_main = preference._require_model_deps("品味模型训练", require_yamnet=False)
-                assert not g_main, f"main training must not require yamnet: {g_main}"
+                g_main = preference._require_model_deps("品味模型训练", require_yamnet=True)
+                assert g_main.get('code') == 'DEPENDENCY_MISSING' and 'yamnet' in (g_main.get('missingDeps') or []), g_main
+                assert 'musicnn' not in (g_main.get('missingDeps') or []), g_main
+                assert (g_main.get('depsAction') or {}).get('highlightIds') == ['yamnet'], g_main
                 g_sub = preference._require_model_deps("风格模型训练", require_yamnet=True)
                 assert g_sub.get('code') == 'DEPENDENCY_MISSING' and 'yamnet' in (g_sub.get('missingDeps') or []), g_sub
                 assert 'musicnn' not in (g_sub.get('missingDeps') or []), g_sub
                 assert (g_sub.get('depsAction') or {}).get('highlightIds') == ['yamnet'], g_sub
-                return 'sub style training -> DEPENDENCY_MISSING yamnet; main training unaffected'
+                return 'main taste + sub style training -> DEPENDENCY_MISSING yamnet (forced dual-engine install)'
             finally:
                 if old is None:
                     os.environ.pop('AC2_DEPS_DIR', None)
@@ -480,7 +482,7 @@ def run_runtime_capi() -> dict:
                 deps_mod._STATUS_CACHE.clear()
 
     check("capi ctypes keeps working when dynamic output tensor bytes change on invoke", capi_dynamic_outputs)
-    check("style model training requires yamnet dependency with structured guide", style_model_requires_yamnet_dep_gate)
+    check("main taste + sub style training require yamnet dependency with structured guide", style_model_requires_yamnet_dep_gate)
     check("android MusicNN C-API engine assembles and passes semantic self_test (fake contract lib)", capi_android_semantic_chain)
     check("android YAMNet C-API engine 521+1024 outputs and self_test (fake contract lib)", capi_android_yamnet_chain)
     check("deps verify_package self-heals stale runtimeReady=False flag without redownload", deps_runtime_flag_self_heal)
