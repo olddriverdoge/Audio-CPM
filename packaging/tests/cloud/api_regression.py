@@ -2600,6 +2600,136 @@ class ApiRegression:
 
         self.check("multi-model lifecycle: unique main, folder sync, vote invariants", multi_model_lifecycle_and_vote)
 
+        def style_consistency_and_dual_engine():
+            """0.15.0：风格模型训练前参考集一致性校验（离群/混杂拦截+一键剔除重训）+ 双引擎（MusicNN+YAMNet）交叉校验。"""
+            import random
+            base = Path(self.local_path(fx["pref_dir"])).parent
+            rate = 16000
+
+            def _write(path: Path, fn, sec: float = 2.0):
+                n = int(rate * sec)
+                frames = bytearray()
+                for k in range(n):
+                    val = int(max(-1.0, min(1.0, fn(k / rate))) * 14000)
+                    frames += struct.pack("<h", val)
+                with wave.open(str(path), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+                    w.writeframes(bytes(frames))
+
+            def _chord(root, phase):
+                def fn(t):
+                    v = 0.0
+                    for mult, amp in ((1, 0.5), (1.25, 0.35), (1.5, 0.3), (2, 0.22)):
+                        v += amp * math.sin(2 * math.pi * root * mult * t + phase * mult)
+                    return v * 0.35 * (0.55 + 0.2 * math.sin(2 * math.pi * 0.6 * t + phase))
+                return fn
+
+            def _noise(seed):
+                rnd = random.Random(seed)
+                def fn(t):
+                    return rnd.uniform(-1, 1) * 0.35 * (0.5 + 0.5 * math.sin(2 * math.pi * 3.0 * t))
+                return fn
+
+            def _wait_train(timeout=90.0):
+                deadline = time.time() + timeout
+                t = {}
+                while time.time() < deadline:
+                    t = self.jget("/api/preference/train/state").get("training") or {}
+                    if not t.get("running"):
+                        break
+                    time.sleep(0.15)
+                self.require(not t.get("running"), f"training did not stop in {timeout}s: {t}")
+                return t
+
+            # 依赖中心：0.15.0 起应内置可选依赖 yamnet（精细听感引擎）
+            ds = self.jget("/api/deps/status")
+            yst = (ds.get("byId") or {}).get("yamnet") or {}
+            self.require(yst.get("id") == "yamnet" and yst.get("installed") is True and
+                         yst.get("runtimeReady") is not False,
+                         f"deps status should expose ready yamnet package: {yst}")
+            self.require("yamnet" not in (ds.get("missingRequired") or []),
+                         "yamnet is optional and must never be listed as missingRequired")
+
+            # ---- 场景 A：6 首同风格 + 1 首明显异类噪声 → 离群清单拦截，一键剔除后可训练成双引擎模型 ----
+            work = base / "Consistency Style Folder"
+            if work.exists():
+                shutil.rmtree(work)
+            work.mkdir(parents=True)
+            for i in range(6):
+                _write(work / ("Coherent %02d.wav" % (i + 1)), _chord(196 + i * 3, i * 0.4))
+            outlier = work / "Outlier Noise.wav"
+            _write(outlier, _noise(7))
+            ref = "local:" + str(work)
+            c1 = self.jpost("/api/preference/models", {"name": "一致性离群测试模型", "kind": "sub",
+                                                       "tracks": [], "folders": [{"path": ref, "includeSubdirs": False}],
+                                                       "excludePaths": []})
+            self.require(c1.get("ok") is True and len(c1["model"]["trainTracks"]) == 7, f"create consistency model: {c1}")
+            mid1 = int(c1["model"]["id"])
+            tr1 = self.jpost("/api/preference/models/%d/train" % mid1, {})
+            self.require(tr1.get("ok") is True and (tr1.get("started") or tr1.get("alreadyRunning")), f"consistency train start: {tr1}")
+            t1 = _wait_train()
+            self.require(t1.get("phase") == "error" and t1.get("errorCode") == "REF_INCONSISTENT",
+                         f"inconsistent refs must block training with REF_INCONSISTENT: {t1}")
+            cons = t1.get("consistency") or {}
+            self.require(cons.get("ok") is False and cons.get("reason") == "outliers" and
+                         any("Outlier Noise" in str(x.get("title") or "") for x in (cons.get("outliers") or [])),
+                         f"outlier list should name the noise track: {cons}")
+            lst1 = self.jget("/api/preference/models")
+            m1 = next(m for m in lst1["models"] if int(m["id"]) == mid1)
+            self.require(m1.get("hasWeights") is False and (m1.get("consistency") or {}).get("reason") == "outliers",
+                         f"failed consistency must NOT create/overwrite weights, only persist report: hasWeights={m1.get('hasWeights')}")
+            drop = self.jpost("/api/preference/models/%d/exclude-outliers" % mid1,
+                              {"paths": [x.get("path") for x in cons.get("outliers") or []]})
+            self.require(drop.get("ok") is True and int(drop.get("removed") or 0) == 1 and
+                         int(drop.get("total") or 0) == 6,
+                         f"exclude-outliers should remove exactly the noise track: {drop}")
+            m1b = drop.get("model") or {}
+            self.require(len(m1b.get("trainTracks") or []) == 6 and m1b.get("consistency") is None,
+                         f"after exclusion train tracks=6 and old warning cleared: {len(m1b.get('trainTracks') or [])}, {m1b.get('consistency')}")
+            tr2 = self.jpost("/api/preference/models/%d/train" % mid1, {})
+            self.require(tr2.get("ok") is True, f"retrain after exclusion start: {tr2}")
+            t2 = _wait_train(120.0)
+            self.require(t2.get("phase") == "done" and int(t2.get("modelId") or 0) == mid1,
+                         f"clean coherent refs should train successfully: {t2}")
+            lst2 = self.jget("/api/preference/models")
+            m2 = next(m for m in lst2["models"] if int(m["id"]) == mid1)
+            self.require(m2.get("hasWeights") is True and m2.get("status") == "published" and
+                         m2.get("algo") == "sub_style_metric_v4" and m2.get("dualEngine") is True and
+                         "yamnet" in (m2.get("engines") or []) and int(m2.get("refCount") or 0) == 6,
+                         f"trained style model must be v4 dual-engine with 6 refs: algo={m2.get('algo')} dual={m2.get('dualEngine')} engines={m2.get('engines')} refs={m2.get('refCount')}")
+
+            # ---- 场景 B：参考集整体混杂（3 首和弦 + 3 首噪声）→ mixed 不给一键剔除名单，只给最弱线索，不形成模型 ----
+            work2 = base / "Consistency Mixed Folder"
+            if work2.exists():
+                shutil.rmtree(work2)
+            work2.mkdir(parents=True)
+            for i in range(3):
+                _write(work2 / ("Mix Chord %02d.wav" % (i + 1)), _chord(196 + i * 3, i * 0.4))
+                _write(work2 / ("Mix Noise %02d.wav" % (i + 1)), _noise(20 + i))
+            c2 = self.jpost("/api/preference/models", {"name": "一致性混杂测试模型", "kind": "sub",
+                                                       "tracks": [], "folders": [{"path": "local:" + str(work2), "includeSubdirs": False}],
+                                                       "excludePaths": []})
+            self.require(c2.get("ok") is True, f"create mixed model: {c2}")
+            mid2 = int(c2["model"]["id"])
+            tr3 = self.jpost("/api/preference/models/%d/train" % mid2, {})
+            self.require(tr3.get("ok") is True, f"mixed model train start: {tr3}")
+            t3 = _wait_train(120.0)
+            self.require(t3.get("phase") == "error" and t3.get("errorCode") == "REF_INCONSISTENT",
+                         f"mixed refs must be blocked: {t3}")
+            cons3 = t3.get("consistency") or {}
+            self.require(cons3.get("reason") == "mixed" and not (cons3.get("outliers") or []) and
+                         len(cons3.get("weakest") or []) >= 1,
+                         f"mixed set should give weakest hints only (no one-click outlier list): {cons3}")
+            self.client.delete("/api/preference/models/%d" % mid2)
+            self.client.delete("/api/preference/models/%d" % mid1)
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(work2, ignore_errors=True)
+            return ("outliers blocked + exclude-outliers(1) + dual v4 trained (refs=6); "
+                    "mixed blocked with weakest hints; yamnet optional dep ready")
+
+        self.check("style model consistency gate (outliers/mixed) + exclude-outliers + dual-engine training",
+                   style_consistency_and_dual_engine)
+
         def settings_and_errors():
             st = self.jpost("/api/preference/settings", {"auto_train": False, "auto_threshold": 6})
             self.require(st.get("ok") is True and st["auto"]["enabled"] is False, f"settings: {st}")

@@ -36,6 +36,7 @@ from .config import DATA_DIR, DEFAULT_ROOT, MEDIA_EXTS, PUBLIC_PREFIXES
 from .storage import local_uri, parse_ref
 from . import ffbin
 from . import semantic as semantic_lib
+from . import semantic_yamnet as yamnet_lib
 from . import deps as deps_lib
 from . import audiodecode
 from . import pref_models
@@ -132,6 +133,14 @@ CREATE TABLE IF NOT EXISTS semantic_profiles (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_semantic_profiles_ver ON semantic_profiles(model, version);
+CREATE TABLE IF NOT EXISTS yamnet_profiles (
+    fingerprint TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    packed BLOB NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_yamnet_profiles_ver ON yamnet_profiles(model, version);
 CREATE TABLE IF NOT EXISTS models (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     version TEXT NOT NULL,
@@ -1359,6 +1368,61 @@ def _unpack_semantic_profile(blob: Any, created_at: float = 0.0) -> Optional[Dic
         return None
 
 
+def _pack_yamnet_profile(profile: Dict[str, Any]) -> bytes:
+    """紧凑二进制 YAMNet 画像：float32 521 标签概率 + 1024 维嵌入 + JSON 元信息 + zlib。"""
+    import zlib
+    from . import semantic_yamnet as yamnet_meta_lib
+    n_tag = yamnet_meta_lib.TAG_COUNT
+    n_emb = yamnet_meta_lib.SEMANTIC_EMB_DIM
+    scores = [max(0.0, min(1.0, float(x or 0.0))) for x in (profile.get("scores") or [])][:n_tag]
+    scores += [0.0] * (n_tag - len(scores))
+    emb = [max(-4.0, min(4.0, float(x or 0.0))) for x in (profile.get("emb") or [])][:n_emb]
+    emb += [0.0] * (n_emb - len(emb))
+    arr = array.array("f", scores + emb)
+    meta = {
+        "model": yamnet_meta_lib.SEMANTIC_MODEL,
+        "version": yamnet_meta_lib.SEMANTIC_VERSION,
+        "frames": int(profile.get("frames") or 0),
+        "windows": int(profile.get("windows") or 0),
+        "sampleRate": int(profile.get("sampleRate") or yamnet_meta_lib.SAMPLE_RATE),
+        "mode": str(profile.get("mode") or ""),
+    }
+    mb = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = b"YNP1" + len(mb).to_bytes(4, "little") + mb + arr.tobytes()
+    return zlib.compress(raw, 6)
+
+
+def _unpack_yamnet_profile(blob: Any, created_at: float = 0.0) -> Optional[Dict[str, Any]]:
+    import zlib
+    from . import semantic_yamnet as yamnet_meta_lib
+    try:
+        raw = zlib.decompress(bytes(blob))
+        if raw[:4] != b"YNP1":
+            return None
+        ml = int.from_bytes(raw[4:8], "little")
+        meta = json.loads(raw[8:8 + ml].decode("utf-8"))
+        arr = array.array("f")
+        arr.frombytes(raw[8 + ml:])
+        n_tag = yamnet_meta_lib.TAG_COUNT
+        n_emb = yamnet_meta_lib.SEMANTIC_EMB_DIM
+        if len(arr) < n_tag + n_emb:
+            return None
+        scores = [round(float(x), 6) for x in arr[:n_tag]]
+        emb = [round(float(x), 6) for x in arr[n_tag:n_tag + n_emb]]
+        return {
+            "model": meta.get("model") or yamnet_meta_lib.SEMANTIC_MODEL,
+            "version": meta.get("version") or yamnet_meta_lib.SEMANTIC_VERSION,
+            "scores": scores, "max_scores": scores[:], "emb": emb,
+            "concepts": yamnet_meta_lib._scores_to_concepts(scores),
+            "frames": int(meta.get("frames") or 0),
+            "windows": int(meta.get("windows") or 0),
+            "sampleRate": int(meta.get("sampleRate") or yamnet_meta_lib.SAMPLE_RATE),
+            "mode": str(meta.get("mode") or ""), "createdAt": created_at,
+        }
+    except Exception:
+        return None
+
+
 def _pack_vec(v: List[float]) -> bytes:
     return array.array("f", v).tobytes()
 
@@ -1887,6 +1951,59 @@ class PreferenceStore:
             if own:
                 c.close()
 
+    # ---------- semantic (YAMNet 精细听感引擎) cache ----------
+    def _get_yamnet(self, conn: sqlite3.Connection, fp: str) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            "SELECT packed,created_at FROM yamnet_profiles WHERE fingerprint=? AND model=? AND version=?",
+            (fp, yamnet_lib.SEMANTIC_MODEL, yamnet_lib.SEMANTIC_VERSION),
+        ).fetchone()
+        if not row:
+            return None
+        prof = _unpack_yamnet_profile(row["packed"], float(row["created_at"] or 0.0))
+        if not prof:
+            return None
+        if len(prof.get("scores") or []) < yamnet_lib.TAG_COUNT:
+            return None
+        if len(prof.get("emb") or []) != yamnet_lib.SEMANTIC_EMB_DIM:
+            return None
+        return prof
+
+    def _save_yamnet(self, conn: sqlite3.Connection, fp: str, profile: Dict[str, Any]) -> None:
+        now = time.time()
+        blob = _pack_yamnet_profile(profile)
+        conn.execute(
+            "INSERT INTO yamnet_profiles(fingerprint,model,version,packed,created_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET model=excluded.model, "
+            "version=excluded.version, packed=excluded.packed, created_at=excluded.created_at",
+            (fp, yamnet_lib.SEMANTIC_MODEL, yamnet_lib.SEMANTIC_VERSION, blob, now),
+        )
+
+    def ensure_yamnet(self, path: str, conn: Optional[sqlite3.Connection] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        p = _norm_local_file(path)
+        if not p or not os.path.isfile(p):
+            return None, "文件不存在"
+        fp = stable_fingerprint(p)
+        own = conn is None
+        c = _conn() if own else conn
+        try:
+            got = self._get_yamnet(c, fp)
+            if got:
+                return got, None
+            if not yamnet_lib.available():
+                return None, "精细听感引擎未安装"
+            prof = yamnet_lib.analyze_file(p)
+            if not prof:
+                return None, "精细听感分析失败"
+            self._save_yamnet(c, fp, prof)
+            if own:
+                c.commit()
+            return prof, None
+        except Exception as e:
+            return None, str(e)[:160]
+        finally:
+            if own:
+                c.close()
+
     # ---------- models ----------
     def _unique_model_name(self, desired: str, exclude_id: int = 0) -> str:
         base = str(desired or "").strip() or "模型"
@@ -2337,6 +2454,54 @@ class PreferenceStore:
         return {"ok": True, "model": self._get_model_by_id(int(mid)),
                 "added": sync["added"], "removed": sync["removed"], "total": len(entries)}
 
+    def exclude_model_outliers(self, mid: Any, paths: Any) -> Dict[str, Any]:
+        """把一致性校验列出的离群曲目一键从该风格模型的选曲来源里剔除（加入 excluded 并重算训练集）。"""
+        model = self._get_model_by_id(int(mid))
+        if not model:
+            return {"ok": False, "error": "模型不存在"}
+        if model.get("kind") != "sub":
+            return {"ok": False, "error": "只有风格模型支持剔除离群曲目"}
+        raw_paths = paths if isinstance(paths, list) else []
+        wanted = self._normalize_manual_paths(raw_paths)
+        if not wanted:
+            return {"ok": False, "error": "没有可剔除的曲目"}
+        cfg = self.model_sources(mid)
+        excl = list(cfg.get("excluded") or [])
+        added = []
+        for np in wanted:
+            if np and np not in excl and _allowed_local_path(np):
+                excl.append(np)
+                added.append(np)
+        if not added:
+            return {"ok": True, "removed": 0, "removedPaths": [],
+                    "model": self._get_model_by_id(int(mid))}
+        cfg["excluded"] = excl
+        self._save_model_sources(mid, cfg)
+        sync = self._sync_submodel_sources(int(mid), persist=True)
+        # 同步清理模型 meta 里的一致性警告：已剔除的离群曲目从清单里去掉，清单空了就整段清掉
+        try:
+            with _conn() as c:
+                row = c.execute("SELECT meta FROM models WHERE id=?", (int(mid),)).fetchone()
+            meta = json.loads(row["meta"] or "{}") if row else {}
+            cons = meta.get("consistency") if isinstance(meta.get("consistency"), dict) else None
+            if cons and isinstance(cons.get("outliers"), list):
+                gone = set(added)
+                left = [o for o in cons["outliers"]
+                        if _norm_local_file((o or {}).get("path") or "") not in gone]
+                cons = dict(cons)
+                cons["outliers"] = left
+                if not left:
+                    meta.pop("consistency", None)
+                else:
+                    meta["consistency"] = cons
+                with _conn() as c:
+                    c.execute("UPDATE models SET meta=? WHERE id=?",
+                              (json.dumps(meta, ensure_ascii=False), int(mid)))
+        except Exception as e:
+            _log("exclude outliers meta cleanup failed: %s" % e)
+        return {"ok": True, "removed": len(added), "removedPaths": [local_uri(x) for x in added],
+                "total": len(sync["entries"]), "model": self._get_model_by_id(int(mid))}
+
     def sync_model_sources(self, mid: Any) -> Dict[str, Any]:
         model = self._get_model_by_id(int(mid))
         if not model:
@@ -2677,6 +2842,9 @@ class PreferenceStore:
             "posRecallLoO": meta.get("posRecallLoO"),
             "bgFalseRate": meta.get("bgFalseRate"),
             "algo": algo,
+            "dualEngine": bool(isinstance(weights.get("yamnet"), dict)),
+            "engines": list(weights.get("engines") or []),
+            "consistency": meta.get("consistency") if isinstance(meta.get("consistency"), dict) else None,
             "isTaste": bool(algo in ((taste_model.TASTE_ALGO,) + taste_model.LEGACY_TASTE_ALGOS)),
             "seedCount": int(meta.get("seedCount") or 0),
             "negClusterCount": int(meta.get("negClusterCount") or 0),
@@ -3069,7 +3237,8 @@ class PreferenceStore:
                 "album": r["album"] or "", "event_id": r["id"],
             } for r in rows]
 
-    def _build_train_samples(self, labels: List[Dict[str, Any]]
+    def _build_train_samples(self, labels: List[Dict[str, Any]],
+                             with_yamnet: bool = False
                              ) -> Tuple[List[Dict[str, Any]], int, int]:
         samples: List[Dict[str, Any]] = []
         unavailable = 0
@@ -3116,19 +3285,39 @@ class PreferenceStore:
                     _log("semantic failed %s: %s" % (os.path.basename(p), e))
             if sem is None or not sem.get("emb"):
                 semantic_missing += 1
+            sem_y = None
+            if with_yamnet:
+                with _conn() as c:
+                    sem_y = self._get_yamnet(c, fp)
+                # YAMNet 只在风格模型训练时按需补算（不要求依赖已装在主模型训练路径里）
+                if (sem_y is None or not sem_y.get("emb")) and p and os.path.isfile(p) and yamnet_lib.available():
+                    try:
+                        ynew = yamnet_lib.analyze_file(p)
+                        if ynew:
+                            with _conn() as c:
+                                self._save_yamnet(c, fp, ynew)
+                                c.commit()
+                            sem_y = ynew
+                    except Exception as e:
+                        _log("yamnet failed %s: %s" % (os.path.basename(p), e))
             eff_rating = int(lab.get("rating") or 0) or int(rating_map.get(fp, 0) or 0)
             enriched = dict(lab, rating=eff_rating, vec=vec, profile=prof, semantic=sem,
+                            semantic_y=sem_y,
                             concepts=semantic_lib.model_concepts_from_profile(sem))
             enriched["rep"] = pref_models.build_rep(vec, prof, sem)
             samples.append(enriched)
         return samples, unavailable, semantic_missing
 
     # ---------- 模型算法辅助、依赖门禁、投票上下文 ----------
-    def _require_model_deps(self, feature_label: str = "模型功能") -> Dict[str, Any]:
+    def _require_model_deps(self, feature_label: str = "模型功能", require_yamnet: bool = False) -> Dict[str, Any]:
         ids = []
         vy = deps_lib.verify_package("musicnn", do_hash=False)
         if not vy.get("installed") or not vy.get("runtimeReady", True):
             ids.append("musicnn")
+        if require_yamnet:
+            yy = deps_lib.verify_package("yamnet", do_hash=False)
+            if not yy.get("installed") or not yy.get("runtimeReady", True):
+                ids.append("yamnet")
         if deps_lib.is_android():
             if not ffbin.available():
                 ids.append("ffmpeg")
@@ -3164,15 +3353,27 @@ class PreferenceStore:
             })
         return out
 
-    def _background_cvs_for_style(self, ref_fps: set, disliked_fps: set) -> List[List[float]]:
-        """从本地已缓存的特征库提取背景 cv 向量：非参考曲目 + 共享差评曲目（文件删除也可参与）。"""
+    def _background_cvs_for_style(self, ref_fps: set, disliked_fps: set,
+                                  engine: str = "musicnn") -> List[List[float]]:
+        """从本地已缓存的特征库提取背景 cv 向量：非参考曲目 + 共享差评曲目（文件删除也可参与）。
+
+        engine='musicnn' 用 semantic_profiles 的 851 维表征；engine='yamnet' 用 yamnet_profiles 的
+        1611 维表征（只取已有缓存，不足时由训练器合成背景兜底，不额外触发大量推理）。
+        """
         cvs: List[List[float]] = []
+        use_yn = (engine == "yamnet")
         try:
             with _conn() as c:
-                fps = [r[0] for r in c.execute(
-                    "SELECT DISTINCT fingerprint FROM semantic_profiles WHERE model=? AND version=? "
-                    "ORDER BY created_at DESC LIMIT 420",
-                    (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchall()]
+                if use_yn:
+                    fps = [r[0] for r in c.execute(
+                        "SELECT DISTINCT fingerprint FROM yamnet_profiles WHERE model=? AND version=? "
+                        "ORDER BY created_at DESC LIMIT 420",
+                        (yamnet_lib.SEMANTIC_MODEL, yamnet_lib.SEMANTIC_VERSION)).fetchall()]
+                else:
+                    fps = [r[0] for r in c.execute(
+                        "SELECT DISTINCT fingerprint FROM semantic_profiles WHERE model=? AND version=? "
+                        "ORDER BY created_at DESC LIMIT 420",
+                        (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchall()]
                 fps = list(dict.fromkeys(list(disliked_fps) + list(fps)))
                 for fp in fps:
                     if fp in ref_fps or len(cvs) >= 220:
@@ -3180,9 +3381,15 @@ class PreferenceStore:
                     got = self._get_embedding(c, fp)
                     vec = got[0] if got else []
                     prof = got[1] if got else {}
-                    sem = self._get_semantic(c, fp)
-                    if vec or sem:
-                        cvs.append(pref_models.build_rep(vec, prof, sem)["cv"])
+                    if use_yn:
+                        sem_y = self._get_yamnet(c, fp)
+                        cv_yn = pref_models.build_yamnet_cv(sem_y, vec, prof)
+                        if cv_yn:
+                            cvs.append(cv_yn)
+                    else:
+                        sem = self._get_semantic(c, fp)
+                        if vec or sem:
+                            cvs.append(pref_models.build_rep(vec, prof, sem)["cv"])
         except Exception as e:
             _log("background cvs failed: %s" % e)
         return cvs
@@ -3262,7 +3469,7 @@ class PreferenceStore:
                 # 自动升级完成前统一保持待定，避免新旧向量错位硬算。
                 item["arch"] = "pending_upgrade"
             elif pref_models.is_v5_model(m) or (kind == "main" and w.get("algo") == taste_model.TASTE_ALGO):
-                if kind == "sub" and w.get("algo") == pref_models.SUB_ALGO:
+                if kind == "sub" and w.get("algo") in pref_models.STYLE_ALGOS:
                     cv_map: Dict[str, List[float]] = {}
                     fps = [str(r.get("fp") or "") for r in (w.get("refs") or []) if r.get("fp")]
                     with _conn() as c:
@@ -3275,14 +3482,30 @@ class PreferenceStore:
                                 cv_map[fp] = pref_models.build_rep(vec, prof, sem)["cv"]
                     item["arch"] = "sub_v5"
                     item["ref_vecs"] = pref_models.submodel_refs_with_vectors(w, cv_map)
+                    yw = w.get("yamnet")
+                    if w.get("algo") == pref_models.SUB_ALGO and isinstance(yw, dict):
+                        # 0.15.0 双引擎：再加载 YAMNet 侧的参考向量（缺缓存时该引擎打分会保守弃权）
+                        yn_map: Dict[str, List[float]] = {}
+                        with _conn() as c:
+                            for fp in [str(r.get("fp") or "") for r in (yw.get("refs") or []) if r.get("fp")]:
+                                got = self._get_embedding(c, fp)
+                                sem_y = self._get_yamnet(c, fp)
+                                vec = got[0] if got else []
+                                prof = got[1] if got else {}
+                                cv_yn = pref_models.build_yamnet_cv(sem_y, vec, prof)
+                                if cv_yn:
+                                    yn_map[fp] = cv_yn
+                        item["yn_ref_vecs"] = pref_models.submodel_refs_with_vectors(
+                            yw, yn_map, dim=pref_models.YAMNET_CV_DIM)
+                        item["dualEngine"] = True
                 elif kind == "main":
                     if w.get("algo") == taste_model.TASTE_ALGO:
                         item["arch"] = "main_v6"
                     else:
                         item["arch"] = "main_v5"
                 else:
-                    # 子模型权重非度量模型时按 legacy 处理
-                    item["arch"] = "legacy"
+                    # 子模型权重非当前风格参考模型（旧版子模型）：升级前绝不按 legacy 逻辑乱打分，统一保持待定
+                    item["arch"] = "pending_upgrade"
             if item["arch"] == "legacy":
                 item["a_dim"] = int(meta.get("acoustic_dim") or w.get("acoustic_dim") or 48)
                 item["k_dim"] = int(meta.get("concept_dim") or w.get("concept_dim") or semantic_lib.concept_dim())
@@ -3297,13 +3520,14 @@ class PreferenceStore:
         return ctx
 
     def _score_with_vctx(self, rep: Dict[str, Any], vec: List[float], prof: Optional[Dict[str, Any]],
-                         sem: Optional[Dict[str, Any]], vctx_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+                         sem: Optional[Dict[str, Any]], vctx_list: List[Dict[str, Any]],
+                         sem_y: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         vote_detail: List[Dict[str, Any]] = []
         for vc in vctx_list:
             w, arch = vc["w"], vc["arch"]
             if arch == "pending_upgrade":
                 vote_detail.append({
-                    "id": vc["id"], "name": vc["name"], "kind": "main", "vote": "uncertain",
+                    "id": vc["id"], "name": vc["name"], "kind": vc["kind"], "vote": "uncertain",
                     "likeScore": 50.0, "dislikeScore": 50.0, "ver": vc["version"],
                     "explainKind": "uncertain",
                     "explain": "品味模型正在按新的声音理解方式升级，这首歌先保持待定，升级完成后会自动重新判断",
@@ -3331,12 +3555,28 @@ class PreferenceStore:
                     "ver": vc["version"],
                 })
             elif arch == "sub_v5":
-                sr = pref_models.score_submodel(w, rep["cv"], vc["ref_vecs"])
-                vote_detail.append({
-                    "id": vc["id"], "name": vc["name"], "kind": "sub", "vote": sr["vote"],
-                    "likeScore": sr["likeScore"], "dislikeScore": 0.0,
-                    "styleMatch": sr["styleMatch"], "refTop": sr["refTop"], "ver": vc["version"],
-                })
+                if vc.get("dualEngine"):
+                    cv_yn = pref_models.build_yamnet_cv(sem_y, vec or [], prof)
+                    sr = pref_models.score_submodel_dual(
+                        w, rep["cv"], vc["ref_vecs"], cv_yn, vc.get("yn_ref_vecs") or [])
+                    entry = {
+                        "id": vc["id"], "name": vc["name"], "kind": "sub", "vote": sr["vote"],
+                        "likeScore": sr["likeScore"], "dislikeScore": 0.0,
+                        "styleMatch": sr["styleMatch"], "refTop": sr["refTop"], "ver": vc["version"],
+                        "dualEngine": True,
+                    }
+                    if sr.get("engines"):
+                        entry["engines"] = sr["engines"]
+                    if sr.get("engineMissing"):
+                        entry["engineMissing"] = sr["engineMissing"]
+                    vote_detail.append(entry)
+                else:
+                    sr = pref_models.score_submodel(w, rep["cv"], vc["ref_vecs"])
+                    vote_detail.append({
+                        "id": vc["id"], "name": vc["name"], "kind": "sub", "vote": sr["vote"],
+                        "likeScore": sr["likeScore"], "dislikeScore": 0.0,
+                        "styleMatch": sr["styleMatch"], "refTop": sr["refTop"], "ver": vc["version"],
+                    })
             else:
                 a_dim = min(max(1, int(vc.get("a_dim") or 48)), 64)
                 k_dim = min(max(1, int(vc.get("k_dim") or 23)), 64)
@@ -3610,6 +3850,8 @@ class PreferenceStore:
         core_n = sum(1 for r in (weights.get("refs") or []) if int(r.get("rating") or 0) >= 4)
         lines.append("这个风格参考集共收录 %d 首参考曲目（其中 4–5 星核心曲目 %d 首，权重更高），归纳为 %d 个风格子簇%s。" % (
             n_ref, core_n, k, "；它允许同一个歌单风格里存在几种子类型（例如偏人声与偏器乐），而不会被强行揉成一个平均模板" if k > 1 else "，整体风格比较统一集中"))
+        if isinstance(weights.get("yamnet"), dict):
+            lines.append("这个风格模型用两种听感引擎交叉核对：一边觉得贴合还不够，两边都认可才会投 👍；任一边没把握就保持待定，宁可少推也不乱推。")
         if cc:
             lines.append("有 %d 首曲目同时出现在你的「不喜欢」名单里，与共享差评冲突，已自动从该风格参考集中剔除，避免边教它喜欢边教它排斥。" % cc)
         keys = ("energy", "brightness", "bass", "mids", "highs", "dynamics", "rhythm",
@@ -3652,7 +3894,7 @@ class PreferenceStore:
         if m["kind"] != "sub":
             return {"ok": False, "error": "只有风格模型支持调整严格度，品味模型始终按你的真实星标整体把控"}
         w = dict(m["weights"] or {})
-        if w.get("algo") != pref_models.SUB_ALGO:
+        if w.get("algo") not in pref_models.STYLE_ALGOS:
             return {"ok": False, "code": "NEEDS_UPGRADE",
                     "error": "该模型尚未升级为风格参考模型，请先点击「重新训练」后再调整严格度"}
         w["strictness"] = st
@@ -3683,9 +3925,11 @@ class PreferenceStore:
         if m["kind"] != "sub":
             return {"ok": False, "error": "「风格挑歌」只针对风格模型；品味模型的整体喜好请在喜好分析里查看"}
         w = m["weights"] or {}
-        if w.get("algo") != pref_models.SUB_ALGO:
+        if w.get("algo") not in pref_models.STYLE_ALGOS:
             return {"ok": False, "code": "NEEDS_UPGRADE",
                     "error": "该风格模型尚未升级为风格参考模型，请先点击「重新训练」"}
+        is_dual = bool(w.get("algo") == pref_models.SUB_ALGO and isinstance(w.get("yamnet"), dict))
+        yamnet_ready = yamnet_lib.available()
         vctx_list = self._prepare_voter_ctx([m])
         if not vctx_list:
             return {"ok": False, "error": "风格模型参考集不可用，请重新训练"}
@@ -3708,6 +3952,7 @@ class PreferenceStore:
         unscored = 0
         ranked = []
         memo: Dict[str, Tuple[Optional[List[float]], Dict[str, Any], Optional[Dict[str, Any]]]] = {}
+        ymemo: Dict[str, Optional[Dict[str, Any]]] = {}
         with _conn() as c:
             for p in cand_paths:
                 try:
@@ -3742,24 +3987,55 @@ class PreferenceStore:
                 if vec is None:
                     unscored += 1
                     continue
+                sem_y = None
+                if is_dual:
+                    if fp not in ymemo:
+                        sem_y = self._get_yamnet(c, fp)
+                        if sem_y is None and yamnet_ready and fresh_budget > 0:
+                            fresh_budget -= 1
+                            try:
+                                sem_y = yamnet_lib.analyze_file(p)
+                                if sem_y:
+                                    self._save_yamnet(c, fp, sem_y)
+                                    c.commit()
+                            except Exception as e:
+                                _log("style_rank yamnet failed %s: %s" % (os.path.basename(p), e))
+                        ymemo[fp] = sem_y
+                    else:
+                        sem_y = ymemo.get(fp)
                 rep = pref_models.build_rep(vec, prof, sem)
-                sr = pref_models.score_submodel(w, rep["cv"], vctx_list[0]["ref_vecs"])
+                ref_top = []
+                if is_dual:
+                    cv_yn = pref_models.build_yamnet_cv(sem_y, vec, prof)
+                    sr = pref_models.score_submodel_dual(
+                        w, rep["cv"], vctx_list[0]["ref_vecs"], cv_yn, vctx_list[0].get("yn_ref_vecs") or [])
+                    ref_top = sr.get("refTop") or []
+                else:
+                    sr = pref_models.score_submodel(w, rep["cv"], vctx_list[0]["ref_vecs"])
+                    ref_top = sr.get("refTop") or []
                 if only_recommended and sr["vote"] != "liked":
                     continue
                 row = self._snapshot_cached(p)
+                vdet = {
+                    "id": m["id"], "name": m["name"], "kind": "sub", "vote": sr["vote"],
+                    "likeScore": sr["likeScore"], "dislikeScore": 0.0,
+                    "styleMatch": sr["styleMatch"], "refTop": ref_top,
+                    "ver": m["version"],
+                }
+                if is_dual:
+                    vdet["dualEngine"] = True
+                    if sr.get("engines"):
+                        vdet["engines"] = sr["engines"]
+                    if sr.get("engineMissing"):
+                        vdet["engineMissing"] = sr["engineMissing"]
                 row.update({
                     "fingerprint": fp,
                     "bucket": "liked" if sr["vote"] == "liked" else "uncertain",
                     "likedVotes": 1 if sr["vote"] == "liked" else 0, "dislikedVotes": 0, "modelCount": 1,
                     "mainVote": None, "styleMatch": sr["styleMatch"], "likeScore": sr["likeScore"],
                     "dislikeScore": 0.0, "styleOnly": False,
-                    "refTop": sr.get("refTop") or [], "rawSim": sr.get("rawSim") or 0,
-                    "voteDetail": [{
-                        "id": m["id"], "name": m["name"], "kind": "sub", "vote": sr["vote"],
-                        "likeScore": sr["likeScore"], "dislikeScore": 0.0,
-                        "styleMatch": sr["styleMatch"], "refTop": sr.get("refTop") or [],
-                        "ver": m["version"],
-                    }],
+                    "refTop": ref_top, "rawSim": sr.get("rawSim") or 0,
+                    "voteDetail": [vdet],
                     "styleTags": _style_tags(prof, sem, 5),
                     "topConcepts": semantic_lib.top_concepts(sem, 3),
                 })
@@ -3773,6 +4049,7 @@ class PreferenceStore:
             "recommendedCount": rec_count, "unscored": unscored,
             "partialUnscored": bool(unscored and not deps_ready),
             "depsReady": bool(deps_ready),
+            "dualEngine": bool(is_dual),
             "hint": ("部分曲目尚未分析缓存特征，已先按已缓存曲目排序；在「喜好分析」完成分析后可获得全部曲目排序。"
                      if unscored else ""),
         }
@@ -3800,13 +4077,16 @@ class PreferenceStore:
                 vctx_list = self._prepare_voter_ctx(models)
                 if not vctx_list:
                     return 0
+                need_yamnet = any(vc.get("dualEngine") for vc in vctx_list)
+                yamnet_ready = yamnet_lib.available() if need_yamnet else False
+                yn_progress = [0]
                 models_meta = [{"id": m["id"], "name": m.get("name") or "", "kind": m.get("kind") or "main"}
                                for m in models]
                 active_ver = next((str(m.get("version") or "") for m in models
                                    if (m.get("kind") or "main") == "main"), "")
                 new_vsig = self._voting_signature()
                 updated_rows = 0
-                fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]]]]] = {}
+                fp_rep_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[float], Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]]] = {}
 
                 def rescore_item(it):
                     """返回 (行, 是否因缺缓存特征而无法重评)。"""
@@ -3829,12 +4109,27 @@ class PreferenceStore:
                         if vec is None and not sem:
                             fp_rep_cache[fp] = None
                         else:
-                            fp_rep_cache[fp] = (pref_models.build_rep(vec or [], prof, sem), vec or [], prof, sem)
+                            sem_y = None
+                            if need_yamnet:
+                                sem_y = self._get_yamnet(conn, fp)
+                                if sem_y is None and yamnet_ready and np and os.path.isfile(np):
+                                    # 双引擎风格模型首次重评时按需补算精细听感画像并缓存，后续零重算
+                                    try:
+                                        sem_y = yamnet_lib.analyze_file(np)
+                                        if sem_y:
+                                            self._save_yamnet(conn, fp, sem_y)
+                                            conn.commit()
+                                    except Exception:
+                                        sem_y = None
+                                yn_progress[0] += 1
+                                if yn_progress[0] % 3 == 0 and self._train_state.get("running"):
+                                    self._train_state["message"] = "正在重新核对曲库评分（已处理 %d 首）" % yn_progress[0]
+                            fp_rep_cache[fp] = (pref_models.build_rep(vec or [], prof, sem), vec or [], prof, sem, sem_y)
                     cached = fp_rep_cache[fp]
                     if not cached:
                         return it, True
-                    rep, vec, prof, sem = cached
-                    agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
+                    rep, vec, prof, sem, sem_y = cached
+                    agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list, sem_y=sem_y)
                     out = dict(it)
                     out.update(agg)
                     out["fingerprint"] = fp
@@ -3988,6 +4283,9 @@ class PreferenceStore:
                 m = self._load_full_model(mid)
                 if not m or not m["weights"] or pref_models.is_v5_model(m):
                     continue
+                if (m.get("kind") or "main") == "sub" and not yamnet_lib.available():
+                    # 旧风格模型升级为双引擎版需要「精细听感引擎」依赖；未安装时保持原样，等用户到依赖中心补齐
+                    continue
                 # 等待当前空闲（避免抢占用户手动训练）
                 for _ in range(60):
                     if not self._train_state.get("running"):
@@ -4013,7 +4311,13 @@ class PreferenceStore:
         src = str(source or "model")
         # 内部旧模型自动升级由调用方已检查依赖；手动/自动训练统一校验依赖并给出精确补全引导
         if not src.startswith("upgrade"):
-            gate = self._require_model_deps("模型训练")
+            m0 = None
+            try:
+                m0 = self._get_model_by_id(int(mid))
+            except Exception:
+                m0 = None
+            is_sub0 = bool(m0 and m0.get("kind") == "sub")
+            gate = self._require_model_deps("模型训练", require_yamnet=is_sub0)
             if gate:
                 return gate
         with self._lock:
@@ -4051,6 +4355,7 @@ class PreferenceStore:
             self._train_state = {
                 "running": True, "phase": "prepare", "message": "准备训练…",
                 "done": 0, "total": len(labels), "error": "",
+                "errorCode": "", "consistency": None,
                 "modelId": int(mid), "modelName": model.get("name") or "",
                 "source": src,
                 "startedAt": time.time(), "finishedAt": 0,
@@ -4117,22 +4422,46 @@ class PreferenceStore:
                 summary = self._build_taste_summary(weights, meta, samples)
                 done_units = len(samples)
             else:
+                if not yamnet_lib.available():
+                    raise RuntimeError("风格模型训练需要「精细听感引擎」，请先到依赖中心下载安装后再试")
                 pos_labels = [s for s in liked]
-                pos_samples, unavailable, semantic_missing = self._build_train_samples(pos_labels)
+                # 风格模型强制双引擎：同时补齐每首参考曲目的 MusicNN 与 YAMNet 画像
+                pos_samples, unavailable, semantic_missing = self._build_train_samples(
+                    pos_labels, with_yamnet=True)
                 # 进一步剔除被标不喜欢的冲突正样本（train_submodel 内亦做双保险）
                 pos_clean = [s for s in pos_samples if s["fingerprint"] not in disliked_fps]
                 if not pos_clean:
                     raise RuntimeError("所选风格曲目均与全局「不喜欢」冲突，已无法构成参考集，请重新挑选曲目")
                 if len(pos_clean) + len(disliked) < MIN_TRAIN_SAMPLES:
                     raise RuntimeError("风格模型至少需要 1 首参考曲目和 1 首对照曲目（共 2 首）")
+                # 训练前强制输入一致性校验：不通过不形成/更新模型，把原因与离群曲目清单交回前端让用户剔除
+                self._train_state.update({"phase": "check", "message": "核对参考曲目是否属于同一种风格…",
+                                          "done": 0, "total": len(pos_clean)})
+                report = pref_models.check_style_consistency(pos_clean)
+                self._train_state["consistency"] = report
+                if not report.get("ok"):
+                    prev_meta = dict(model.get("meta") or {})
+                    prev_meta["consistency"] = report
+                    with _conn() as c:
+                        c.execute("UPDATE models SET meta=? WHERE id=?",
+                                  (json.dumps(prev_meta, ensure_ascii=False), int(mid)))
+                    self._train_state["errorCode"] = "REF_INCONSISTENT"
+                    if report.get("reason") == "mixed":
+                        raise RuntimeError(
+                            "这个参考集里的曲目听感差异较大，像是混了好几种不同风格，暂时没法形成稳定的风格模型。"
+                            "请回到选曲页，只保留风格相近的曲目后再训练")
+                    raise RuntimeError(
+                        "参考集里有 %d 首曲目和其余曲目听感差异明显，很可能是混进来的离群曲目。"
+                        "请剔除后再重新训练" % len(report.get("outliers") or []))
                 self._train_state.update({"phase": "train",
-                                          "message": "构建「%s」风格参考集与阈值校准…" % (name or "风格模型"),
+                                          "message": "核对两种听感引擎，构建「%s」风格参考集与阈值校准…" % (name or "风格模型"),
                                           "done": len(pos_clean), "total": len(pos_clean)})
                 ref_fps = {s["fingerprint"] for s in pos_clean}
-                bg_cvs = self._background_cvs_for_style(ref_fps, disliked_fps)
+                bg_cvs_mn = self._background_cvs_for_style(ref_fps, disliked_fps, engine="musicnn")
+                bg_cvs_yn = self._background_cvs_for_style(ref_fps, disliked_fps, engine="yamnet")
                 strict_prev = str((model.get("weights") or {}).get("strictness") or "standard")
-                weights, meta_extra = pref_models.train_submodel(
-                    pos_samples, disliked_fps, bg_cvs, strictness=strict_prev)
+                weights, meta_extra = pref_models.train_submodel_dual(
+                    pos_samples, disliked_fps, bg_cvs_mn, bg_cvs_yn, strictness=strict_prev)
                 if not weights or meta_extra.get("error"):
                     raise RuntimeError(meta_extra.get("error") or "风格模型训练失败")
                 meta = {
@@ -4142,6 +4471,8 @@ class PreferenceStore:
                     "rep_feature_version": pref_models.FEATURE_VERSION,
                     "semantic_model": semantic_lib.SEMANTIC_MODEL,
                     "semantic_version": semantic_lib.SEMANTIC_VERSION,
+                    "yamnet_model": yamnet_lib.SEMANTIC_MODEL,
+                    "yamnet_version": yamnet_lib.SEMANTIC_VERSION,
                     "has_pos": True, "has_neg": False,
                     "n_pos": len(pos_clean), "n_neg": 0,
                     "embedding_dim": EMB_DIM_MAX, "embedding_dim_max": EMB_DIM_MAX,
@@ -4200,6 +4531,7 @@ class PreferenceStore:
             self._train_state.update({
                 "running": False, "phase": "done", "message": done_msg,
                 "done": done_units, "total": max(done_units, done_units), "error": "",
+                "errorCode": "", "consistency": None,
                 "modelId": mid, "finishedAt": time.time(),
             })
         except Exception as e:
@@ -4688,7 +5020,8 @@ class PreferenceStore:
             return stored
         try:
             weights = active.get("weights") or {}
-            if weights.get("algo") == pref_models.SUB_ALGO or meta.get("algo") == pref_models.SUB_ALGO:
+            if (weights.get("algo") in pref_models.STYLE_ALGOS
+                    or meta.get("algo") in pref_models.STYLE_ALGOS):
                 cache[mid] = stored
                 return stored
             if not weights or not (meta.get("has_pos") or meta.get("has_neg")):
@@ -5992,7 +6325,20 @@ class PreferenceStore:
                                 except Exception as e:
                                     _log("analysis semantic failed %s: %s" % (os.path.basename(path), e))
                             rep = pref_models.build_rep(vec, prof, sem)
-                            agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list)
+                            sem_y = None
+                            if yamnet_lib.available():
+                                # 精细听感引擎已安装时顺带分析并缓存，供风格模型双引擎交叉校验使用（未安装则静默跳过）
+                                sem_y = self._get_yamnet(conn, fp)
+                                if sem_y is None or not sem_y.get("emb"):
+                                    try:
+                                        sy_new = yamnet_lib.analyze_file(path)
+                                        if sy_new:
+                                            self._save_yamnet(conn, fp, sy_new)
+                                            conn.commit()
+                                            sem_y = sy_new
+                                    except Exception as e:
+                                        _log("analysis yamnet failed %s: %s" % (os.path.basename(path), e))
+                            agg = self._score_with_vctx(rep, vec, prof, sem, vctx_list, sem_y=sem_y)
                             row = self._snapshot_cached(path)
                             row.update(agg)
                             row["fingerprint"] = fp
@@ -6745,7 +7091,8 @@ class PreferenceStore:
                             pub_models = self._voting_models()
                             vctx_list = self._prepare_voter_ctx(pub_models) if pub_models else []
                             rep = pref_models.build_rep(vec or [], prof, sem)
-                            agg = self._score_with_vctx(rep, vec or [], prof, sem, vctx_list)
+                            sem_y = self._get_yamnet(c, fp) if any(v.get("dualEngine") for v in vctx_list) else None
+                            agg = self._score_with_vctx(rep, vec or [], prof, sem, vctx_list, sem_y=sem_y)
                             r.update(agg)
                             r["predictedRating"] = round(r.get("likeScore", 0.0) / 20.0, 2)
                             touched = True

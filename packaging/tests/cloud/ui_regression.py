@@ -4014,7 +4014,10 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
             style_dir = lib_dir.parent / "UI风格歌单"
             src_flacs = sorted([p for p in lib_dir.glob("*.flac") if p.is_file()])[:3]
             self.require(len(src_flacs) == 3, f"need 3 flac fixtures for folder model test, found {len(src_flacs)}")
-            s0_name = sorted(p.name for p in src_flacs)[0]
+            # 0.15.0 风格模型训练前要做参考集一致性校验（MusicNN + YAMNet）：3 个夹具音调里 220Hz 与 1800Hz 能通过、440Hz 最容易把两首残留参考集拉到混杂；
+            # 本用例验证「排除一首后保留 2 首」的选曲/同步/重训链路，所以固定排除 440Hz 的 Pref Two，保留同风格可过门禁的 Pref One + Pref Three。
+            s0_name = "Pref Two.flac"
+            self.require(any(p.name == s0_name for p in src_flacs), f"expected Pref Two.flac in UI pref fixtures, got {[p.name for p in src_flacs]}")
             shutil.rmtree(style_dir, ignore_errors=True)
             style_dir.mkdir(parents=True, exist_ok=True)
             for sp in src_flacs:
@@ -4479,8 +4482,9 @@ try { return await Defaults.apply(true); } finally { window.fetch = realFetch; }
                     try:
                         _cc = page.request.get(self.base + "/api/preference/analysis_cache", params={"dir": fx["pref_dir"] + "/like", "includeSubdirs": "0"}, timeout=15000).json()
                         _st = _cc.get("state") or {}
-                        _n = sum(len(_st.get(k) or []) for k in ("liked", "disliked", "uncertain"))
-                        if _n >= 3:
+                        _rows = [r for k in ("liked", "disliked", "uncertain") for r in (_st.get(k) or [])]
+                        # 0.15.0 起分析会顺带补算 YAMNet 精细听感画像，耗时略增；必须等全部曲目真正分析完（非 pending 且带 voteDetail），不能把占位行当结果。
+                        if len(_rows) >= 3 and all((not r.get("pending")) and r.get("voteDetail") for r in _rows):
                             break
                     except Exception:
                         pass

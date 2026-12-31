@@ -934,3 +934,18 @@ button.pref-danger-solid{background:rgba(220,38,38,.9)!important; color:#fff!imp
 #pref-cluster-overlay .pref-style-loose-toggle input{width:16px; height:16px; margin:0}
 #pref-cluster-overlay .pref-style-map-hint{color:var(--muted); font-size:var(--fs-caption); text-align:center; padding:6px 4px}
 #pref-cluster-overlay .pref-style-map-detail{display:flex; flex-direction:column; gap:8px}
+
+/* ---------- 风格模型参考集一致性校验面板 ---------- */
+.pref-cons-panel{
+  margin:8px 0 2px; padding:9px 10px; border-radius:10px;
+  background:rgba(240,179,84,.09); border:1px solid rgba(240,179,84,.32);
+  display:flex; flex-direction:column; gap:6px;
+}
+.pref-cons-head{font-size:var(--fs-caption); font-weight:600; color:#f0b354; line-height:1.45}
+.pref-cons-desc{font-size:var(--fs-caption); color:var(--text); line-height:1.55}
+.pref-cons-list{margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:3px}
+.pref-cons-list li{font-size:var(--fs-caption); color:var(--text); line-height:1.45; padding:3px 7px; border-radius:6px; background:var(--glass-4); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.pref-cons-list li span{color:var(--muted); font-size:var(--fs-tiny); margin-left:4px}
+.pref-cons-list li.more{color:var(--muted); background:transparent; padding-left:2px}
+.pref-cons-actions{display:flex; gap:6px; flex-wrap:wrap; margin-top:2px}
+.pref-cons-actions .small{min-height:34px}

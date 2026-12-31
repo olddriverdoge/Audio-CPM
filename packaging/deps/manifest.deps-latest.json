@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updatedAt": 1798615516.0212622,
+  "updatedAt": 1798717733.8847988,
   "releaseTag": "deps-latest",
   "repo": "olddriverdoge/Audio-CPM",
   "assetBase": "https://github.com/olddriverdoge/Audio-CPM/releases/download/deps-latest/",
@@ -41,6 +41,23 @@
       "usedByLabel": "多格式解码、波形图、音频转换、音频特征提取",
       "description": "用于 MP3/FLAC/AIFF/APE 等非 WAV 格式的解码、波形绘制与重采样。安装后以后台隔离子进程运行，异常不影响主程序。",
       "license": "FFmpeg (LGPL-2.1+/GPL per upstream build)"
+    },
+    "yamnet": {
+      "id": "yamnet",
+      "name": "精细听感引擎",
+      "subtitle": "YAMNet 1024 维神经音色嵌入 + 521 类声音标签 + TFLite 推理引擎（风格模型双引擎交叉校验）",
+      "version": "2.0.0",
+      "asset": "deps-yamnet-2.0.0-72b98783ba.zip",
+      "size": 15585301,
+      "sha256": "72b98783badf6eb711932f9d15611582ab3045177ec903798ee95b04a0d70f2e",
+      "category": "ai",
+      "usedBy": [
+        "pref",
+        "analysis"
+      ],
+      "usedByLabel": "风格模型双引擎交叉校验、喜好分析细节听感",
+      "description": "可选精细听感模型包：YAMNet 1024 维神经音色嵌入与 521 类声音标签 + Android TFLite C 推理运行库。训练/更新风格模型时必须安装，用来与 MusicNN 交叉核对风格是否真的贴合；未安装不影响品味模型与普通喜好分析。",
+      "license": "Apache-2.0 (Google YAMNet / TensorFlow Lite)"
     }
   }
 }

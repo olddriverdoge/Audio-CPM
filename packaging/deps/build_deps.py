@@ -37,6 +37,10 @@ DEFAULT_MUSICNN_MTT_CANDIDATES = (
 DEFAULT_MUSICNN_MSD_CANDIDATES = (
     '/tmp/mnn/build/saved_msd/MSD_musicnn_float32.tflite',
 )
+DEFAULT_YAMNET_CANDIDATES = (
+    os.path.expanduser('~/.cache/audio-cpm-test-deps/yamnet/yamnet.tflite'),
+    '/tmp/audio-cpm-deps-build/src/yamnet.tflite',
+)
 
 
 def sha256_file(path: str) -> str:
@@ -172,6 +176,7 @@ def main():
     ap.add_argument('--musicnn-mtt', default='')
     ap.add_argument('--musicnn-msd', default='')
     ap.add_argument('--tflite-so', default='')
+    ap.add_argument('--yamnet-model', default='')
     ap.add_argument('--ffmpeg-so', default='')
     ap.add_argument('--only-ffmpeg', action='store_true')
     ap.add_argument('--upload', action='store_true')
@@ -260,8 +265,39 @@ def main():
             'description': '音乐专用本地识别模型包：MTT/MSD 双词表 MusicNN 输出乐器、人声、流派、情绪和 753 维音色表征，语义主导品味模型与风格模型；含 Android TFLite C 推理运行库。',
             'license': 'MusicNN (Apache-2.0 PyTorch conversion; MTT/MSD datasets) + TensorFlow Lite (Apache-2.0)',
         }
-        packages = {'musicnn': musicnn_entry, 'ffmpeg': ffmpeg_entry}
-        zip_paths = {musicnn_entry['asset']: m_zip, ffmpeg_entry['asset']: ffmpeg_zip}
+        # YAMNet 精细听感引擎（0.15.0 起风格模型第二引擎，可选下载；全量构建必须一并产出，避免刷新 manifest 时丢包）
+        ymodel = args.yamnet_model
+        if not ymodel:
+            ymodel = os.path.join(out_dir, 'src', 'yamnet.tflite')
+            if not os.path.isfile(ymodel):
+                for cand in DEFAULT_YAMNET_CANDIDATES:
+                    if os.path.isfile(cand):
+                        ymodel = cand
+                        break
+        if not os.path.isfile(ymodel):
+            raise RuntimeError(
+                '缺少 YAMNet TFLite 模型：请用 --yamnet-model 指定官方 YAMNet Lite 模型 yamnet.tflite'
+                '（0.15.0 起风格模型双引擎必须随全量依赖桶一起发布，可复用本地缓存 ~/.cache/audio-cpm-test-deps/yamnet/yamnet.tflite）')
+        y_ver = '2.0.0'
+        y_zip = os.path.join(out_dir, 'deps-yamnet-%s.zip' % y_ver)
+        _, y_sz, y_sha = _write_pkg_zip(
+            y_zip, 'yamnet', y_ver,
+            {'yamnet.tflite': ymodel, 'libtflite.so': tso},
+            'Components:\n'
+            '1. yamnet.tflite: Official Google YAMNet Lite model (outputs 521-class scores + 1024-d embeddings + spectrogram), Apache-2.0.\n'
+            '2. libtflite.so: TensorFlow Lite C runtime (libtensorflowlite_jni.so from official org.tensorflow:tensorflow-lite:2.16.1), Apache-2.0.\n')
+        yamnet_entry = {
+            'id': 'yamnet', 'name': '精细听感引擎',
+            'subtitle': 'YAMNet 521 类细粒度听感标签 + 1024 维声学嵌入（风格模型双引擎交叉校验）',
+            'version': y_ver, 'asset': _asset_name('deps-yamnet', y_ver, y_sha),
+            'size': y_sz, 'sha256': y_sha, 'category': 'ai',
+            'usedBy': ['pref', 'analysis'],
+            'usedByLabel': '风格模型双引擎交叉校验、喜好分析细节听感',
+            'description': '可选下载的精细听感引擎：为风格模型训练与打分提供第二条独立听感通道（MusicNN 与 YAMNet 两边都认可才投推荐）。未安装时不影响品味模型训练和使用，但训练/更新风格模型前必须安装。',
+            'license': 'YAMNet (Apache-2.0, TensorFlow Hub) + TensorFlow Lite (Apache-2.0)',
+        }
+        packages = {'musicnn': musicnn_entry, 'yamnet': yamnet_entry, 'ffmpeg': ffmpeg_entry}
+        zip_paths = {musicnn_entry['asset']: m_zip, yamnet_entry['asset']: y_zip, ffmpeg_entry['asset']: ffmpeg_zip}
 
     manifest = {
         'schema': 1,

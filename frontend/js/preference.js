@@ -744,7 +744,7 @@ const PrefUI = (() => {
             (folders.length > 4 ? '<span class="pref-f-tag">+' + (folders.length - 4) + '</span>' : '') + '</div>')
         : '';
       const voteLine = isPub && m.hasWeights
-        ? '<div class="pref-model-vote on">● 正在参与打分：' + (isMain ? '判定整体 👍 / 👎' : '只投 👍 风格推荐或弃权，不投 👎') + '</div>'
+        ? '<div class="pref-model-vote on">● 正在参与打分：' + (isMain ? '判定整体 👍 / 👎' : ('只投 👍 风格推荐或弃权，不投 👎' + (m.dualEngine ? ' · 两种听感引擎交叉核对' : ''))) + '</div>'
         : (m.hasWeights
           ? '<div class="pref-model-vote draft">○ 已暂停打分：点「恢复打分」重新加入投票</div>'
           : '<div class="pref-model-vote off">○ 尚未训练：训练完成后会自动开启打分</div>');
@@ -767,6 +767,30 @@ const PrefUI = (() => {
         ? '<div class="pref-upgrade-note">旧版模型 · 后台自动升级中（或点「重新训练」立即升级为风格图鉴）</div>'
         : '';
       const actions = [trainBtn, pubBtn, act('tracks', isMain ? '查看曲目' : '选曲/歌单', isMain ? '' : 'primary')];
+      const cons = (m.consistency && !m.consistency.ok)
+        ? m.consistency
+        : ((tr.errorCode === 'REF_INCONSISTENT' && Number(tr.modelId || 0) === Number(m.id) && tr.consistency) ? tr.consistency : null);
+      let consPanel = '';
+      if (cons && cons.ok === false) {
+        const isMixed = cons.reason === 'mixed';
+        const list = isMixed ? (cons.weakest || []) : (cons.outliers || []);
+        consPanel = '<div class="pref-cons-panel">' +
+          '<div class="pref-cons-head">⚠ ' + (isMixed ? '参考集像是混了几种风格，暂时没法形成稳定模型' : '参考集里混进了听感明显不一样的曲目') + '</div>' +
+          '<div class="pref-cons-desc">' + (isMixed
+            ? '这些歌彼此差异比较大，不像是同一种风格。请回到选曲页，只保留风格相近的曲目再训练；下面几首最不像大部队，可以先看看是不是选错了。'
+            : '这些歌和其余参考曲目听感差异明显，会把风格模型带偏。剔除它们后再训练就能通过。') + '</div>' +
+          (list.length
+            ? '<ul class="pref-cons-list">' + list.slice(0, 8).map(x => '<li>🎵 ' + esc(x.title || plain(x.path || '')) +
+                (x.artist ? ' <span>' + esc(x.artist) + '</span>' : '') + '</li>').join('') +
+              (list.length > 8 ? '<li class="more">…… 共 ' + list.length + ' 首</li>' : '') + '</ul>'
+            : '') +
+          '<div class="pref-cons-actions">' +
+            (isMixed
+              ? act('tracks', '去选曲页调整', 'primary', '回到选曲页只保留风格相近的曲目后再训练')
+              : (act('dropoutliers', '一键剔除并重训', 'primary', '把这些离群曲目从参考集剔除，然后自动重新训练') +
+                 act('tracks', '去选曲页', '', '手动调整参考曲目'))) +
+          '</div></div>';
+      }
       if (isMain && m.isTaste && m.hasWeights) {
         actions.splice(2, 0, act('clusters', '我的风格', '', '用列表和星图查看模型记住的几种风格，给风格改名或恢复自动名'));
       }
@@ -786,7 +810,7 @@ const PrefUI = (() => {
         '" data-model-id="' + Number(m.id) + '" data-model-kind="' + (isMain ? 'main' : 'sub') + '" data-model-name="' + esc(m.name || '') + '">' +
         '<div class="pref-model-head"><b>' + esc(modelDisplayName(m)) + '</b>' + kindChip + statusChip +
         '<span class="pref-model-date">' + esc(fmtWhen(m.updatedAt)) + '</span></div>' +
-        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + folderNames + voteLine + strictRow + upgradeNote +
+        '<div class="pref-model-sub">' + esc(srcLine) + '</div>' + folderNames + voteLine + consPanel + strictRow + upgradeNote +
         prog +
         '<div class="pref-model-actions">' + actions.join('') + '</div></div>';
     }).join('') + (modelKindFilter === 'all' && !kw && subsAll.length === 0
@@ -1753,7 +1777,7 @@ const PrefUI = (() => {
           if (t.phase === 'done') {
             Utils.toast(t.message || '训练完成，已自动参与打分');
           } else if (t.phase === 'error' && t.error) {
-            Utils.toast('训练失败: ' + t.error, 'err');
+            Utils.toast((t.errorCode === 'REF_INCONSISTENT' ? '' : '训练失败: ') + t.error, 'err');
           }
         }
       } catch (e) {
@@ -1909,6 +1933,22 @@ const PrefUI = (() => {
         })();
       } else if (act === 'tracks') {
         openModelEditor('edit', findModelById(id));
+      } else if (act === 'dropoutliers') {
+        (async () => {
+          const m = findModelById(id);
+          const paths = ((m && m.consistency && m.consistency.outliers) || [])
+            .map(x => x && x.path).filter(Boolean);
+          if (!paths.length) { Utils.toast('没有可剔除的离群曲目'); return; }
+          try {
+            const r = await Api.prefModelDropOutliers(id, paths);
+            if (!r || !r.ok) throw new Error((r && r.error) || '剔除失败');
+            await refreshModels();
+            Utils.toast('已剔除 ' + (Number(r.removed) || paths.length) + ' 首离群曲目，正在重新训练…');
+            await startModelTrain(id);
+          } catch (err) {
+            Utils.toast('剔除失败: ' + (err.message || err), 'err');
+          }
+        })();
       } else if (act === 'stylepick') {
         openStyleRank(id);
       }
@@ -2129,10 +2169,18 @@ const PrefUI = (() => {
       let scHtml, tip, explainCls = '';
       if (isSub) {
         // 风格模型：展示真实风格匹配百分比，弃权也说明具体差多少，绝不写「未达阈值」；永不出现排斥字样
-        scHtml = icon + ' <small>契合 ' + sm + '%' + (v.vote === 'liked' ? '' : '（未投）') + '</small>';
+        const subTag = v.vote === 'liked' ? (v.dualEngine ? ' · 双引擎认可' : '') : (v.engineMissing ? '（待细听感分析）' : '（未投）');
+        scHtml = icon + ' <small>契合 ' + sm + '%' + subTag + '</small>';
         const ref0 = Array.isArray(v.refTop) && v.refTop[0] ? v.refTop[0] : null;
         tip = nm + '（风格模型）· 风格契合 ' + sm + '%' +
           (ref0 ? (' · 最接近参考曲《' + (ref0.title || '') + '》，相似度 ' + Math.round(Number(ref0.sim || 0)) + '%') : '');
+        if (v.dualEngine && v.engines) {
+          const engTxt = (e) => e
+            ? ((e.vote === 'liked' ? '认可' : '没把握') + ' ' + Math.round(Number(e.styleMatch) || 0) + '%')
+            : '还没分析';
+          tip += ' · 两种听感引擎交叉核对：主听感 ' + engTxt(v.engines.musicnn) +
+            ' / 细节听感 ' + engTxt(v.engines.yamnet) + '（两边都认可才投 👍）';
+        }
       } else if (v.explain) {
         // 品味模型（多风格簇）：只展示意境化的风格簇与一句人话解释，不暴露阈值/百分比等技术细节
         scHtml = icon + ' <small>' + esc(v.explain) + '</small>';

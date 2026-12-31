@@ -1,3 +1,18 @@
+## 0.15.0（versionCode 222）
+
+- **风格模型训练前强制「参考集输入一致性校验」**：参考集听感明显混杂或混入离群曲目时，拒绝形成/更新模型（保留原有权重与版本不变），只把校验报告写回模型并展示原因：
+  - 双引擎内聚低于门槛（MusicNN < 0.60 或 YAMNet < 0.62）或离群曲目占比过高 → 判为 `mixed`，提示参考集像混了好几种风格，列出最弱的几首作调整线索但不提供「一键剔除」（避免误删多数派），引导回选曲页只保留风格相近曲目。
+  - 单首与最近 3 首同伴平均相似度低于底线（MusicNN < 0.58 或 YAMNet < 0.55）且未整体混杂 → 判为 `outliers`，列出离群曲目清单，前端提供「一键剔除并重训」（`POST /api/preference/models/{id}/exclude-outliers`），剔除后自动重训。
+  - 模型卡片新增一致性警告面板；GTZAN 100 首验证：10 个纯流派参考集 0 误报全通过；`8rock+2classical`、`8classical+2pop` 判 outliers，`8jazz+2metal`、`5jazz+5rock` 判 mixed 被拦截；已知局限是听感本就相邻的流派混搭（如 jazz/classical、rock/pop 4:6）仍会放行，强行提高门槛会误伤纯流派内部正常多样性。
+- **风格模型升级为 MusicNN + YAMNet 双引擎交叉校验（`sub_style_metric_v4`，兼容旧 `v3`）**：
+  - 新增 `backend/semantic_yamnet.py` 与 `backend/yamnet_meta.py`，从 0.12 迁移回 YAMNet 精细听感引擎（521 类标签 + 1024 维嵌入 + 66 维声学 → 1611 维单位向量，泛标签降权），保留 Android TFLite C-API 链路；依赖中心新增可选包「精细听感引擎」（`deps-yamnet-2.0.0-72b98783ba.zip`，约 15.6MB，APK 仍不内置模型/TFLite，保持约 20MB 轻量）。
+  - 参考集按指纹缓存到新表 `yamnet_profiles`（单曲压缩后约 3KB）；训练时两个引擎各自完成参考集度量训练与阈值校准，打分时 **两边都投 👍 才推荐，任一边没把握即弃权**；缺少 YAMNet 画像返回 `uncertain + engineMissing=yamnet`；未安装依赖时训练/更新风格模型返回结构化 `DEPENDENCY_MISSING` 并引导安装，主品味模型不受影响。
+  - 投票明细展示双引擎交叉核对结果（主听感/细节听感各自结论）；重训/打分时按需补算 YAMNet 画像并缓存，重训完成后仍同步刷新全部历史分析缓存。
+  - 本地 GTZAN 100 首 5 折评估（classical/rock/jazz，每折 8 首参考 + 2 首留出 + 450 首跨流派干扰）：双引擎 AND 留出命中 19/30、跨流派误推 16/1350；对比 MusicNN 单引擎 23/30、56/1350 与 YAMNet 单引擎 22/30、43/1350，误推减少 71%，更符合「宁少推不乱推」；评估报告见 `eval/0.15-closed-loop.md`。
+- **依赖与打包**：内置依赖清单、仓库清单副本、`packaging/deps/build_deps.py` 全量构建均纳入 yamnet 包；测试环境云端回归预装 yamnet，并新增 Android YAMNet C-API 三输出自检与缺 yamnet 依赖门禁用例。
+- **回归与测试**：云端 **API 95/95、RUNTIME-CAPI 7/7、UI 97/97** 通过（官方 UI 回归为适配一致性门禁与 YAMNet 分析耗时更新了夹具排除曲目与分析完成等待条件）；新增 API 用例覆盖「6 首同风格 + 1 首噪声 → 拦截并列出离群 → 一键剔除 → 重训成功生成 v4 双引擎权重（refs=6）」与「3+3 混杂 → mixed 仅给最弱线索、不生成权重」。
+- **验证边界**：云端 Linux 无 Android 真机；真机升级后需重点复核依赖中心下载「精细听感引擎」、风格模型离群/混杂警告与一键剔除重训交互、以及大曲库首次补算 YAMNet 画像并刷新全部分析缓存的耗时。
+
 ## 0.14.0（versionCode 221）
 
 - **品味模型按 MusicNN 原生高维重构（`taste_map_v5` / `v10-musicnn-native-atlas`）**：

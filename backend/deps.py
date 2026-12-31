@@ -480,12 +480,17 @@ def _notify_runtime_change() -> None:
         semantic.refresh()
     except Exception:
         pass
+    try:
+        from . import semantic_yamnet
+        semantic_yamnet.refresh()
+    except Exception:
+        pass
 
 
 def status(force: bool = False, do_hash: bool = True) -> dict:
     pkgs = catalog()
-    # 固定展示顺序：核心播放内置 -> 音乐AI引擎 -> 解码器 -> 其它远端扩展包
-    order = ['exoplayer', 'musicnn', 'ffmpeg']
+    # 固定展示顺序：核心播放内置 -> 音乐AI引擎 -> 精细听感引擎 -> 解码器 -> 其它远端扩展包
+    order = ['exoplayer', 'musicnn', 'yamnet', 'ffmpeg']
     ordered_ids = [x for x in order if x in pkgs] + sorted([k for k in pkgs.keys() if k not in order])
     items = [verify_package(pid, force=force, do_hash=do_hash) for pid in ordered_ids]
     required_ai = [x for x in items if not x.get('builtin') and 'musicnn' == x['id']]
@@ -784,6 +789,10 @@ def _post_install_runtime_probe(pid: str) -> tuple:
         if pid == 'musicnn':
             from . import semantic
             ok, msg = semantic.self_test()
+            return (True, msg or '模型与推理运行时自检通过') if ok else (False, msg or '引擎自检未通过')
+        if pid == 'yamnet':
+            from . import semantic_yamnet
+            ok, msg = semantic_yamnet.self_test()
             return (True, msg or '模型与推理运行时自检通过') if ok else (False, msg or '引擎自检未通过')
     except Exception as e:
         return False, str(e)[:160]

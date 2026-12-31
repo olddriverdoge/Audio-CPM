@@ -413,8 +413,76 @@ def run_runtime_capi() -> dict:
         assert diff < 1e-3, f"parity mismatch max|Δ|={diff}"
         return f"real .so vs ai_edge_litert MusicNN: max|Δ|={diff:.2e}"
 
+    def capi_android_yamnet_chain():
+        """0.15.0 精细听感引擎（YAMNet）Android C-API 整链：三输出模型 521/1024/动态频谱，self_test 通过。"""
+        from backend import semantic_yamnet
+        with tempfile.TemporaryDirectory(prefix='ac2_capi_yamnet_') as td:
+            so = os.path.join(td, 'libtflite.so')
+            mp = os.path.join(td, 'yamnet.tflite')
+            open(so, 'wb').write(b'\x7fELF' + b'\0' * 64)
+            open(mp, 'wb').write(b'\0' * 100001)
+            keys = ('AC2_ANDROID', 'AC2_YAMNET_MODEL', 'AC2_YAMNET_SO', 'AC2_TFLITE_SO')
+            old_env = {k: os.environ.get(k) for k in keys}
+            os.environ['AC2_ANDROID'] = '1'
+            os.environ['AC2_YAMNET_MODEL'] = mp
+            os.environ['AC2_YAMNET_SO'] = so
+            os.environ['AC2_TFLITE_SO'] = so
+            fake = FakeTfLiteLib()
+            orig = _patch_cdll(fake)
+            try:
+                semantic_yamnet.refresh()
+                assert semantic_yamnet.available() is True
+                ok, msg = semantic_yamnet.self_test()
+                assert ok is True, f"yamnet self_test failed: {msg}"
+                assert isinstance(semantic_yamnet._ENGINE, semantic_yamnet._CApiEngine), type(semantic_yamnet._ENGINE)
+                eng = semantic_yamnet._ENGINE
+                assert hasattr(eng, '_score_i') and hasattr(eng, '_emb_i')
+                prof = semantic_yamnet.analyze_windows([[0.0] * 15600], sample_rate=16000)
+                assert len(prof['scores']) == 521 and len(prof['emb']) == 1024, (len(prof['scores']), len(prof['emb']))
+                return f"self_test={msg}; C-API yamnet scores=521 emb=1024"
+            finally:
+                semantic_yamnet.refresh()
+                _unpatch_cdll(orig)
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def style_model_requires_yamnet_dep_gate():
+        """0.15.0：训练/更新风格模型必须携带 yamnet 精细听感引擎；缺失时返回结构化 DEPENDENCY_MISSING（主模型不受影响）。"""
+        import shutil
+        from backend import deps as deps_mod, ffbin
+        from backend.preference import preference
+        if not ffbin.available():
+            return 'skipped: ffmpeg not available in test runner'
+        src_musicnn = os.path.join(os.environ.get('AC2_DEPS_DIR') or os.path.expanduser('~/.cache/audio-cpm-test-deps'), 'musicnn')
+        if not os.path.isdir(src_musicnn):
+            return 'skipped: musicnn not installed in test deps cache'
+        with tempfile.TemporaryDirectory(prefix='ac2_deps_gate_') as td:
+            old = os.environ.get('AC2_DEPS_DIR')
+            shutil.copytree(src_musicnn, os.path.join(td, 'musicnn'))
+            os.environ['AC2_DEPS_DIR'] = td
+            try:
+                deps_mod._STATUS_CACHE.clear()
+                g_main = preference._require_model_deps("品味模型训练", require_yamnet=False)
+                assert not g_main, f"main training must not require yamnet: {g_main}"
+                g_sub = preference._require_model_deps("风格模型训练", require_yamnet=True)
+                assert g_sub.get('code') == 'DEPENDENCY_MISSING' and 'yamnet' in (g_sub.get('missingDeps') or []), g_sub
+                assert 'musicnn' not in (g_sub.get('missingDeps') or []), g_sub
+                assert (g_sub.get('depsAction') or {}).get('highlightIds') == ['yamnet'], g_sub
+                return 'sub style training -> DEPENDENCY_MISSING yamnet; main training unaffected'
+            finally:
+                if old is None:
+                    os.environ.pop('AC2_DEPS_DIR', None)
+                else:
+                    os.environ['AC2_DEPS_DIR'] = old
+                deps_mod._STATUS_CACHE.clear()
+
     check("capi ctypes keeps working when dynamic output tensor bytes change on invoke", capi_dynamic_outputs)
+    check("style model training requires yamnet dependency with structured guide", style_model_requires_yamnet_dep_gate)
     check("android MusicNN C-API engine assembles and passes semantic self_test (fake contract lib)", capi_android_semantic_chain)
+    check("android YAMNet C-API engine 521+1024 outputs and self_test (fake contract lib)", capi_android_yamnet_chain)
     check("deps verify_package self-heals stale runtimeReady=False flag without redownload", deps_runtime_flag_self_heal)
     check("musicnn model contract: input [1,96,187] -> output [1,1556] finite", musicnn_model_contract)
     check("real TFLite C library parity with ai_edge_litert", capi_real_library_parity)

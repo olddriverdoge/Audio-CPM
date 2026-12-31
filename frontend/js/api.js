@@ -128,6 +128,7 @@ const Api = (() => {
       prevPaths: prevPaths == null ? null : prevPaths
     }),
     prefModelTrain: id => jpost('/api/preference/models/' + enc(id) + '/train', {}),
+    prefModelDropOutliers: (id, paths) => jpost('/api/preference/models/' + enc(id) + '/exclude-outliers', {paths: paths || []}),
     prefModelPublish: (id, published) => jpost('/api/preference/models/' + enc(id) + '/publish', {published: !!published}),
     prefModelDelete: id => jfetch('/api/preference/models/' + enc(id), {method: 'DELETE'}),
     prefRollback: () => jpost('/api/preference/rollback', {}),

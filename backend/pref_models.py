@@ -7,8 +7,11 @@
    - 32 维四组可读语义概念（乐器 10 / 人声 4 / 风格 10 / 情绪 8）共 75%（乐器 25% + 人声 10% + 风格 25% + 情绪 15%）；
    - 66 维 16kHz 声学特征 10%（节奏/动态/响度/MFCC/谱形/色度等，只作辅助）。
    主模型输入 mx 96 维（32 声学投影 + 64 语义/音色投影），语义主导，黑盒嵌入与声学不抢主导权。
-2. 子模型 = 风格参考集度量模型 `sub_style_metric_v3`（只推荐不排斥）：
-   - 参考集度量 + 多子簇原型 + top-k kNN + 留一/背景校准，支持宽松/标准/严格三档阈值平移；
+2. 子模型 = 风格参考集度量模型（只推荐不排斥）：
+   - 0.15.0 起 `sub_style_metric_v4` 为 MusicNN + YAMNet 双引擎交叉校验：两个引擎各自用
+     参考集度量 + 多子簇原型 + top-k kNN + 留一/背景校准，只有两边都判定贴合才投 👍，任一
+     边没把握就弃权（宁可少推也不乱推）；旧 `sub_style_metric_v3`（MusicNN 单引擎）继续兼容；
+   - 训练前先做参考集一致性校验（整体内聚 + 严重离群曲目），不通过不形成/更新模型；
    - 输出 styleMatch 与 topRefs，绝不投 👎。
 3. 品味主体（`taste_map_v5` / `v10-musicnn-native-atlas`）不再走 96 维 mx 通道：
    - 直接把 MusicNN 100 维原始标签概率 + 753 维逐曲去均值音色嵌入 + 66 维低权重声学拼接为 919 维单位向量；
@@ -22,6 +25,7 @@ from array import array
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import semantic as semantic_lib
+from . import yamnet_meta as yamnet_meta_lib
 
 MODEL_ARCH = 'v6-neural-musicnn'
 MAIN_MODEL_VERSION = 'local-music-v6-musicnn'
@@ -38,10 +42,25 @@ MAIN_SEM_IN = 64
 MAIN_IN_DIM = MAIN_AC_IN + MAIN_SEM_IN  # 96
 MAIN_HIDDEN = 24
 
-SUB_ALGO = 'sub_style_metric_v3'
+SUB_ALGO_V3 = 'sub_style_metric_v3'
+SUB_ALGO = 'sub_style_metric_v4'          # 0.15.0 双引擎（MusicNN + YAMNet）交叉校验
+STYLE_ALGOS = (SUB_ALGO, SUB_ALGO_V3)
 OLD_SUB_ALGO = 'sub_style_metric_v2'
 FEATURE_VERSION = 'musicnn-native-v3'
 MAIN_ALGO = 'main_mlp_v6'
+
+# YAMNet 精细听感引擎风格表征（与 v0.12 算法栈保持一致）：521 标签 23% + 1024 嵌入 62% + 66 声学 15%
+YAMNET_TAG_DIM = 521
+YAMNET_EMB_DIM = 1024
+YAMNET_W_TAG, YAMNET_W_EMB, YAMNET_W_AC = 0.23, 0.62, 0.15
+YAMNET_CV_DIM = YAMNET_TAG_DIM + YAMNET_EMB_DIM + AC_DIM  # 1611
+YAMNET_GENERIC_TAG_INDEXES = frozenset(yamnet_meta_lib.GENERIC_TAG_INDEXES)
+
+# 风格参考集一致性校验门槛（用 GTZAN 纯流派/混合集校准：纯流派全过、明显混入异类被拦下）
+CONSISTENCY_MN_FLOOR = 0.60     # MusicNN 参考集平均两两相似度低于此值 → 整体像混了多种风格
+CONSISTENCY_YN_FLOOR = 0.62     # YAMNet 同上
+CONSISTENCY_SEVERE_PEER = 0.58  # 单首与最近 3 首同风格同伴的相似度低于此值 → 严重离群
+YAMNET_SEVERE_PEER = 0.55       # YAMNet 侧对应的严重离群底线
 
 # 主权重：乐器 25% + 人声 10% = 35%；风格 25%；情绪 15%；黑盒音色 15%；技术声学 10%
 W_INST, W_VOC, W_STYLE, W_MOOD, W_EMB, W_AC = 0.25, 0.10, 0.25, 0.15, 0.15, 0.10
@@ -365,6 +384,34 @@ def build_rep(vec: Sequence[float], prof: Optional[Dict[str, Any]],
             'featureVersion': FEATURE_VERSION}
 
 
+def build_yamnet_cv(sem_y: Optional[Dict[str, Any]], vec: Optional[Sequence[float]],
+                    prof: Optional[Dict[str, Any]]) -> List[float]:
+    """YAMNet 精细听感表征 cv_yn（1611 维单位向量）：521 标签平方锐化并压低泛标签 23%
+    + 1024 维音色嵌入 62% + 66 维声学 15%。只供风格模型双引擎交叉校验使用，不改变主模型 919 维表征。
+    缺少完整 YAMNet 画像（未安装/未分析）时返回 []，调用方据此让风格模型保守弃权。
+    """
+    sem = sem_y or {}
+    raw_emb = sem.get('emb') or []
+    raw_sc = sem.get('scores') or []
+    if len(raw_emb) < YAMNET_EMB_DIM or len(raw_sc) < YAMNET_TAG_DIM:
+        return []
+    emb = unit([float(x) for x in raw_emb[:YAMNET_EMB_DIM]])
+    sharp = [0.0] * YAMNET_TAG_DIM
+    for i in range(YAMNET_TAG_DIM):
+        v = max(0.0, min(1.0, float(raw_sc[i] or 0.0)))
+        w = v * v
+        if i in YAMNET_GENERIC_TAG_INDEXES:
+            w *= 0.12
+        sharp[i] = w
+    tag = unit(sharp)
+    ac = acoustic_block(vec or [], prof)
+    return unit(
+        [math.sqrt(YAMNET_W_TAG) * x for x in tag]
+        + [math.sqrt(YAMNET_W_EMB) * x for x in emb]
+        + [math.sqrt(YAMNET_W_AC) * x for x in ac]
+    )
+
+
 # ---------------------------------------------------------------------------
 # 前向推理（自包含，避免与 preference.py 循环引用）
 # ---------------------------------------------------------------------------
@@ -424,7 +471,7 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
     # 旧的 96 维 mx 品味模型（v4/v3/v2/v1）必须触发后台无损重训，绝不能用旧权重配新特征硬算。
     if algo == 'taste_map_v5' and arch == 'v10-musicnn-native-atlas':
         return True
-    if algo == SUB_ALGO:
+    if algo in STYLE_ALGOS:
         return True
     return False
 
@@ -589,12 +636,8 @@ def _knn_weighted_sim(query_cv: Sequence[float], ref_cvs: List[Sequence[float]],
     return (num / den if den > 0 else top[0][1]), top[:3]
 
 
-def train_submodel(pos_samples: List[Dict[str, Any]],
-                   disliked_fps: set,
-                   background_cvs: List[Sequence[float]],
-                   strictness: str = 'standard') -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """训练风格参考集度量模型，返回 (weights, meta_extra)。"""
-    # 1) 清洗与差评冲突的正样本
+def _clean_style_refs(pos_samples: List[Dict[str, Any]], disliked_fps: set):
+    """清洗风格参考集：按指纹去重并剔除与全局「不喜欢」冲突的参考曲目。"""
     seen = set()
     clean, conflicts = [], []
     for s in pos_samples:
@@ -607,48 +650,63 @@ def train_submodel(pos_samples: List[Dict[str, Any]],
             continue
         seen.add(fp)
         clean.append(s)
-    if not clean:
-        return {}, {
-            'error': '所选曲目均已标记为「不喜欢」，已全部从风格参考集排除，请重新挑选该风格曲目',
-            'conflictCount': len(conflicts),
-        }
+    return clean, conflicts
 
-    rep_cvs = [s['rep']['cv'] for s in clean]
-    ref_weights = [_rating_ref_weight(s.get('rating')) for s in clean]
-    cents, assign = _choose_clusters(rep_cvs, ref_weights)
+
+def _style_refs_meta(clean: List[Dict[str, Any]], ref_weights: List[float]) -> List[Dict[str, Any]]:
+    out = []
+    for i, s in enumerate(clean):
+        title = str(s.get('title') or '').strip() or (str(s.get('path') or '').replace('\\', '/').rsplit('/', 1)[-1])
+        out.append({
+            'fp': s['fingerprint'], 'w': round(ref_weights[i], 4),
+            'title': title[:120], 'artist': str(s.get('artist') or '')[:80],
+            'rating': int(s.get('rating') or 0), 'c': 0,
+        })
+    return out
+
+
+def _train_style_metric(ref_cvs: List[Sequence[float]], ref_weights: List[float],
+                        bg_cvs: List[Sequence[float]], strictness: str,
+                        dim: int, base_refs: List[Dict[str, Any]],
+                        rng_seed: int = 777) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """单引擎风格参考集度量训练：多子簇原型 + top-k kNN + 留一/背景校准。
+
+    返回 (metric_block, stats)；metric_block 可直接序列化进 weights（MN 放顶层 / YN 放 weights['yamnet']）。
+    """
+    cents, assign = _choose_clusters(ref_cvs, ref_weights)
     k = len(cents)
 
-    # 2) 正样本留一相似度（排除自身，绝不拿“自己对自己相似度=1”骗阈值）
+    # 正样本留一相似度（排除自身，绝不拿“自己对自己相似度=1”骗阈值）
     pos_loo = []
-    for i, cv in enumerate(rep_cvs):
+    for i, cv in enumerate(ref_cvs):
         cidx = assign[i] if i < len(assign) else 0
         # 同簇其它成员构造 leave-one-out 质心；单成员簇退化到全局排除自身质心
-        same = [j for j in range(len(rep_cvs)) if assign[j] == cidx and j != i]
+        same = [j for j in range(len(ref_cvs)) if assign[j] == cidx and j != i]
         if same:
             wsum = sum(ref_weights[j] for j in same) or 1.0
-            cloo = unit([sum(ref_weights[j] * rep_cvs[j][d] for j in same) / wsum for d in range(CV_DIM)])
+            cloo = unit([sum(ref_weights[j] * ref_cvs[j][d] for j in same) / wsum for d in range(dim)])
         else:
-            cloo = _weighted_centroid(rep_cvs, ref_weights, exclude=i)
-        s_knn_loo, _ = _knn_weighted_sim(cv, rep_cvs, ref_weights, exclude_idx=i, k=8)
+            cloo = _weighted_centroid(ref_cvs, ref_weights, exclude=i)
+        s_knn_loo, _ = _knn_weighted_sim(cv, ref_cvs, ref_weights, exclude_idx=i, k=8)
         s_cent_loo = dot(cv, cloo)
         pos_loo.append(0.62 * s_knn_loo + 0.38 * s_cent_loo)
 
-    # 3) 背景相似度分布（曲库非参考曲目 + 共享差评曲目）
-    bg_cvs = list(background_cvs[:220])
-    if len(bg_cvs) < 12:
-        rng = random.Random(777)
+    # 背景相似度分布（曲库非参考曲目 + 共享差评曲目）
+    bg = list(bg_cvs[:220])
+    if len(bg) < 12:
+        rng = random.Random(rng_seed)
         for _ in range(24):
-            i = rng.randrange(len(rep_cvs))
-            j = rng.randrange(len(rep_cvs))
-            mix = [0.45 * rep_cvs[i][d] + 0.55 * rep_cvs[j][d] + rng.gauss(0, 0.012) for d in range(CV_DIM)]
-            bg_cvs.append(unit(mix))
+            i = rng.randrange(len(ref_cvs))
+            j = rng.randrange(len(ref_cvs))
+            mix = [0.45 * ref_cvs[i][d] + 0.55 * ref_cvs[j][d] + rng.gauss(0, 0.012) for d in range(dim)]
+            bg.append(unit(mix))
     bg_sims = []
-    for bcv in bg_cvs:
-        s_knn_bg, _ = _knn_weighted_sim(bcv, rep_cvs, ref_weights, exclude_idx=None, k=8)
+    for bcv in bg:
+        s_knn_bg, _ = _knn_weighted_sim(bcv, ref_cvs, ref_weights, exclude_idx=None, k=8)
         s_cent_bg = max(dot(bcv, cent) for cent in cents)
         bg_sims.append(0.62 * s_knn_bg + 0.38 * s_cent_bg)
 
-    # 4) 阈值联合校准：目标正样本召回 ≥ 0.85，最大化 tpr - fpr
+    # 阈值联合校准：目标正样本召回 ≥ 0.85，最大化 tpr - fpr
     cand = set()
     ps = sorted(pos_loo)
     bs = sorted(bg_sims)
@@ -672,72 +730,250 @@ def train_submodel(pos_samples: List[Dict[str, Any]],
     t_final = max(0.06, min(0.88, best_t))
     mean_pos = sum(pos_loo) / len(pos_loo)
     temp = max(0.035, min(0.11, (mean_pos - t_final) / 1.35))
-
-    refs_meta = []
-    for i, s in enumerate(clean):
-        title = str(s.get('title') or '').strip() or (str(s.get('path') or '').replace('\\', '/').rsplit('/', 1)[-1])
-        refs_meta.append({
-            'fp': s['fingerprint'], 'w': round(ref_weights[i], 4),
-            'title': title[:120], 'artist': str(s.get('artist') or '')[:80],
-            'rating': int(s.get('rating') or 0), 'c': int(assign[i] if i < len(assign) else 0),
-        })
-
     strictness = strictness if strictness in STRICTNESS_OFFSET else 'standard'
+    refs_meta = [dict(r, c=int(assign[i] if i < len(assign) else 0)) for i, r in enumerate(base_refs)]
+    block = {
+        'threshold': round(t_final, 5), 'temp': round(temp, 5), 'knnK': 8,
+        'centroids': [[round(v, 5) for v in c] for c in cents],
+        'refs': refs_meta, 'strictness': strictness,
+    }
+    stats = {
+        'clusterCount': k,
+        'posRecallLoO': round(best_rec, 4),
+        'bgFalseRate': round(best_fpr, 4),
+        'baseThreshold': round(t_final, 5),
+    }
+    return block, stats
+
+
+def train_submodel(pos_samples: List[Dict[str, Any]],
+                   disliked_fps: set,
+                   background_cvs: List[Sequence[float]],
+                   strictness: str = 'standard') -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """训练 MusicNN 单引擎风格参考集度量模型（v3 兼容路径），返回 (weights, meta_extra)。"""
+    clean, conflicts = _clean_style_refs(pos_samples, disliked_fps)
+    if not clean:
+        return {}, {
+            'error': '所选曲目均已标记为「不喜欢」，已全部从风格参考集排除，请重新挑选该风格曲目',
+            'conflictCount': len(conflicts),
+        }
+    rep_cvs = [s['rep']['cv'] for s in clean]
+    ref_weights = [_rating_ref_weight(s.get('rating')) for s in clean]
+    base_refs = _style_refs_meta(clean, ref_weights)
+    block, stats = _train_style_metric(rep_cvs, ref_weights, list(background_cvs or []),
+                                       strictness, CV_DIM, base_refs, 777)
+    strictness = block['strictness']
+    weights = {
+        'algo': SUB_ALGO_V3, 'modelArch': MODEL_ARCH,
+        'n_in': MAIN_IN_DIM, 'n_hidden': MAIN_HIDDEN, 'acoustic_dim': MAIN_AC_IN,
+        'concept_dim': MAIN_SEM_IN, 'W1': [], 'W2': [], 'skip_l': [], 'skip_d': [],
+        'threshold': block['threshold'], 'temp': block['temp'], 'knnK': block['knnK'],
+        'centroids': block['centroids'], 'refs': block['refs'], 'strictness': strictness,
+    }
+    meta_extra = {
+        'algo': SUB_ALGO_V3, 'modelArch': MODEL_ARCH,
+        'conflictCount': len(conflicts),
+        'conflictTitles': [str(c.get('title') or '') for c in conflicts[:5]],
+        'refCount': len(clean),
+        'clusterCount': stats['clusterCount'],
+        'posRecallLoO': stats['posRecallLoO'],
+        'bgFalseRate': stats['bgFalseRate'],
+        'baseThreshold': stats['baseThreshold'],
+        'strictness': strictness,
+    }
+    return weights, meta_extra
+
+
+def train_submodel_dual(pos_samples: List[Dict[str, Any]], disliked_fps: set,
+                        background_cvs_mn: List[Sequence[float]],
+                        background_cvs_yn: List[Sequence[float]],
+                        strictness: str = 'standard') -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """训练 MusicNN + YAMNet 双引擎交叉校验风格模型（sub_style_metric_v4）。
+
+    两个引擎各自独立完成参考集度量训练与阈值校准；打分时只有两边都投 👍 才推荐，任一没把握都弃权。
+    pos_samples 需带 rep.cv（MusicNN）、semantic_y（YAMNet 画像）、vec/profile（声学块）。
+    """
+    clean, conflicts = _clean_style_refs(pos_samples, disliked_fps)
+    if not clean:
+        return {}, {
+            'error': '所选曲目均已标记为「不喜欢」，已全部从风格参考集排除，请重新挑选该风格曲目',
+            'conflictCount': len(conflicts),
+        }
+    rep_cvs, yn_cvs = [], []
+    yn_missing = 0
+    for s in clean:
+        rep_cvs.append(s['rep']['cv'])
+        cy = build_yamnet_cv(s.get('semantic_y'), s.get('vec'), s.get('profile'))
+        if not cy:
+            yn_missing += 1
+        yn_cvs.append(cy)
+    if yn_missing:
+        return {}, {
+            'error': '有 %d 首参考曲目还没完成精细听感分析，请重新分析或检查文件后重试' % yn_missing,
+            'yamnetMissing': yn_missing,
+        }
+    ref_weights = [_rating_ref_weight(s.get('rating')) for s in clean]
+    base_refs = _style_refs_meta(clean, ref_weights)
+    mn_blk, mn_stats = _train_style_metric(rep_cvs, ref_weights, list(background_cvs_mn or []),
+                                           strictness, CV_DIM, base_refs, 777)
+    yn_blk, yn_stats = _train_style_metric(yn_cvs, ref_weights, list(background_cvs_yn or []),
+                                           strictness, YAMNET_CV_DIM, base_refs, 778)
+    strictness = mn_blk['strictness']
     weights = {
         'algo': SUB_ALGO, 'modelArch': MODEL_ARCH,
         'n_in': MAIN_IN_DIM, 'n_hidden': MAIN_HIDDEN, 'acoustic_dim': MAIN_AC_IN,
         'concept_dim': MAIN_SEM_IN, 'W1': [], 'W2': [], 'skip_l': [], 'skip_d': [],
-        'threshold': round(t_final, 5), 'temp': round(temp, 5), 'knnK': 8,
-        'centroids': [[round(v, 5) for v in c] for c in cents],
-        'refs': refs_meta, 'strictness': strictness,
+        'threshold': mn_blk['threshold'], 'temp': mn_blk['temp'], 'knnK': mn_blk['knnK'],
+        'centroids': mn_blk['centroids'], 'refs': mn_blk['refs'], 'strictness': strictness,
+        'engines': ['musicnn', 'yamnet'],
+        'yamnet': {
+            'model': 'yamnet', 'version': 'yamnet-embed-tflite-2', 'dim': YAMNET_CV_DIM,
+            'threshold': yn_blk['threshold'], 'temp': yn_blk['temp'], 'knnK': yn_blk['knnK'],
+            'centroids': yn_blk['centroids'], 'refs': yn_blk['refs'],
+        },
     }
     meta_extra = {
         'algo': SUB_ALGO, 'modelArch': MODEL_ARCH,
         'conflictCount': len(conflicts),
         'conflictTitles': [str(c.get('title') or '') for c in conflicts[:5]],
         'refCount': len(clean),
-        'clusterCount': k,
-        'posRecallLoO': round(best_rec, 4),
-        'bgFalseRate': round(best_fpr, 4),
-        'baseThreshold': round(t_final, 5),
+        'clusterCount': mn_stats['clusterCount'],
+        'posRecallLoO': mn_stats['posRecallLoO'],
+        'bgFalseRate': mn_stats['bgFalseRate'],
+        'baseThreshold': mn_stats['baseThreshold'],
         'strictness': strictness,
+        'dualEngine': True,
+        'engines': ['musicnn', 'yamnet'],
+        'yamnet': {
+            'clusterCount': yn_stats['clusterCount'],
+            'posRecallLoO': yn_stats['posRecallLoO'],
+            'bgFalseRate': yn_stats['bgFalseRate'],
+            'baseThreshold': yn_stats['baseThreshold'],
+        },
     }
     return weights, meta_extra
 
 
-def submodel_refs_with_vectors(weights: Dict[str, Any], cv_by_fp: Dict[str, Sequence[float]]) -> List[Tuple[Dict[str, Any], Sequence[float]]]:
+def mean_pairwise_similarity(cvs: List[Sequence[float]]) -> float:
+    n = len(cvs)
+    if n < 2:
+        return 1.0
+    total = 0.0
+    cnt = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            total += dot(cvs[i], cvs[j])
+            cnt += 1
+    return total / max(1, cnt)
+
+
+def _peer_top_similarity(cvs: List[Sequence[float]], k: int = 3) -> List[float]:
+    """每首曲目与最像自己的 top-k 首同伴的平均相似度（留一）。"""
+    n = len(cvs)
+    if n < 2:
+        return [1.0] * n
+    kk = min(k, n - 1)
+    out = []
+    for i in range(n):
+        sims = sorted((dot(cvs[i], cvs[j]) for j in range(n) if j != i), reverse=True)[:kk]
+        out.append(sum(sims) / len(sims))
+    return out
+
+
+def check_style_consistency(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """风格模型训练前的参考集输入一致性校验（MusicNN + YAMNet 双引擎）。
+
+    规则（用 GTZAN 100 首纯流派/混合集校准：纯流派参考集全过，明显混入异类被拦下）：
+    1. 整体内聚：参考集平均两两相似度低于门槛（或严重离群曲目占比过高）→ reason='mixed'，
+       说明像好几种风格混在一起，不列出「一键剔除」名单，引导用户自己去选曲页调整；
+    2. 严重离群：单首与最近 3 首同伴的平均相似度低于绝对底线 → reason='outliers'，列出离群曲目，
+       要求用户剔除后重训；
+    3. 通过：ok=True。
+    样本数 < 2 时视为通过（无法比较）。
+    """
+    items = list(samples or [])
+    n = len(items)
+    report: Dict[str, Any] = {
+        'ok': True, 'reason': '', 'refCount': n,
+        'cohesion': {}, 'outliers': [], 'weakest': [],
+    }
+    if n < 2:
+        return report
+    mn_cvs = [(s.get('rep') or {}).get('cv') or [] for s in items]
+    yn_cvs = [build_yamnet_cv(s.get('semantic_y'), s.get('vec'), s.get('profile')) for s in items]
+    have_yn = all(len(v) == YAMNET_CV_DIM for v in yn_cvs)
+    coh_mn = mean_pairwise_similarity(mn_cvs)
+    report['cohesion']['musicnn'] = round(coh_mn, 4)
+    coh_yn = mean_pairwise_similarity(yn_cvs) if have_yn else None
+    if coh_yn is not None:
+        report['cohesion']['yamnet'] = round(coh_yn, 4)
+    peer_mn = _peer_top_similarity(mn_cvs)
+    peer_yn = _peer_top_similarity(yn_cvs) if have_yn else None
+
+    def _brief(i: int) -> Dict[str, Any]:
+        s = items[i]
+        return {
+            'fingerprint': str(s.get('fingerprint') or ''),
+            'path': str(s.get('path') or ''),
+            'title': str(s.get('title') or '')[:120],
+            'artist': str(s.get('artist') or '')[:80],
+        }
+
+    severe = []
+    for i in range(n):
+        bad_mn = peer_mn[i] < CONSISTENCY_SEVERE_PEER
+        bad_yn = peer_yn is not None and peer_yn[i] < YAMNET_SEVERE_PEER
+        if bad_mn or bad_yn:
+            severe.append(i)
+    mixed = coh_mn < CONSISTENCY_MN_FLOOR or (coh_yn is not None and coh_yn < CONSISTENCY_YN_FLOOR)
+    if severe and len(severe) >= max(3, int(round(0.35 * n))):
+        mixed = True
+    if mixed:
+        # 给用户看几首“最不像大部队”的曲目作调整线索（整体混杂时不提供一键剔除，避免误删多数派）
+        weakest = sorted(range(n), key=lambda i: peer_mn[i])[:min(6, n)]
+        report['ok'] = False
+        report['reason'] = 'mixed'
+        report['weakest'] = [_brief(i) for i in weakest]
+        return report
+    if severe:
+        report['ok'] = False
+        report['reason'] = 'outliers'
+        report['outliers'] = [_brief(i) for i in sorted(severe, key=lambda i: peer_mn[i])[:20]]
+    return report
+
+
+def submodel_refs_with_vectors(weights: Dict[str, Any], cv_by_fp: Dict[str, Sequence[float]],
+                               dim: Optional[int] = None) -> List[Tuple[Dict[str, Any], Sequence[float]]]:
+    want = int(dim or CV_DIM)
     out = []
     for r in weights.get('refs') or []:
         fp = r.get('fp') or ''
         cv = cv_by_fp.get(fp)
-        if cv is not None and len(cv) == CV_DIM:
+        if cv is not None and len(cv) == want:
             out.append((r, cv))
     return out
 
 
-def score_submodel(weights: Dict[str, Any], cv: Sequence[float],
-                   ref_vecs: List[Tuple[Dict[str, Any], Sequence[float]]]) -> Dict[str, Any]:
-    """子模型打分：返回 vote('liked'/'uncertain'), styleMatch(0..100), refTop 等；绝不返回 disliked。"""
+def _score_metric_block(block: Dict[str, Any], q_cv: Sequence[float],
+                        ref_vecs: List[Tuple[Dict[str, Any], Sequence[float]]],
+                        strictness: str) -> Dict[str, Any]:
+    """单引擎参考集度量打分（绝不返回 disliked）。"""
     refs = list(ref_vecs)
-    strictness = weights.get('strictness') or 'standard'
-    eff_t = float(weights.get('threshold') or 0.35) + STRICTNESS_OFFSET.get(strictness, 0.0)
-    temp = max(0.02, float(weights.get('temp') or 0.06))
-    cents = weights.get('centroids') or []
-
+    eff_t = float(block.get('threshold') or 0.35) + STRICTNESS_OFFSET.get(strictness, 0.0)
+    temp = max(0.02, float(block.get('temp') or 0.06))
+    cents = block.get('centroids') or []
     ref_cvs = [rcv for _r, rcv in refs]
     ref_ws = [float(r.get('w') or 0.85) for r, _cv in refs]
     if not ref_cvs or not cents:
         # 缓存极端缺失时保守返回弃权并给合理中性分
         return {'vote': 'uncertain', 'likeScore': 50.0, 'dislikeScore': 0.0,
                 'styleMatch': 50.0, 'refTop': [], 'rawSim': 0.0}
-
-    s_knn, top3 = _knn_weighted_sim(cv, ref_cvs, ref_ws, exclude_idx=None, k=int(weights.get('knnK') or 8))
-    s_cent = max(dot(cv, c) for c in cents)
+    s_knn, top3 = _knn_weighted_sim(q_cv, ref_cvs, ref_ws, exclude_idx=None, k=int(block.get('knnK') or 8))
+    s_cent = max(dot(q_cv, c) for c in cents)
     raw_sim = 0.62 * s_knn + 0.38 * s_cent
     z = max(-12.0, min(12.0, (raw_sim - eff_t) / temp))
     p_match = _sigmoid(z)
     vote = 'liked' if p_match >= 0.5 else 'uncertain'
-
     ref_top = []
     for idx, sim in top3:
         rm = refs[idx][0]
@@ -749,6 +985,51 @@ def score_submodel(weights: Dict[str, Any], cv: Sequence[float],
     return {
         'vote': vote, 'likeScore': score_pct, 'dislikeScore': 0.0,
         'styleMatch': score_pct, 'refTop': ref_top, 'rawSim': round(raw_sim, 4),
+    }
+
+
+def score_submodel(weights: Dict[str, Any], cv: Sequence[float],
+                   ref_vecs: List[Tuple[Dict[str, Any], Sequence[float]]]) -> Dict[str, Any]:
+    """单引擎（v3）风格子模型打分：返回 vote('liked'/'uncertain'), styleMatch(0..100), refTop 等；绝不返回 disliked。"""
+    strictness = weights.get('strictness') or 'standard'
+    return _score_metric_block(weights, cv, ref_vecs, strictness)
+
+
+def score_submodel_dual(weights: Dict[str, Any], cv_mn: Sequence[float],
+                        ref_vecs_mn: List[Tuple[Dict[str, Any], Sequence[float]]],
+                        cv_yn: Optional[Sequence[float]],
+                        ref_vecs_yn: List[Tuple[Dict[str, Any], Sequence[float]]]) -> Dict[str, Any]:
+    """双引擎（v4）风格子模型打分：MusicNN 与 YAMNet 都投 👍 才推荐，任一没把握即弃权。
+
+    styleMatch 取两边里更保守的一边（两边都认可的程度），refTop 用 MusicNN 的最近参考曲目。
+    缺少 YAMNet 画像时返回弃权 + engineMissing='yamnet'（绝不在只有单边证据时给出 👍）。
+    """
+    strictness = weights.get('strictness') or 'standard'
+    mn = _score_metric_block(weights, cv_mn, ref_vecs_mn, strictness)
+    yw = weights.get('yamnet') or {}
+    if not cv_yn or not ref_vecs_yn or not yw.get('centroids'):
+        return {
+            'vote': 'uncertain', 'likeScore': 0.0, 'dislikeScore': 0.0,
+            'styleMatch': 0.0, 'refTop': mn.get('refTop') or [], 'rawSim': 0.0,
+            'dualEngine': True, 'engineMissing': 'yamnet',
+            'engines': {
+                'musicnn': {'vote': mn['vote'], 'styleMatch': mn['styleMatch'], 'rawSim': mn['rawSim']},
+                'yamnet': None,
+            },
+        }
+    yn = _score_metric_block(yw, cv_yn, ref_vecs_yn, strictness)
+    liked = mn['vote'] == 'liked' and yn['vote'] == 'liked'
+    sm = round(min(float(mn['styleMatch']), float(yn['styleMatch'])), 1)
+    return {
+        'vote': 'liked' if liked else 'uncertain',
+        'likeScore': sm, 'dislikeScore': 0.0, 'styleMatch': sm,
+        'refTop': mn.get('refTop') or [],
+        'rawSim': round((float(mn['rawSim']) + float(yn['rawSim'])) / 2.0, 4),
+        'dualEngine': True,
+        'engines': {
+            'musicnn': {'vote': mn['vote'], 'styleMatch': mn['styleMatch'], 'rawSim': mn['rawSim']},
+            'yamnet': {'vote': yn['vote'], 'styleMatch': yn['styleMatch'], 'rawSim': yn['rawSim']},
+        },
     }
 
 

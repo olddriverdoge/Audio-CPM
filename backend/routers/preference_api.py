@@ -159,6 +159,12 @@ async def pref_model_train(request: Request):
     return _biz_json(out, 400)
 
 
+async def pref_model_exclude_outliers(request: Request):
+    data = await body(request)
+    out = await run_in_threadpool(preference.exclude_model_outliers, _mid(request), data.get("paths") or [])
+    return _json(out, 200 if out.get("ok") else 400)
+
+
 async def pref_model_strictness(request: Request):
     data = await body(request)
     out = await run_in_threadpool(preference.set_model_strictness, _mid(request), data.get("strictness") or "")
@@ -369,6 +375,7 @@ routes = [
     Route('/api/preference/models/{model_id}/rename', pref_model_rename, methods=['POST']),
     Route('/api/preference/models/{model_id}/tracks', pref_model_tracks, methods=['POST']),
     Route('/api/preference/models/{model_id}/train', pref_model_train, methods=['POST']),
+    Route('/api/preference/models/{model_id}/exclude-outliers', pref_model_exclude_outliers, methods=['POST']),
     Route('/api/preference/models/{model_id}/strictness', pref_model_strictness, methods=['POST']),
     Route('/api/preference/style_rank', pref_style_rank, methods=['POST']),
     Route('/api/preference/models/{model_id}/sync', pref_model_sync, methods=['POST']),

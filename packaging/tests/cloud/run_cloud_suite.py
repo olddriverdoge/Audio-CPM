@@ -228,6 +228,12 @@ def main() -> int:
             print("Pre-installing musicnn dependency package into", deps_cache)
             res_y = deps_lib_test.install_sync("musicnn")
             print("Pre-install musicnn:", res_y.get("ok"), res_y.get("runtimeReady"), res_y.get("error") or res_y.get("note"))
+        # 0.15.0 风格模型双引擎：云端回归同样预装 YAMNet 精细听感引擎
+        vy2 = deps_lib_test.verify_package("yamnet", do_hash=False)
+        if not (vy2.get("installed") and vy2.get("runtimeReady", True)):
+            print("Pre-installing yamnet dependency package into", deps_cache)
+            res_y2 = deps_lib_test.install_sync("yamnet")
+            print("Pre-install yamnet:", res_y2.get("ok"), res_y2.get("runtimeReady"), res_y2.get("error") or res_y2.get("note"))
     except Exception as exc:
         print(f"WARN musicnn pre-install failed: {type(exc).__name__}: {exc}")
 
