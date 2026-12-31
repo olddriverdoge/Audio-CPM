@@ -2677,7 +2677,7 @@ class PreferenceStore:
             "posRecallLoO": meta.get("posRecallLoO"),
             "bgFalseRate": meta.get("bgFalseRate"),
             "algo": algo,
-            "isTaste": bool(algo in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO)),
+            "isTaste": bool(algo in ((taste_model.TASTE_ALGO,) + taste_model.LEGACY_TASTE_ALGOS)),
             "seedCount": int(meta.get("seedCount") or 0),
             "negClusterCount": int(meta.get("negClusterCount") or 0),
             "looseLikeCount": int(meta.get("looseLikeCount") or 0),
@@ -3187,6 +3187,32 @@ class PreferenceStore:
             _log("background cvs failed: %s" % e)
         return cvs
 
+    def _background_taste_samples(self, exclude_fps: set, limit: int = 160) -> List[Dict[str, Any]]:
+        """取曲库里已分析语义画像但未参与本轮标注的普通歌曲，供原生高维品味做簇命名基线与待定率自检。"""
+        out: List[Dict[str, Any]] = []
+        try:
+            with _conn() as c:
+                rows = c.execute(
+                    "SELECT fingerprint, packed, created_at FROM semantic_profiles "
+                    "WHERE model=? AND version=? ORDER BY created_at DESC LIMIT 600",
+                    (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchall()
+                for r in rows:
+                    fp = str(r["fingerprint"] or "")
+                    if not fp or fp in exclude_fps:
+                        continue
+                    sem = _unpack_semantic_profile(r["packed"], float(r["created_at"] or 0.0))
+                    if not sem or not sem.get("emb"):
+                        continue
+                    got = self._get_embedding(c, fp)
+                    vec = got[0] if got else []
+                    prof = got[1] if got else {}
+                    out.append({"fingerprint": fp, "semantic": sem, "vec": vec or [], "profile": prof or {}})
+                    if len(out) >= max(1, int(limit)):
+                        break
+        except Exception as e:
+            _log("background taste samples failed: %s" % e)
+        return out
+
     def _load_full_model(self, mid: int) -> Optional[Dict[str, Any]]:
         with _conn() as c:
             r = c.execute("SELECT * FROM models WHERE id=?", (int(mid),)).fetchone()
@@ -3230,9 +3256,12 @@ class PreferenceStore:
                 "has_pos": bool(meta.get("has_pos")), "has_neg": bool(meta.get("has_neg")),
                 "arch": "legacy", "ref_vecs": [],
             }
-            old_taste_ok = (kind == "main" and w.get("algo") in
-                            (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO))
-            if pref_models.is_v5_model(m) or old_taste_ok:
+            is_legacy_taste = (kind == "main" and w.get("algo") in taste_model.LEGACY_TASTE_ALGOS)
+            if is_legacy_taste:
+                # 旧 96 维 mx 权重与新的原生高维特征维度/语义都不同，过渡期绝不参与打分；
+                # 自动升级完成前统一保持待定，避免新旧向量错位硬算。
+                item["arch"] = "pending_upgrade"
+            elif pref_models.is_v5_model(m) or (kind == "main" and w.get("algo") == taste_model.TASTE_ALGO):
                 if kind == "sub" and w.get("algo") == pref_models.SUB_ALGO:
                     cv_map: Dict[str, List[float]] = {}
                     fps = [str(r.get("fp") or "") for r in (w.get("refs") or []) if r.get("fp")]
@@ -3247,7 +3276,7 @@ class PreferenceStore:
                     item["arch"] = "sub_v5"
                     item["ref_vecs"] = pref_models.submodel_refs_with_vectors(w, cv_map)
                 elif kind == "main":
-                    if w.get("algo") in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO):
+                    if w.get("algo") == taste_model.TASTE_ALGO:
                         item["arch"] = "main_v6"
                     else:
                         item["arch"] = "main_v5"
@@ -3258,6 +3287,9 @@ class PreferenceStore:
                 item["a_dim"] = int(meta.get("acoustic_dim") or w.get("acoustic_dim") or 48)
                 item["k_dim"] = int(meta.get("concept_dim") or w.get("concept_dim") or semantic_lib.concept_dim())
             ctx.append(item)
+        # 旧品味模型等待升级期间只保留待定主模型票，不让风格子模型或旧主模型给出误导性结论
+        if any(x.get("arch") == "pending_upgrade" for x in ctx):
+            ctx = [x for x in ctx if x.get("arch") == "pending_upgrade"]
         with self._rescore_lock:
             if len(self._voter_ctx_cache) > 16:
                 self._voter_ctx_cache.clear()
@@ -3269,8 +3301,19 @@ class PreferenceStore:
         vote_detail: List[Dict[str, Any]] = []
         for vc in vctx_list:
             w, arch = vc["w"], vc["arch"]
-            if arch == "main_v6":
-                tr = taste_model.score_taste(w, rep.get("mx") or [])
+            if arch == "pending_upgrade":
+                vote_detail.append({
+                    "id": vc["id"], "name": vc["name"], "kind": "main", "vote": "uncertain",
+                    "likeScore": 50.0, "dislikeScore": 50.0, "ver": vc["version"],
+                    "explainKind": "uncertain",
+                    "explain": "品味模型正在按新的声音理解方式升级，这首歌先保持待定，升级完成后会自动重新判断",
+                })
+            elif arch == "main_v6":
+                if w.get("nativeMode") and isinstance(w.get("native"), dict):
+                    qv = pref_models.build_native(sem or {}, prof, vec or [], w.get("native"))
+                else:
+                    qv = rep.get("mx") or []
+                tr = taste_model.score_taste(w, qv)
                 vote_detail.append({
                     "id": vc["id"], "name": vc["name"], "kind": "main", "vote": tr["vote"],
                     "likeScore": tr["likeScore"], "dislikeScore": tr["dislikeScore"],
@@ -3396,7 +3439,7 @@ class PreferenceStore:
         m = self._load_full_model(mid) if mid else None
         if not m or (m.get("kind") or "main") != "main":
             return None
-        if (m.get("weights") or {}).get("algo") not in (taste_model.TASTE_ALGO, taste_model.OLD_TASTE_ALGO):
+        if (m.get("weights") or {}).get("algo") not in ((taste_model.TASTE_ALGO,) + taste_model.LEGACY_TASTE_ALGOS):
             return None
         return m
 
@@ -4051,8 +4094,11 @@ class PreferenceStore:
                                           "message": "整理「%s」的多风格簇记忆…" % (name or "品味模型"),
                                           "done": len(samples), "total": len(labels)})
                 vtag = "v%d" % int(started)
+                bg_samples = self._background_taste_samples(
+                    {str(s.get("fingerprint") or "") for s in samples})
                 weights, meta_extra = taste_model.train_taste_map(
-                    samples, prev_weights=(model.get("weights") or {}), vtag=vtag)
+                    samples, prev_weights=(model.get("weights") or {}), vtag=vtag,
+                    background=bg_samples)
                 meta = {
                     "encoder": MODEL_VERSION,
                     "modelArch": taste_model.TASTE_ARCH,

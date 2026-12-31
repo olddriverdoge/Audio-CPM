@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Audio-CPM 品味模型（v7 风格图鉴）：个体锚点 + 共识风格簇 + 相对喜恶边界。
+"""Audio-CPM 品味模型（v10 原生高维）：个体锚点 + 共识风格簇 + 显式待定边界。
 
 设计原则（对应产品共识「求同存异」）：
 - 每首歌永远保留为个体锚点（个体相似度参与打分），不会被强行塞进某个风格；
@@ -20,10 +20,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import pref_models
 
-TASTE_ALGO = 'taste_map_v4'
-OLD_TASTE_ALGO = 'taste_map_v3'
-OLDER_TASTE_ALGOS = ('taste_map_v2', 'taste_map_v1')
-TASTE_ARCH = 'v9-musicnn-centered-atlas'
+TASTE_ALGO = 'taste_map_v5'
+OLD_TASTE_ALGO = 'taste_map_v4'
+OLDER_TASTE_ALGOS = ('taste_map_v3', 'taste_map_v2', 'taste_map_v1')
+LEGACY_TASTE_ALGOS = (OLD_TASTE_ALGO,) + OLDER_TASTE_ALGOS
+TASTE_ARCH = 'v10-musicnn-native-atlas'
 KNN_K = 8
 JOIN_T = 0.72            # 新歌归入已有簇的门槛（簇主题相似度）
 LOCAL_T = 0.68           # 新歌与簇内具体成员的最高相似度门槛（要求有真实共同点）
@@ -111,11 +112,21 @@ def _anchor_weight(kind: str, rating: Any) -> float:
     return 0.88
 
 
-def _member_from_sample(s: Dict[str, Any], kind: str) -> Dict[str, Any]:
+def _sample_vector(s: Dict[str, Any], stats: Optional[Dict[str, Any]]) -> List[float]:
+    """取曲目在原生高维空间的向量；纯算法单测可用预先放好的 rep.nv / rep.mx 兼容。"""
+    if stats is not None:
+        # 原生模式下所有样本必须同一维度 919：缺语义的样本只用声学块占位，绝不回退 96 维 mx
+        return pref_models.build_native(s.get('semantic') or {}, s.get('profile'), s.get('vec'), stats)
     rep = s.get('rep') or {}
-    v = rep.get('mx')
-    if not v:
-        v = pref_models.build_rep(s.get('vec') or [], s.get('profile') or {}, s.get('semantic') or {})['mx']
+    v = rep.get('nv') or rep.get('mx')
+    if v:
+        return list(v)
+    return list(pref_models.build_rep(s.get('vec') or [], s.get('profile') or {}, s.get('semantic') or {})['mx'])
+
+
+def _member_from_sample(s: Dict[str, Any], kind: str,
+                        stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    v = _sample_vector(s, stats)
     w = _anchor_weight(kind, s.get('rating'))
     out = {
         'fp': str(s.get('fingerprint') or ''), 'w': round(w, 3),
@@ -123,9 +134,12 @@ def _member_from_sample(s: Dict[str, Any], kind: str) -> Dict[str, Any]:
         'title': str(s.get('title') or '')[:100], 'artist': str(s.get('artist') or '')[:60],
         'v': _rounded(_unit(v)),
     }
-    if kind == 'like':
+    # 喜欢与避雷簇都必须带概念/画像，否则避雷簇命名永远退化成词表第一个“琴键/琴声”
+    if stats is not None and isinstance(s.get('semantic'), dict) and (s.get('semantic') or {}).get('scores'):
+        out['_c'] = pref_models.native_concept_prominence(s.get('semantic'), stats)
+    else:
         out['_c'] = list(s.get('concepts') or [])
-        out['_prof'] = dict(s.get('profile') or {})
+    out['_prof'] = dict(s.get('profile') or {})
     return out
 
 
@@ -448,12 +462,34 @@ def score_taste(weights: Dict[str, Any], qv: Sequence[float],
     dt, di, ds, best_d = _evidence_prepared(qv, neg_cs, neg_anchors, knn_k=k)
     has_like = bool(like_anchors)
     has_dislike = bool(neg_anchors)
+    # 原始语义空间余弦相似度直接判定：100 标签 + 753 音色嵌入本身就带绝对语义尺度
+    # （同风格通常 0.85+，跨风格 0.2~0.5），不再按曲库背景做相对 z 换算——
+    # 否则曲库里普通歌和喜欢的歌同风格时，会把真正喜欢的歌也压成“待定”。
     vote = _vote_from_scores(ls, ds, th, has_like, has_dislike)
 
     t_l = float(th.get('tLike') or DEFAULT_TLIKE)
     t_d = float(th.get('tDislike') or DEFAULT_TDISLIKE)
-    lp = _sigmoid((ls - t_l) / TEMP) if has_like else 0.0
-    dp = _sigmoid((ds - t_d) / TEMP) if has_dislike else 0.0
+    margin_th = max(0.0, float(th.get('margin') if th.get('margin') is not None else DEFAULT_MARGIN))
+    temp = TEMP
+    # 展示概率必须与最终投票一致：两类证据都存在时，用「领先另一边多少」映射成互补概率，
+    # 避免出现“不喜欢 91 分却投喜欢”的矛盾观感；待定则明确显示 50/50。
+    if has_like and has_dislike:
+        if vote == 'liked':
+            lp = _sigmoid(((ls - ds) - margin_th) / temp)
+            dp = 1.0 - lp
+        elif vote == 'disliked':
+            dp = _sigmoid(((ds - ls) - margin_th) / temp)
+            lp = 1.0 - dp
+        else:
+            lp = dp = 0.5
+    elif has_like:
+        lp = _sigmoid((ls - t_l) / temp)
+        dp = 0.0
+    elif has_dislike:
+        dp = _sigmoid((ds - t_d) / temp)
+        lp = 0.0
+    else:
+        lp = dp = 0.0
 
     # 解释来源：簇主题证据占优 → 引用成熟风格名；个体证据占优 → 如实说明未成风格。
     theme_l = lt if best_l else 0.0
@@ -582,10 +618,44 @@ def _two_split(members: List[Dict[str, Any]]) -> Optional[Tuple[List[Dict[str, A
     return g0, g1
 
 
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    n = len(sorted_vals)
+    if n <= 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, q)) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _robust_center_scale(vals: Sequence[float]) -> Tuple[float, float]:
+    xs = sorted(float(x) for x in vals)
+    if len(xs) < 3:
+        return 0.0, 1.0
+    med = _percentile(xs, 0.5)
+    iqr = _percentile(xs, 0.75) - _percentile(xs, 0.25)
+    # 稳健标准差，并设下限避免极窄分布把 z 放大到失真
+    return med, max(0.08, iqr / 1.349)
+
+
+def _pair_vote(pair: Tuple[float, float], th: Dict[str, float], has_l: bool, has_d: bool) -> str:
+    return _vote_from_scores(float(pair[0]), float(pair[1]), th, has_l, has_d)
+
+
 def _calibrate(likes: List[Dict[str, Any]], dislikes: List[Dict[str, Any]],
                like_clusters: List[Dict[str, Any]], neg_clusters: List[Dict[str, Any]],
-               knn_k: int = KNN_K) -> Tuple[Dict[str, float], Dict[str, Any]]:
-    """留一法阈值校准：喜欢/差评锚点各自排除自身后计算 ls/ds，再在网格上选三参数。"""
+               knn_k: int = KNN_K, bg_vecs: Optional[List[Sequence[float]]] = None
+               ) -> Tuple[Dict[str, float], Dict[str, Any]]:
+    """留一法校准原生语义空间的绝对相似度阈值与对称间隔。
+
+    - 喜欢/不喜欢分别在自己的同类留一证据上选阈值（尽量覆盖同类，允许少量因没有同类
+      证据而落空）；同时出现的两边证据必须拉开 margin 才下硬判定，中间带与证据弱时待定。
+    - 背景歌只用于自检统计（看普通曲库歌里有多少仍保持待定），不参与阈值归一化：
+      普通歌若本来就像某个喜欢簇，模型判喜欢是合理的，不应为了制造待定而把它压下去。
+    """
     pos_pairs: List[Tuple[float, float]] = []
     for m in likes:
         qv = m.get('v') or []
@@ -599,55 +669,86 @@ def _calibrate(likes: List[Dict[str, Any]], dislikes: List[Dict[str, Any]],
         _, _, ds, _ = _evidence_prepared(qv, neg_clusters, dislikes, exclude_fp=m.get('fp') or '', knn_k=knn_k)
         neg_pairs.append((ls, ds))
 
+    bg_pairs: List[Tuple[float, float]] = []
+    for v in (bg_vecs or []):
+        if not v:
+            continue
+        try:
+            _, _, ls, _ = _evidence_prepared(v, like_clusters, likes, knn_k=knn_k)
+            _, _, ds, _ = _evidence_prepared(v, neg_clusters, dislikes, knn_k=knn_k)
+        except Exception:
+            continue
+        bg_pairs.append((ls, ds))
+
     def candidates(vals: List[float], dflt: float) -> List[float]:
-        s = sorted(vals)
-        out = {round(dflt, 2), round(max(0.25, min(0.9, dflt * 0.9)), 2), round(min(0.95, dflt * 1.1), 2)}
-        if s:
-            for q in (0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8):
-                out.add(round(s[min(len(s) - 1, int(q * (len(s) - 1)))], 3))
+        ss = sorted(vals)
+        out = {round(dflt, 2)}
+        if ss:
+            for q in (0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8):
+                out.add(round(_percentile(ss, q), 3))
+        for t in (0.42, 0.50, 0.56, 0.62, 0.68, 0.74, 0.78, 0.82, 0.86, 0.90):
+            out.add(t)
         return sorted(out)
 
     like_vals = [p[0] for p in pos_pairs] + [p[0] for p in neg_pairs]
     dis_vals = [p[1] for p in pos_pairs] + [p[1] for p in neg_pairs]
     t_l_cands = candidates(like_vals, DEFAULT_TLIKE) if pos_pairs else [DEFAULT_TLIKE]
     t_d_cands = candidates(dis_vals, DEFAULT_TDISLIKE) if neg_pairs else [DEFAULT_TDISLIKE]
+    margins = [0.03, 0.06, 0.10, 0.15, 0.20, 0.28]
 
-    def acc_for(tl: float, td: float, mg: float) -> Tuple[float, float, float]:
+    has_l = bool(pos_pairs)
+    has_d = bool(neg_pairs)
+
+    def acc_for(tl: float, td: float, mg: float) -> Tuple[float, float, float, float]:
         th = {'tLike': tl, 'tDislike': td, 'margin': mg}
-        lr = sum(1 for ls, ds in pos_pairs if _vote_from_scores(ls, ds, th, True, bool(neg_pairs)) == 'liked') / max(1, len(pos_pairs))
-        dr = sum(1 for ls, ds in neg_pairs if _vote_from_scores(ls, ds, th, bool(pos_pairs), True) == 'disliked') / max(1, len(neg_pairs))
-        l_wrong = sum(1 for ls, ds in pos_pairs if _vote_from_scores(ls, ds, th, True, bool(neg_pairs)) == 'disliked') / max(1, len(pos_pairs))
-        d_wrong = sum(1 for ls, ds in neg_pairs if _vote_from_scores(ls, ds, th, bool(pos_pairs), True) == 'liked') / max(1, len(neg_pairs))
+        lr = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'liked') / max(1, len(pos_pairs))
+        dr = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'disliked') / max(1, len(neg_pairs))
+        l_wrong = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'disliked') / max(1, len(pos_pairs))
+        d_wrong = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'liked') / max(1, len(neg_pairs))
         recall_term = (lr if pos_pairs else 1.0) + (dr if neg_pairs else 1.0)
-        score = recall_term - 1.2 * (l_wrong + d_wrong)
-        score -= 0.8 * max(0.0, 0.85 - lr) if pos_pairs else 0.0
-        score -= 0.8 * max(0.0, 0.85 - dr) if neg_pairs else 0.0
-        return score, lr, dr
+        score = recall_term - 2.0 * (l_wrong + d_wrong)
+        if pos_pairs:
+            score -= 0.8 * max(0.0, 0.80 - lr)
+        if neg_pairs:
+            score -= 0.8 * max(0.0, 0.80 - dr)
+        bg_unc = sum(1 for p in bg_pairs if _pair_vote(p, th, True, True) == 'uncertain') / len(bg_pairs) if bg_pairs else 0.0
+        return score, lr, dr, bg_unc
 
     best = (DEFAULT_TLIKE, DEFAULT_TDISLIKE, DEFAULT_MARGIN)
     best_score = -1e9
-    if not pos_pairs and not neg_pairs:
-        return {'tLike': DEFAULT_TLIKE, 'tDislike': DEFAULT_TDISLIKE, 'margin': DEFAULT_MARGIN}, {}
-    margins = (0.0, 0.015, 0.02, 0.03, 0.05, 0.08, 0.12, 0.16)
-    for tl in t_l_cands:
-        for td in t_d_cands:
-            for mg in margins:
-                sc, lr, dr = acc_for(tl, td, mg)
-                # 分数相同时用轻量正则挑选更稳的中位阈值（避免把阈值极端推到上限），margin 偏小更少误伤
-                sel = sc - 0.002 * abs(tl - 0.66) - 0.002 * abs(td - 0.68) - 0.015 * mg
-                if sel > best_score + 1e-9 or (abs(sel - best_score) <= 1e-9 and (tl, td, -mg) < (best[0], best[1], -best[2])):
-                    best_score, best = sel, (tl, td, mg)
-    th = {'tLike': round(min(0.86, float(best[0])), 3),
-          'tDislike': round(min(0.88, float(best[1])), 3),
-          'margin': round(float(best[2]), 3)}
-    lr = sum(1 for ls, ds in pos_pairs if _vote_from_scores(ls, ds, th, True, bool(neg_pairs)) == 'liked') / max(1, len(pos_pairs))
-    mr = sum(1 for ls, ds in pos_pairs if _vote_from_scores(ls, ds, th, True, bool(neg_pairs)) == 'disliked') / max(1, len(pos_pairs))
-    dr = sum(1 for ls, ds in neg_pairs if _vote_from_scores(ls, ds, th, bool(pos_pairs), True) == 'disliked') / max(1, len(neg_pairs))
-    fr = sum(1 for ls, ds in neg_pairs if _vote_from_scores(ls, ds, th, bool(pos_pairs), True) == 'liked') / max(1, len(neg_pairs))
+    if pos_pairs or neg_pairs:
+        for tl in t_l_cands:
+            for td in t_d_cands:
+                for mg in margins:
+                    sc, _lr, _dr, _bu = acc_for(tl, td, mg)
+                    # 轻惩罚阈值漂移与过大 margin，避免只有少量样本时把门槛推到极端
+                    sel = sc - 0.004 * abs(tl - 0.66) - 0.004 * abs(td - 0.66) - 0.015 * mg
+                    if sel > best_score + 1e-9 or (abs(sel - best_score) <= 1e-9 and
+                                                  (tl, td, -mg) < (best[0], best[1], -best[2])):
+                        best_score, best = sel, (tl, td, mg)
+    th = {'tLike': round(float(best[0]), 3), 'tDislike': round(float(best[1]), 3),
+          'margin': round(float(best[2]), 3), 'mode': 'raw'}
+    lr = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'liked') / max(1, len(pos_pairs))
+    mr = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'disliked') / max(1, len(pos_pairs))
+    dr = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'disliked') / max(1, len(neg_pairs))
+    fr = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'liked') / max(1, len(neg_pairs))
+    lu = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'uncertain') / max(1, len(pos_pairs))
+    du = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'uncertain') / max(1, len(neg_pairs))
+    bg_unc = 0.0
+    bg_like = 0.0
+    bg_dis = 0.0
+    if bg_pairs:
+        bg_unc = sum(1 for p in bg_pairs if _pair_vote(p, th, True, True) == 'uncertain') / len(bg_pairs)
+        bg_like = sum(1 for p in bg_pairs if _pair_vote(p, th, True, True) == 'liked') / len(bg_pairs)
+        bg_dis = sum(1 for p in bg_pairs if _pair_vote(p, th, True, True) == 'disliked') / len(bg_pairs)
     check = {
         'likeRecall': round(lr, 3), 'likeMisjudgedAsDislike': round(mr, 3),
         'dislikeRecall': round(dr, 3), 'dislikeMisjudgedAsLike': round(fr, 3),
-        'posPairs': len(pos_pairs), 'negPairs': len(neg_pairs),
+        'likeUncertain': round(lu, 3), 'dislikeUncertain': round(du, 3),
+        'bgUncertainRate': round(bg_unc, 3), 'bgLikeRate': round(bg_like, 3),
+        'bgDislikeRate': round(bg_dis, 3),
+        'posPairs': len(pos_pairs), 'negPairs': len(neg_pairs), 'bgPairs': len(bg_pairs),
+        'mode': 'raw',
     }
     return th, check
 
@@ -657,7 +758,8 @@ def recalibrate(weights: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, An
     dislikes = _all_anchors(weights, 'dislike')
     like_cs = _active_clusters(weights, 'like')
     neg_cs = _active_clusters(weights, 'negClusters')
-    th, check = _calibrate(likes, dislikes, like_cs, neg_cs, knn_k=int(weights.get('knnK') or KNN_K))
+    th, check = _calibrate(likes, dislikes, like_cs, neg_cs,
+                           knn_k=int(weights.get('knnK') or KNN_K))
     if not dislikes:
         check.setdefault('dislikeRecall', 0.0)
     weights['thresholds'] = th
@@ -680,10 +782,14 @@ def _local_support(member: Dict[str, Any], cluster: Dict[str, Any]) -> float:
 def _adaptive_thresholds(members: List[Dict[str, Any]]) -> Tuple[float, float]:
     """按当前用户同类曲目的相似度分布标定成簇连接/内聚门槛（q75 钳位在 0.62..0.82）。
 
-    去基线后的特征空间仍会因曲库风格跨度而异：只用固定 0.72 时，小众/跨度大的曲库可能
-    永远长不出簇；这里取同类锚点两两相似度的上四分位作为连接门槛，再限幅在保守区间。
+    原生 MusicNN 100 标签 + 音色嵌入空间里，同风格通常 0.85+、跨风格 0.2~0.5；
+    仍取同类锚点上四分位自适应并限幅在保守区间，避免小众或跨度大的曲库长不出簇。
     """
     vecs = [m.get('v') or [] for m in members if len(m.get('v') or []) >= 8]
+    # 防止大曲库 O(n^2) 采样拖慢手机训练：超过 140 首时用确定性等距子集估计阈值
+    if len(vecs) > 140:
+        step = len(vecs) / 140.0
+        vecs = [vecs[int(i * step)] for i in range(140)]
     sims: List[float] = []
     for i in range(len(vecs)):
         for j in range(i + 1, len(vecs)):
@@ -737,24 +843,62 @@ def _grow_clusters(pool: List[Dict[str, Any]], kind: str, existing: List[Dict[st
 
 def train_taste_map(samples: List[Dict[str, Any]],
                     prev_weights: Optional[Dict[str, Any]] = None,
-                    vtag: str = '') -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """训练品味模型：保留个体锚点，保守聚簇；风格由模型自决，人工只保留簇改名。"""
+                    vtag: str = '',
+                    background: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """训练品味模型：保留个体锚点，保守聚簇；风格由模型自决，人工只保留簇改名。
+
+    background: 曲库里未打标签的普通歌曲（semantic/vec/profile），只参与：
+      1) 计算逐标签均值/标准差，供簇命名时挑选“相对你曲库更突出”的声音概念；
+      2) 自检统计普通曲库歌里有多少保持待定（只报告，不参与阈值校准）。
+    不参与锚点/聚簇，也不改变原生向量本身。
+    """
     prev_raw = prev_weights if isinstance(prev_weights, dict) else {}
     prev_is_new = prev_raw.get('algo') == TASTE_ALGO
-    prev_is_old = prev_raw.get('algo') in (OLD_TASTE_ALGO,) + OLDER_TASTE_ALGOS
+    prev_is_old = prev_raw.get('algo') in LEGACY_TASTE_ALGOS
     prev = prev_raw if prev_is_new else {}
     overrides_in = prev_raw.get('overrides') if isinstance(prev_raw.get('overrides'), dict) else {}
     overrides = {'names': dict(overrides_in.get('names') or {})}
 
-    like_samples = [s for s in samples if s.get('kind') == 'like' and (s.get('rep') or {}).get('mx')]
-    dis_samples = [s for s in samples if s.get('kind') == 'dislike' and (s.get('rep') or {}).get('mx')]
-    likes = [_member_from_sample(s, 'like') for s in like_samples]
-    dislikes = [_member_from_sample(s, 'dislike') for s in dis_samples]
+    def usable(s: Dict[str, Any]) -> bool:
+        if not isinstance(s, dict):
+            return False
+        sem = s.get('semantic')
+        if isinstance(sem, dict) and len(sem.get('emb') or []) >= pref_models.EMB_DIM:
+            return True
+        rep = s.get('rep') or {}
+        return bool(rep.get('nv') or rep.get('mx'))
+
+    like_samples = [s for s in samples if s.get('kind') == 'like' and usable(s)]
+    dis_samples = [s for s in samples if s.get('kind') == 'dislike' and usable(s)]
+    labeled_fps = {str(s.get('fingerprint') or '') for s in like_samples + dis_samples}
+    bg_list = [b for b in (background or []) if isinstance(b, dict) and
+               str(b.get('fingerprint') or '') not in labeled_fps]
+    # 控制训练耗时：背景最多取 160 首（按调用方顺序，通常按最近分析时间倒序）
+    bg_list = bg_list[:160]
+    sem_pool: List[Optional[Dict[str, Any]]] = []
+    for s in like_samples + dis_samples:
+        if isinstance(s.get('semantic'), dict):
+            sem_pool.append(s.get('semantic'))
+    for b in bg_list:
+        if isinstance(b.get('semantic'), dict):
+            sem_pool.append(b.get('semantic'))
+    stats = pref_models.native_stats(sem_pool)
+    likes = [_member_from_sample(s, 'like', stats) for s in like_samples]
+    dislikes = [_member_from_sample(s, 'dislike', stats) for s in dis_samples]
     dis_fps = {m['fp'] for m in dislikes}
     likes = [m for m in likes if m['fp'] not in dis_fps]
     like_fps = {m['fp'] for m in likes}
     like_map = {m['fp']: m for m in likes}
     dis_map = {m['fp']: m for m in dislikes}
+    bg_vecs: List[List[float]] = []
+    for b in bg_list:
+        if stats is not None:
+            v = pref_models.build_native(b.get('semantic') or {}, b.get('profile'), b.get('vec'), stats)
+        else:
+            rep = b.get('rep') or {}
+            v = rep.get('nv') or rep.get('mx') or []
+        if v and len(v) >= 8:
+            bg_vecs.append(list(v))
 
     next_id = _next_num(prev_raw)
     retired_history: List[Dict[str, Any]] = list(prev_raw.get('retiredClusters') or [])[-40:]
@@ -1031,9 +1175,13 @@ def train_taste_map(samples: List[Dict[str, Any]],
     # ---------- 9) 阈值校准（留一，排除查询自身） ----------
     likes_all = [m for c in new_like for m in (c.get('members') or [])] + loose_likes
     dis_all = [m for c in new_neg for m in (c.get('members') or [])] + loose_dis
-    thresholds, self_check = _calibrate(likes_all, dis_all, new_like, new_neg, knn_k=KNN_K)
+    thresholds, self_check = _calibrate(
+        likes_all, dis_all, new_like, new_neg, knn_k=KNN_K, bg_vecs=bg_vecs)
     if not dislikes:
         self_check.setdefault('dislikeRecall', 0.0)
+    feat_dim = len((likes_all[0].get('v') if likes_all else []) or (dis_all[0].get('v') if dis_all else []) or [])
+    self_check['featureDim'] = int(feat_dim)
+    self_check['nativeMode'] = bool(stats is not None and feat_dim == pref_models.NATIVE_DIM)
 
     weights = {
         'algo': TASTE_ALGO, 'modelArch': TASTE_ARCH,
@@ -1041,12 +1189,14 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'looseLikes': loose_likes, 'looseDislikes': loose_dis,
         'retiredClusters': retired_history[-40:],
         'thresholds': thresholds, 'knnK': KNN_K,
+        'native': stats if self_check['nativeMode'] else None,
+        'nativeMode': bool(self_check['nativeMode']),
         'clusterThresholds': {'likeLink': like_link_t, 'likeCohesion': like_coh_t,
                               'negLink': neg_link_t, 'negCohesion': neg_coh_t},
         'overrides': overrides, 'nextId': next_id,
         'trainedV': vtag,
-        'n_in': pref_models.MAIN_IN_DIM, 'n_hidden': 8,
-        'acoustic_dim': pref_models.MAIN_AC_IN, 'concept_dim': pref_models.MAIN_SEM_IN,
+        'n_in': pref_models.NATIVE_DIM if self_check['nativeMode'] else pref_models.MAIN_IN_DIM, 'n_hidden': 8,
+        'acoustic_dim': pref_models.AC_DIM, 'concept_dim': pref_models.NATIVE_TAG_DIM,
     }
     meta_extra = {
         'algo': TASTE_ALGO, 'modelArch': TASTE_ARCH,
@@ -1066,9 +1216,11 @@ def train_taste_map(samples: List[Dict[str, Any]],
         'changeSummary': changes,
         'thresholds': thresholds,
         'clusterThresholds': weights.get('clusterThresholds'),
-        'embedding_dim': 128, 'embedding_dim_max': 128,
-        'model_in_dim': pref_models.MAIN_IN_DIM,
-        'acoustic_dim': pref_models.MAIN_AC_IN, 'concept_dim': pref_models.MAIN_SEM_IN,
+        'embedding_dim': pref_models.EMB_DIM, 'embedding_dim_max': pref_models.EMB_DIM,
+        'model_in_dim': weights.get('n_in'),
+        'acoustic_dim': pref_models.AC_DIM, 'concept_dim': pref_models.NATIVE_TAG_DIM,
+        'featureDim': self_check.get('featureDim'),
+        'nativeMode': bool(self_check.get('nativeMode')),
         'hidden_dim': 8,
         'semantic_version': 'musicnn-dual-tflite-1',
         'rep_feature_version': pref_models.FEATURE_VERSION,

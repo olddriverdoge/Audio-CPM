@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Audio-CPM 音乐模型核心算法层（纯 Python 标准库，无 numpy/torch 依赖）。
 
-0.13.1 / v9 MusicNN 去基线架构：
+0.14.0 / v10 MusicNN 原生高维架构：
 1. 多模态曲目表征 cv（851 维单位向量，点积即余弦相似度）：
    - MusicNN 双词表（MTT+MSD）753 维音色表征（mean/max pool 球面归一融合）15%；
    - 32 维四组可读语义概念（乐器 10 / 人声 4 / 风格 10 / 情绪 8）共 75%（乐器 25% + 人声 10% + 风格 25% + 情绪 15%）；
@@ -10,8 +10,9 @@
 2. 子模型 = 风格参考集度量模型 `sub_style_metric_v3`（只推荐不排斥）：
    - 参考集度量 + 多子簇原型 + top-k kNN + 留一/背景校准，支持宽松/标准/严格三档阈值平移；
    - 输出 styleMatch 与 topRefs，绝不投 👎。
-3. 品味主体在 backend/taste_model.py（`taste_map_v4` / `v9-musicnn-centered-atlas`）：
-   - 个体锚点 + 保守多风格簇 + 相对差评边界（👎 需 ≥ max(0.02, margin) 明显反超），只有品味模型可投 👎。
+3. 品味主体（`taste_map_v5` / `v10-musicnn-native-atlas`）不再走 96 维 mx 通道：
+   - 直接把 MusicNN 100 维原始标签概率 + 753 维逐曲去均值音色嵌入 + 66 维低权重声学拼接为 919 维单位向量；
+   - 个体锚点 + 保守多风格簇 + 绝对语义相似度对称边界与显式待定带，只有品味模型可投 👎。
 4. 统一投票聚合 aggregate_votes 保持唯一口径，避免分析缓存与重新分析分叉。
 """
 import math
@@ -39,7 +40,7 @@ MAIN_HIDDEN = 24
 
 SUB_ALGO = 'sub_style_metric_v3'
 OLD_SUB_ALGO = 'sub_style_metric_v2'
-FEATURE_VERSION = 'musicnn-centered-v2'
+FEATURE_VERSION = 'musicnn-native-v3'
 MAIN_ALGO = 'main_mlp_v6'
 
 # 主权重：乐器 25% + 人声 10% = 35%；风格 25%；情绪 15%；黑盒音色 15%；技术声学 10%
@@ -96,6 +97,14 @@ def _build_sparse_proj(n_out: int, n_in: int, taps: int, seed: int) -> List[List
 
 _SPARSE_AC32 = _build_sparse_proj(32, AC_DIM, 8, 202603)
 _SPARSE_EMB32 = _build_sparse_proj(32, EMB_DIM, 48, 202615)
+
+# 0.14.0 品味模型原生高维表征：100 标签 + 753 音色嵌入 + 66 声学 = 919 维
+NATIVE_TAG_DIM = 100
+NATIVE_DIM = NATIVE_TAG_DIM + EMB_DIM + AC_DIM  # 919
+NATIVE_W_TAG = 0.65       # 乐器/人声/风格/情绪标签（语义主导）
+NATIVE_W_EMB = 0.25       # MusicNN 音色嵌入（不替代语义，只补足同类风格内部差异）
+NATIVE_W_AC = 0.10        # 声学技术特征（仅作辅助）
+NATIVE_TAG_STD_FLOOR = 0.05
 
 
 def _centered_unit(seg: Sequence[float], min_contrast: float = 0.02) -> List[float]:
@@ -194,6 +203,120 @@ def acoustic_block(vec: Sequence[float], prof: Optional[Dict[str, Any]]) -> List
         g4 = [float(x) for x in vec[:12]]
     combined = unit(g1) + unit(g2) + unit(g3) + unit(g4)
     return unit(combined)
+
+
+def native_stats(semantics: Sequence[Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """用曲库语义画像计算原生高维表征的逐标签均值/标准差与音色嵌入均值。
+
+    这些统计量只用于簇命名/解释（把标签换算成“相对你曲库更突出”的概念），以及保存特征版本元数据；
+    不参与 919 维相似度向量本身，避免同风格曲库被减均值后把真正的共同风格方向抹掉。
+    """
+    n_sc = 0
+    n_emb = 0
+    tag_sum = [0.0] * NATIVE_TAG_DIM
+    tag_sq = [0.0] * NATIVE_TAG_DIM
+    emb_sum = [0.0] * EMB_DIM
+    for sem in semantics or []:
+        if not isinstance(sem, dict):
+            continue
+        scores = sem.get("scores") or []
+        emb = sem.get("emb") or []
+        if len(scores) >= NATIVE_TAG_DIM:
+            n_sc += 1
+            for i in range(NATIVE_TAG_DIM):
+                p = max(0.0, min(1.0, float(scores[i] or 0.0)))
+                tag_sum[i] += p
+                tag_sq[i] += p * p
+        if len(emb) >= EMB_DIM:
+            n_emb += 1
+            for j in range(EMB_DIM):
+                emb_sum[j] += float(emb[j] or 0.0)
+    if n_sc <= 0 and n_emb <= 0:
+        return None
+    tag_mean = [0.0] * NATIVE_TAG_DIM
+    tag_std = [NATIVE_TAG_STD_FLOOR] * NATIVE_TAG_DIM
+    if n_sc > 0:
+        for i in range(NATIVE_TAG_DIM):
+            mu = tag_sum[i] / n_sc
+            var = max(0.0, tag_sq[i] / n_sc - mu * mu)
+            tag_mean[i] = round(mu, 5)
+            tag_std[i] = round(max(NATIVE_TAG_STD_FLOOR, math.sqrt(var)), 5)
+    emb_mean = [0.0] * EMB_DIM
+    if n_emb > 0:
+        for j in range(EMB_DIM):
+            emb_mean[j] = round(emb_sum[j] / n_emb, 5)
+    return {
+        "version": "musicnn-native-v3", "dim": NATIVE_DIM,
+        "tagDim": NATIVE_TAG_DIM, "embDim": EMB_DIM, "acDim": AC_DIM,
+        "tagMean": tag_mean, "tagStd": tag_std, "embMean": emb_mean,
+        "wTag": NATIVE_W_TAG, "wEmb": NATIVE_W_EMB, "wAc": NATIVE_W_AC,
+        "nTagProfiles": n_sc, "nEmbProfiles": n_emb,
+    }
+
+
+def build_native(sem: Optional[Dict[str, Any]], prof: Optional[Dict[str, Any]],
+                 vec: Optional[Sequence[float]], stats: Optional[Dict[str, Any]],
+                 return_parts: bool = False) -> Any:
+    """构建 919 维原生 MusicNN 品味表征（不再投影/降维到 96 维 mx）。
+
+    分块各自单位化后按权重拼接再整体单位化：
+      语义标签 65%：100 个 MusicNN 概率直接单位化（保留乐器的绝对显著度，不按曲库 z 分数放大噪声）；
+      音色嵌入 25%：753 维逐曲减均值后单位化（只去掉每首歌共有的整体激活基线，不减曲库均值，
+        避免同风格曲库把共同风格方向减没）；
+      声学特征 10%：原有 66 维归一化声学块。
+    """
+    sem = sem or {}
+    scores = sem.get("scores") or []
+    tag_v = [0.0] * NATIVE_TAG_DIM
+    if len(scores) >= NATIVE_TAG_DIM:
+        tag_v = unit([max(0.0, min(1.0, float(scores[i] or 0.0))) for i in range(NATIVE_TAG_DIM)])
+
+    raw_emb = sem.get("emb") or []
+    emb_v = [0.0] * EMB_DIM
+    if len(raw_emb) >= EMB_DIM:
+        emb_v = _centered_emb([float(raw_emb[j] or 0.0) for j in range(EMB_DIM)])
+
+    ac_v = acoustic_block(vec or [], prof)
+    wt = float(stats.get("wTag") or NATIVE_W_TAG)
+    we = float(stats.get("wEmb") or NATIVE_W_EMB)
+    wa = float(stats.get("wAc") or NATIVE_W_AC)
+    v = unit([math.sqrt(wt) * x for x in tag_v] +
+             [math.sqrt(we) * x for x in emb_v] +
+             [math.sqrt(wa) * x for x in ac_v])
+    if return_parts:
+        return {"v": v, "tag": tag_v, "emb": emb_v, "ac": ac_v, "dim": len(v)}
+    return v
+
+
+def native_concept_prominence(sem: Optional[Dict[str, Any]],
+                              stats: Optional[Dict[str, Any]]) -> List[float]:
+    """按曲库基线计算 32 个可读概念的相对突出度（只取正向突出），用于簇命名与自然语言解释。
+
+    仅用于命名/解释：用相对曲库的标签 z 分数，避免未去基线的原始概率把每个簇都命名成同一个乐器；
+    这些 z 分数不回写进 919 维原生相似度向量。
+    """
+    sem = sem or {}
+    stats = stats or {}
+    scores = sem.get("scores") or []
+    tag_mean = stats.get("tagMean") or []
+    tag_std = stats.get("tagStd") or []
+    z = [0.0] * NATIVE_TAG_DIM
+    if len(scores) >= NATIVE_TAG_DIM and len(tag_mean) >= NATIVE_TAG_DIM and len(tag_std) >= NATIVE_TAG_DIM:
+        for i in range(NATIVE_TAG_DIM):
+            p = max(0.0, min(1.0, float(scores[i] or 0.0)))
+            sd = max(NATIVE_TAG_STD_FLOOR, float(tag_std[i] or NATIVE_TAG_STD_FLOOR))
+            z[i] = max(0.0, min(2.5, (p - float(tag_mean[i] or 0.0)) / sd))
+    out: List[float] = []
+    try:
+        defs = semantic_lib._concept_defs()
+    except Exception:
+        defs = []
+    for c in defs:
+        vals = [z[i] for i in (c.get("idx") or []) if 0 <= i < len(z)]
+        out.append(round(max(vals), 4) if vals else 0.0)
+    if not out:
+        out = [0.0] * max(1, len(getattr(semantic_lib, "CONCEPTS", []) or []))
+    return out
 
 
 def build_rep(vec: Sequence[float], prof: Optional[Dict[str, Any]],
@@ -297,9 +420,9 @@ def is_v5_model(m: Optional[Dict[str, Any]]) -> bool:
     w = m.get('weights') or {}
     algo = str(w.get('algo') or '')
     arch = str(meta.get('modelArch') or '') or str(w.get('modelArch') or '')
-    # v7 风格图鉴品味模型（个体锚点 + 保守多风格簇）与风格参考模型都算当前架构；
-    # 旧 main_mlp_v5 与旧 v6 品味模型（taste_map_v1）视为旧架构，触发后台无损重训升级。
-    if arch in ('v9-musicnn-centered-atlas', 'v7-style-atlas') or algo in ('taste_map_v4', 'taste_map_v2'):
+    # 0.14.0 起只有原生高维品味模型（taste_map_v5 / v10）与当前风格子模型算当前架构；
+    # 旧的 96 维 mx 品味模型（v4/v3/v2/v1）必须触发后台无损重训，绝不能用旧权重配新特征硬算。
+    if algo == 'taste_map_v5' and arch == 'v10-musicnn-native-atlas':
         return True
     if algo == SUB_ALGO:
         return True

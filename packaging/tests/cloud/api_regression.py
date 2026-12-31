@@ -1006,8 +1006,11 @@ class ApiRegression:
             self.require(any(word in summary for word in ("音色", "节奏", "调性", "和声", "器乐", "说唱")),
                          f"music-language report missing: {summary[:200]}")
             mm = m.get("meta") or {}
-            self.require(mm.get("modelArch") == "v9-musicnn-centered-atlas" and mm.get("algo") == "taste_map_v4",
-                         f"active main model should be v9 centered musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(mm.get("modelArch") == "v10-musicnn-native-atlas" and mm.get("algo") == "taste_map_v5",
+                         f"active main model should be v10 native musicnn-atlas: {mm.get('modelArch')}/{mm.get('algo')}")
+            self.require(bool(mm.get("nativeMode")) and int(mm.get("featureDim") or 0) == 919,
+                         f"active main model should use 919-dim native MusicNN features: "
+                         f"{mm.get('nativeMode')}/{mm.get('featureDim')}")
             self.require(int(mm.get("clusterCount") or 0) >= 1 and
                          int(mm.get("negClusterCount") or 0) >= 1,
                          f"taste model should build like & dislike style clusters: {mm.get('clusterSummary')}")
@@ -2172,10 +2175,14 @@ class ApiRegression:
                          f"two like styles + one dislike style must form 3 clusters, not 1+1: "
                          f"like={meta4['clusterCount']} neg={meta4['negClusterCount']} "
                          f"loose={meta4['looseLikeCount']}/{meta4['looseDislikeCount']}")
+            self.require(bool(meta4.get("nativeMode")) and bool(w4.get("native")) and
+                         len(w4["native"]["embMean"]) == pm.EMB_DIM,
+                         "native MusicNN stats should be stored with the taste model")
             self.require(meta4["selfCheck"].get("dislikeMisjudgedAsLike") == 0.0,
                          f"no disliked anchor should be misjudged as liked: {meta4['selfCheck']}")
             for st, i, sem, rep in items[::4]:
-                out = tm.score_taste(w4, rep["mx"])
+                qv = pm.build_native(sem, {}, [0.0] * 66, w4["native"])
+                out = tm.score_taste(w4, qv)
                 self.require(out["vote"] == ("disliked" if st == "C" else "liked"),
                              f"held-out style {st} should score correctly: {out}")
 
@@ -2193,6 +2200,93 @@ class ApiRegression:
             return "centered concepts separate multi-style library, symmetric vote never turns ds>ls into liked, v3 rename migrated"
 
         self.check("taste model v9 centered representation, adaptive clustering and symmetric vote", taste_v9_centered_rep_and_vote)
+
+
+        def taste_v10_native_feature_space_and_uncertainty():
+            """0.14.0 回归：919 维原生 MusicNN 表征 + 绝对语义相似度校准，必须出现真实待定且多风格可拆。"""
+            import random as _random
+            import sys as _sys
+            from pathlib import Path as _P
+            repo = _P(__file__).resolve().parents[3]
+            if str(repo) not in _sys.path:
+                _sys.path.insert(0, str(repo))
+            from backend import pref_models as pm
+            from backend import semantic as semlib
+            from backend import taste_model as tm
+
+            rng = _random.Random(202614)
+            labels = semlib.load_labels()
+            peaks_by_style = {
+                "A": ["piano", "strings", "classical"],
+                "B": ["guitar", "drums", "rock", "metal"],
+                "C": ["synth", "electronic", "dance", "techno"],
+                "D": ["flute", "folk", "acoustic", "country"],
+            }
+            base_idx = {"A": 0, "B": 120, "C": 240, "D": 360}
+
+            def mk(style):
+                scores = [max(0.0, min(1.0, 0.12 + rng.uniform(-0.02, 0.02))) for _ in range(pm.NATIVE_TAG_DIM)]
+                for p in peaks_by_style[style]:
+                    for idx, lab in enumerate(labels):
+                        if lab == p:
+                            scores[idx] = min(0.95, 0.65 + rng.uniform(-0.06, 0.06))
+                emb = [0.2 + rng.uniform(0.0, 0.02) for _ in range(pm.EMB_DIM)]
+                b0 = base_idx[style]
+                for j in range(b0, b0 + 90):
+                    emb[j] += 0.8 + rng.uniform(-0.08, 0.08)
+                sem = {"scores": scores, "emb": emb, "concepts": semlib._scores_to_concepts(scores)}
+                prof = {"energy": 0.5, "brightness": 0.4, "dynamics": 0.45, "rhythm": 0.1, "harmonicity": 0.5}
+                return sem, prof
+
+            samples = []
+            for st, kind in (("A", "like"), ("B", "like"), ("C", "dislike")):
+                for i in range(4):
+                    sem, prof = mk(st)
+                    samples.append({
+                        "fingerprint": "%s%d" % (st, i), "kind": kind,
+                        "rating": 5 if kind == "like" else 0, "title": "%s%d" % (st, i), "artist": "Algo",
+                        "semantic": sem, "profile": prof, "vec": [0.1] * 128,
+                        "concepts": semlib.model_concepts_from_profile(sem),
+                    })
+            background = []
+            for i in range(16):
+                sem, prof = mk("D" if i < 10 else rng.choice("ABCD"))
+                background.append({"fingerprint": "BG%d" % i, "semantic": sem, "profile": prof, "vec": [0.1] * 128})
+
+            w5, meta5 = tm.train_taste_map(samples, None, "v10-test", background=background)
+            self.require(meta5["clusterCount"] == 2 and meta5["negClusterCount"] == 1,
+                         f"native feature space must split 2 liked styles + 1 disliked style: {meta5}")
+            self.require(bool(meta5.get("nativeMode")) and meta5["selfCheck"].get("featureDim") == pm.NATIVE_DIM,
+                         f"native feature dim should be 919, not old 96: {meta5.get('selfCheck')}")
+            anchors = [m for c in w5["clusters"] + w5["negClusters"] for m in c.get("members") or []]
+            self.require(anchors and all(len(m.get("v") or []) == pm.NATIVE_DIM for m in anchors),
+                         "all native anchors should be full 919-dim vectors (no 96-dim projection)")
+            th5 = w5["thresholds"]
+            self.require(th5.get("mode") == "raw" and not w5.get("scoreNorm") and th5.get("margin", 0) >= 0.03,
+                         f"native absolute-similarity thresholds with symmetric margin required: {th5}")
+            self.require(0.0 < float(meta5["selfCheck"].get("bgUncertainRate") or 0.0) < 1.0,
+                         f"background songs should include a real uncertain band: {meta5['selfCheck']}")
+            self.require(meta5["selfCheck"].get("dislikeMisjudgedAsLike") == 0.0,
+                         f"disliked anchors must never be hard-voted liked: {meta5['selfCheck']}")
+            self.require(len(w5.get("clusters") or []) == 2 and
+                         len({c["name"] for c in w5["clusters"] + w5["negClusters"]}) == 3,
+                         "each native style cluster should have a distinct natural name")
+
+            def qvec(style):
+                sem, prof = mk(style)
+                return pm.build_native(sem, prof, [0.1] * 128, w5["native"])
+
+            for style, want in (("A", "liked"), ("B", "liked"), ("C", "disliked"), ("D", "uncertain")):
+                out = tm.score_taste(w5, qvec(style))
+                self.require(out["vote"] == want,
+                             f"native style {style} should be {want}, got {out}")
+            # 未成风格/普通听感也必须能明确落到待定，而不是在喜欢/不喜欢里硬选
+            self.require(tm.score_taste(w5, qvec("D"))["explainKind"] == "uncertain",
+                         "neutral style should explain as uncertain")
+            return ("native 919-dim multi-style split, absolute-similarity thresholds, real uncertain band, "
+                    "old 96-dim projection bypassed")
+
+        self.check("taste model v10 native MusicNN feature space and explicit uncertainty", taste_v10_native_feature_space_and_uncertainty)
 
 
         def auto_train_follows_same_gate():
