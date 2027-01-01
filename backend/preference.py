@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import array
+import cmath
 import hashlib
 import json
 import math
@@ -30,6 +31,9 @@ import threading
 import time
 import uuid
 import wave
+from itertools import accumulate, islice
+from operator import mul as _mul
+from operator import ne as _ne
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import DATA_DIR, DEFAULT_ROOT, MEDIA_EXTS, PUBLIC_PREFIXES
@@ -981,7 +985,81 @@ def _fft_plan(n_fft: int):
     return bitrev, stages
 
 
+_REAL_FFT_CACHE: Dict[int, Tuple[int, List[int], List[List[Tuple[int, int, complex]]], List[complex]]] = {}
+
+
+def _real_fft_plan(n_fft: int):
+    """实数 FFT（n_fft 为 2 的幂）复用 n_fft/2 点复数 FFT 的预计算计划。
+
+    把实序列偶数位/奇数位打包成 n_fft/2 点复序列做一次复数 FFT，再按共轭对称
+    合并出全部 n_fft/2+1 个频点；相比逐级实数蝶形，Python 层迭代减半、复数运算走 C。
+    """
+    plan = _REAL_FFT_CACHE.get(n_fft)
+    if plan is not None:
+        return plan
+    m = n_fft // 2
+    bits = int(math.log2(m))
+    bitrev = [0] * m
+    for i in range(m):
+        x, r = i, 0
+        for _ in range(bits):
+            r = (r << 1) | (x & 1)
+            x >>= 1
+        bitrev[i] = r
+    stages = []
+    length = 2
+    while length <= m:
+        half = length >> 1
+        tw = [cmath.exp(-2j * math.pi * j / length) for j in range(half)]
+        pairs = []
+        for st in range(0, m, length):
+            for j in range(half):
+                pairs.append((st + j, st + j + half, tw[j]))
+        stages.append(pairs)
+        length <<= 1
+    rot = [cmath.exp(-2j * math.pi * k / n_fft) for k in range(m)]
+    plan = (m, bitrev, stages, rot)
+    _REAL_FFT_CACHE[n_fft] = plan
+    return plan
+
+
+def _fft_power_mag_from_packed(a: List[complex], n_fft: int) -> Tuple[List[float], List[float]]:
+    m, _bitrev, stages, rot = _real_fft_plan(n_fft)
+    for pairs in stages:
+        for i, j, wj in pairs:
+            u = a[i]
+            t = a[j] * wj
+            a[i] = u + t
+            a[j] = u - t
+    out = [0.0] * (m + 1)
+    z = a[0]
+    p0 = z.real + z.imag
+    pn = z.real - z.imag
+    out[0] = p0 * p0
+    out[m] = pn * pn
+    half_m = m // 2
+    for k in range(1, half_m):
+        zk = a[k]
+        zm = a[m - k].conjugate()
+        e = (zk + zm) * 0.5
+        o = (zk - zm) * (-0.5j)
+        wo = rot[k] * o
+        lo = e + wo
+        hi = e - wo
+        out[k] = lo.real * lo.real + lo.imag * lo.imag
+        out[m - k] = hi.real * hi.real + hi.imag * hi.imag
+    zm = a[half_m]
+    out[half_m] = zm.real * zm.real + zm.imag * zm.imag
+    return out, [math.sqrt(p) for p in out]
+
+
 def _fft_fast(seg_f: List[float], n_fft: int) -> Tuple[List[float], List[float]]:
+    """实数输入 FFT，返回 (power, mag) 各 n_fft/2+1 个频点。"""
+    if n_fft >= 4 and (n_fft & (n_fft - 1)) == 0:
+        bitrev = _real_fft_plan(n_fft)[1]
+        a = [complex(seg_f[2 * br], seg_f[2 * br + 1]) for br in bitrev]
+        return _fft_power_mag_from_packed(a, n_fft)
+    # 非 2 的幂（理论上不会走到）保留原通用复数 FFT 回退
     bitrev, stages = _fft_plan(n_fft)
     re = [seg_f[bitrev[i]] if bitrev[i] < len(seg_f) else 0.0 for i in range(n_fft)]
     im = [0.0] * n_fft
@@ -1005,13 +1083,20 @@ def _fft_fast(seg_f: List[float], n_fft: int) -> Tuple[List[float], List[float]]
     return power, mag
 
 
-def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
+def extract_embedding(path: str, pcm=None) -> Tuple[List[float], Dict[str, Any]]:
     """16kHz 多窗口独立声学特征提取：每个窗口内部独立做 FFT/MFCC/节拍/调性，再聚合，
-    绝不把离散抽样窗口首尾硬拼成连续音频（消除跨窗接缝产生的假瞬态与假节拍）。"""
+    绝不把离散抽样窗口首尾硬拼成连续音频（消除跨窗接缝产生的假瞬态与假节拍）。
+
+    pcm 非空时复用调用方已解码的整曲 16kHz int16 PCM，避免同一首歌重复启动 FFmpeg。
+    """
     sr = 16000
     try:
-        wins, _winfo, mode = audiodecode.decode_sample_windows(
-            path, sample_rate=sr, sample_secs=4.0, max_windows=14, dense_max_sec=48.0)
+        if pcm is not None:
+            wins, _winfo, mode = audiodecode.sample_windows_from_pcm(
+                pcm, sample_rate=sr, sample_secs=4.0, max_windows=14, dense_max_sec=48.0)
+        else:
+            wins, _winfo, mode = audiodecode.decode_sample_windows(
+                path, sample_rate=sr, sample_secs=4.0, max_windows=14, dense_max_sec=48.0)
     except Exception as e:
         wins, mode = [], "decode_error:%s" % str(e)[:40]
     valid_wins = [w for w in wins if len(w) >= 2048]
@@ -1029,15 +1114,34 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
     inv_bin_hz = sr / float(frame)
     # 频率区间桶索引（16kHz 采样奈奎斯特为 8kHz，9 段覆盖 40Hz–8kHz）
     oct_edges = (40, 80, 160, 320, 640, 1280, 2400, 3600, 5200, 8000)
-    oct_bins: List[List[int]] = []
+    oct_ranges: List[Tuple[int, int]] = []
     for oi in range(9):
         lo_b = min(nbins - 1, max(1, int(math.ceil(oct_edges[oi] / inv_bin_hz))))
         hi_b = min(nbins - 1, max(lo_b, int(oct_edges[oi + 1] / inv_bin_hz)))
-        oct_bins.append(list(range(lo_b, hi_b + 1)))
+        oct_ranges.append((lo_b, hi_b + 1))
     pitch_bins = [k for k in range(1, nbins)
                   if 55.0 <= k * inv_bin_hz <= 4200.0]
     pitch_midi = [int(round(69.0 + 12.0 * math.log2((k * inv_bin_hz) / 440.0))) % 12
                   for k in pitch_bins]
+    pitch_pairs = list(zip(pitch_bins, pitch_midi))
+    # 梅尔滤波器稠密化：保持连续 [首,尾] 权重（空洞补 0），内层求和交给 C 级 map/sum
+    mel_dense: List[Tuple[int, Tuple[float, ...]]] = []
+    for filt in mel_sp:
+        if not filt:
+            mel_dense.append((0, ()))
+            continue
+        lo_k = filt[0][0]
+        hi_k = filt[-1][0]
+        wmap = dict(filt)
+        mel_dense.append((lo_k, tuple(wmap.get(kk, 0.0) for kk in range(lo_k, hi_k + 1))))
+    bass_hi = max(2, int(200.0 / inv_bin_hz))
+    mid_lo = bass_hi
+    mid_hi = max(3, int(2500.0 / inv_bin_hz))
+    high_lo = max(3, int(2500.0 / inv_bin_hz))
+    k_bins = list(range(1, nbins))
+    # 1024 点实数 FFT 打包：预计算 [偶位, 奇位] 旋转后的取样下标
+    br_pairs = [(2 * b, 2 * b + 1) for b in _real_fft_plan(frame)[1]]
+    inv_scale = 1.0 / 32768.0
 
     win_summaries = []   # 每窗口汇总标量
     agg_rms, agg_cent, agg_flux, agg_flat, agg_zcr, agg_onset = ([] for _ in range(6))
@@ -1058,56 +1162,50 @@ def extract_embedding(path: str) -> Tuple[List[float], Dict[str, Any]]:
         onsets = 0
         frames = 0
         win_low = win_mid = win_high = 0.0
-        step_total = 0
+        # 过零率用整窗符号前缀和：每帧 O(1) 取值，避免逐采样 Python 循环
+        signs = [1 if v >= 0 else 0 for v in samples]
+        zc_pref = list(accumulate(map(_ne, signs, islice(signs, 1, None)), initial=0))
         for start in range(0, max(0, n_s - frame + 1), hop):
             seg = samples[start:start + frame]
-            re_f = [seg[i] * (1.0 / 32768.0) * w[i] for i in range(frame)]
-            e = 0.0
-            zc = 0
-            prev_s = seg[0]
-            for i in range(frame):
-                v = seg[i]
-                e += (v * v)
-                if (v >= 0) != (prev_s >= 0):
-                    zc += 1
-                prev_s = v
+            e = sum(map(_mul, seg, seg))
+            zc = zc_pref[start + frame - 1] - zc_pref[start]
             rms = math.sqrt(e / frame) / 32768.0
             if frames and rms > prev_energy * 1.25 + 0.006:
                 onsets += 1
             prev_energy = rms
-            power, mag = _fft_fast(re_f, frame)
-            sum_mag = sum(mag[1:]) + 1e-9
-            centroid = sum(k * mag[k] for k in range(1, nbins)) / sum_mag * inv_bin_hz
-            flux_pos = 0.0
-            flux_all = 0.0
-            for k in range(1, nbins):
-                d = mag[k] - prev_mag[k]
-                flux_all += abs(d)
-                if d > 0:
-                    flux_pos += d
-            for k in pitch_bins:
-                midi = 69.0 + 12.0 * math.log2((k * inv_bin_hz) / 440.0)
-                chroma_acc[int(round(midi)) % 12] += power[k]
-            for oi in range(9):
-                oct_acc[oi] += sum(power[k] for k in oct_bins[oi])
-            win_low += sum(power[1:max(2, int(200.0 / inv_bin_hz))])
-            win_mid += sum(power[max(2, int(200.0 / inv_bin_hz)):max(3, int(2500.0 / inv_bin_hz))])
-            win_high += sum(power[max(3, int(2500.0 / inv_bin_hz)):nbins])
+            # 边加窗边完成实数 FFT 打包，保持与旧实现相同的 (seg*inv)*w 乘法顺序
+            a = [complex((seg[ei] * inv_scale) * w[ei], (seg[oi] * inv_scale) * w[oi])
+                 for ei, oi in br_pairs]
+            power, mag = _fft_power_mag_from_packed(a, frame)
+            mag_tail = mag[1:]
+            sum_mag = sum(mag_tail) + 1e-9
+            centroid = sum(map(_mul, k_bins, mag_tail)) / sum_mag * inv_bin_hz
+            diffs = [a_mag - b_mag for a_mag, b_mag in
+                     zip(islice(mag, 1, None), islice(prev_mag, 1, None))]
+            flux_all = sum(map(abs, diffs))
+            flux_pos = sum(d for d in diffs if d > 0)
+            for k, ci in pitch_pairs:
+                chroma_acc[ci] += power[k]
+            for oi, (lo_k, hi_k) in enumerate(oct_ranges):
+                oct_acc[oi] += sum(power[lo_k:hi_k])
+            win_low += sum(power[1:bass_hi])
+            win_mid += sum(power[mid_lo:mid_hi])
+            win_high += sum(power[high_lo:nbins])
             mrow = []
-            for mi, filt in enumerate(mel_sp):
-                me = 0.0
-                for k, fw in filt:
-                    me += power[k] * fw
+            for mi, (lo_k, weights) in enumerate(mel_dense):
+                me = sum(map(_mul, power[lo_k:lo_k + len(weights)], weights))
                 lv = math.log(me + 1e-10)
                 mrow.append(lv)
                 mel_acc[mi] += lv
             mel_rows_all.append(mrow)
             p_slice = power[1:]
-            am = sum(p_slice) / max(1, len(p_slice))
-            gm = math.exp(sum(math.log(x + 1e-12) for x in p_slice) / max(1, len(p_slice)))
+            psum = sum(p_slice)
+            n_slice = max(1, len(p_slice))
+            am = psum / n_slice
+            gm = math.exp(sum(map(math.log, [x + 1e-12 for x in p_slice])) / n_slice)
             flat = min(1.0, (gm / (am + 1e-12)) * 4.0)
             top8 = sorted(p_slice, reverse=True)[:8]
-            contrast = sum(top8) / (sum(p_slice) + 1e-12)
+            contrast = sum(top8) / (psum + 1e-12)
             rms_w.append(rms)
             cent_w.append(centroid)
             zcr_w.append(zc / float(frame))
@@ -1476,20 +1574,9 @@ def _init_weights(seed: int, n_in: Optional[int] = None,
 def _forward(weights: Dict[str, Any], x: List[float],
              concepts: Optional[List[float]] = None) -> Tuple[List[float], List[float]]:
     W1, b1, W2, b2 = weights["W1"], weights["b1"], weights["W2"], weights["b2"]
-    h = []
-    for j in range(len(W1)):
-        s = b1[j]
-        row = W1[j]
-        for a, b in zip(row, x):
-            s += a * b
-        h.append(math.tanh(s))
-    z = []
-    for k in range(len(W2)):
-        s = b2[k]
-        row = W2[k]
-        for a, b in zip(row, h):
-            s += a * b
-        z.append(s)
+    # sum(map(mul,...), start) 在 C 层完成点积（样本顺序不变，仅浮点求和改走 3.12+ 补偿求和）
+    h = [math.tanh(sum(map(_mul, row, x), b)) for row, b in zip(W1, b1)]
+    z = [sum(map(_mul, row, h), b) for row, b in zip(W2, b2)]
     if concepts:
         sl = weights.get("skip_l") or []
         sd = weights.get("skip_d") or []
@@ -1578,6 +1665,8 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
             s["rep"] = pref_models.build_rep(s.get("vec") or [], s.get("profile") or {}, s.get("semantic") or {})
         x, cv = s["rep"]["mx"], s["rep"]["mc"]
         prepared.append((s, list(x), list(cv)))
+    # 反向传播同一轮内按样本累加 dW1[j][i]；按输入维度预转置 x 后可用 C 级 map/sum 一次算完
+    x_cols = [tuple(p[1][i] for p in prepared) for i in range(n_in)] if prepared else []
     if not prepared:
         meta = {"encoder": MODEL_VERSION, "modelArch": pref_models.MODEL_ARCH,
                 "has_pos": False, "has_neg": False, "n_pos": 0, "n_neg": 0}
@@ -1638,40 +1727,33 @@ def _train_weights(samples: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[
             for idx in range(len(cache)):
                 cache[idx][6] += pair_grad_l[idx]
                 cache[idx][7] += pair_grad_d[idx]
+        w20, w21 = W2[0], W2[1]
+        dh_samples = []
         for s, x, cv, h, zl, zd, dzl, dzd in cache:
-            dout = [dzl, dzd]
-            for k in range(2):
-                gb2[k] += dout[k]
-                g = dout[k]
-                for j in range(n_hidden):
-                    gW2[k][j] += g * h[j]
-            for j in range(concept_dim):
-                gskip_l[j] += dzl * cv[j]
-                gskip_d[j] += dzd * cv[j]
-            dh = [0.0] * n_hidden
-            for j in range(n_hidden):
-                ssum = 0.0
-                for k in range(2):
-                    ssum += dout[k] * W2[k][j]
-                dh[j] = ssum * (1.0 - h[j] * h[j])
-            for j in range(n_hidden):
-                gb1[j] += dh[j]
-                g = dh[j]
-                row = gW1[j]
-                for i in range(n_in):
-                    row[i] += g * x[i]
+            dout = (dzl, dzd)
+            gb2[0] += dzl
+            gb2[1] += dzd
+            gW2[0] = [a + dzl * hv for a, hv in zip(gW2[0], h)]
+            gW2[1] = [a + dzd * hv for a, hv in zip(gW2[1], h)]
+            if concept_dim:
+                gskip_l = [a + dzl * cvv for a, cvv in zip(gskip_l, cv)]
+                gskip_d = [a + dzd * cvv for a, cvv in zip(gskip_d, cv)]
+            dh = [(dzl * w20[j] + dzd * w21[j]) * (1.0 - h[j] * h[j]) for j in range(n_hidden)]
+            dh_samples.append(dh)
+            gb1 = [a + d for a, d in zip(gb1, dh)]
+        # 每个隐藏单元 j、每个输入 i：按样本顺序累加 dh_s[j]*x_s[i]，C 级 map/sum 完成
         for j in range(n_hidden):
-            for i in range(n_in):
-                W1[j][i] -= lr * (gW1[j][i] + 1.5e-4 * W1[j][i])
+            dh_col = tuple(row[j] for row in dh_samples)
+            gW1[j] = [sum(map(_mul, dh_col, x_col)) for x_col in x_cols]
+        for j in range(n_hidden):
+            W1[j] = [wv - lr * (gv + 1.5e-4 * wv) for wv, gv in zip(W1[j], gW1[j])]
             b1[j] -= lr * gb1[j]
         for k in range(2):
-            for j in range(n_hidden):
-                W2[k][j] -= lr * (gW2[k][j] + 1.5e-4 * W2[k][j])
+            W2[k] = [wv - lr * (gv + 1.5e-4 * wv) for wv, gv in zip(W2[k], gW2[k])]
             b2[k] -= lr * gb2[k]
         skip_l, skip_d = weights["skip_l"], weights["skip_d"]
-        for j in range(concept_dim):
-            skip_l[j] -= lr * (gskip_l[j] + 1e-3 * skip_l[j])
-            skip_d[j] -= lr * (gskip_d[j] + 1e-3 * skip_d[j])
+        weights["skip_l"] = [sv - lr * (gv + 1e-3 * sv) for sv, gv in zip(skip_l, gskip_l)]
+        weights["skip_d"] = [sv - lr * (gv + 1e-3 * sv) for sv, gv in zip(skip_d, gskip_d)]
         if epoch > 30 and loss / max(1, n_total) < 1.8e-4:
             break
 
@@ -3339,6 +3421,16 @@ class PreferenceStore:
                 got = self._get_embedding(c, fp)
             p = _norm_local_file(lab["path"])
             exists = bool(p and os.path.isfile(p))
+            pcm_box: Dict[str, Any] = {"pcm": None, "tried": False}
+
+            def get_pcm(_p=p, _box=pcm_box):
+                if not _box["tried"]:
+                    _box["tried"] = True
+                    try:
+                        _box["pcm"] = audiodecode.decode_pcm_mono_16k(_p, 16000)
+                    except Exception:
+                        _box["pcm"] = None
+                return _box["pcm"]
             reasons: List[str] = []
             root_reasons: List[str] = []
             errors: Dict[str, str] = {}
@@ -3347,7 +3439,7 @@ class PreferenceStore:
             if got is None:
                 if exists:
                     try:
-                        vec, prof = extract_embedding(p)
+                        vec, prof = extract_embedding(p, pcm=get_pcm())
                         with _conn() as c:
                             self._save_embedding(c, fp, vec, prof)
                             c.commit()
@@ -3376,7 +3468,7 @@ class PreferenceStore:
             if not has_mn:
                 if exists and mn_avail:
                     try:
-                        sem_new = semantic_lib.analyze_file(p)
+                        sem_new = semantic_lib.analyze_file(p, pcm=get_pcm())
                         if sem_new:
                             with _conn() as c:
                                 self._save_semantic(c, fp, sem_new)
@@ -3414,7 +3506,7 @@ class PreferenceStore:
                 if not has_yn:
                     if exists and yn_avail:
                         try:
-                            ynew = yamnet_lib.analyze_file(p)
+                            ynew = yamnet_lib.analyze_file(p, pcm=get_pcm())
                             if ynew:
                                 with _conn() as c:
                                     self._save_yamnet(c, fp, ynew)
@@ -6693,10 +6785,23 @@ class PreferenceStore:
                 if os.path.isfile(path):
                     try:
                         fp = stable_fingerprint(path)
+                        # 同一首歌的声学特征 / MusicNN / YAMNet 共用一次整曲解码（按需惰性触发）。
+                        pcm_box: Dict[str, Any] = {"pcm": None, "tried": False}
+
+                        def get_pcm(_path=path, _box=pcm_box):
+                            if not _box["tried"]:
+                                _box["tried"] = True
+                                try:
+                                    _box["pcm"] = audiodecode.decode_pcm_mono_16k(_path, 16000)
+                                except Exception as _e:
+                                    _log("analysis decode failed %s: %s" % (os.path.basename(_path), _e))
+                                    _box["pcm"] = None
+                            return _box["pcm"]
+
                         got = self._get_embedding(conn, fp)
                         if got is None:
                             try:
-                                vec, prof = extract_embedding(path)
+                                vec, prof = extract_embedding(path, pcm=get_pcm())
                                 self._save_embedding(conn, fp, vec, prof)
                                 conn.commit()
                                 got = (vec, prof)
@@ -6708,7 +6813,7 @@ class PreferenceStore:
                             sem = self._get_semantic(conn, fp)
                             if (sem is None or not sem.get("emb")) and semantic_lib.available():
                                 try:
-                                    sem_new = semantic_lib.analyze_file(path)
+                                    sem_new = semantic_lib.analyze_file(path, pcm=get_pcm())
                                     if sem_new:
                                         self._save_semantic(conn, fp, sem_new)
                                         conn.commit()
@@ -6722,7 +6827,7 @@ class PreferenceStore:
                                 sem_y = self._get_yamnet(conn, fp)
                                 if sem_y is None or not sem_y.get("emb"):
                                     try:
-                                        sy_new = yamnet_lib.analyze_file(path)
+                                        sy_new = yamnet_lib.analyze_file(path, pcm=get_pcm())
                                         if sy_new:
                                             self._save_yamnet(conn, fp, sy_new)
                                             conn.commit()

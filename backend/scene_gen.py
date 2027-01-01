@@ -341,7 +341,7 @@ def _row_bands(mask, w: int, h: int) -> List[List[float]]:
     rowcnt = []
     for y in range(h):
         row = mask[y]
-        rowcnt.append(sum(1 for x in range(w) if row[x]))
+        rowcnt.append(row.count(1))
     mx = max(rowcnt) if rowcnt else 0
     out = []
     if mx < 8:
@@ -397,31 +397,36 @@ def _row_bands(mask, w: int, h: int) -> List[List[float]]:
     return out
 
 
-def _boxes_px(px: list, w: int, h: int) -> List[List[float]]:
-    """单分辨率下的文字框检测（归一化坐标，不含外扩 pad）。"""
+def _boxes_px(px, w: int, h: int) -> List[List[float]]:
+    """单分辨率下的文字框检测（归一化坐标，不含外扩 pad）。
 
-    def at(x, y):
-        return px[y * w + x]
-
-    bright = [[False] * w for _ in range(h)]
+    与 0.16.3 的判定逻辑和遍历顺序完全一致；仅去掉逐像素闭包调用、改用
+    bytes/bytearray 直接下标访问，减少纯 Python 循环的调用开销。
+    """
+    bright = [bytearray(w) for _ in range(h)]
     for y in range(1, h - 1):
+        off = y * w
+        up = off - w
+        dn = off + w
         for x in range(1, w - 1):
-            v = at(x, y)
+            v = px[off + x]
             if v < 120:                      # 亮部（放宽，兼容亮背景上的白字）
                 continue
-            local = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) * 0.25
+            local = (px[off + x - 1] + px[off + x + 1] + px[up + x] + px[dn + x]) * 0.25
             if v - local < 13:               # 比周围更亮才算笔画
                 continue
-            bright[y][x] = True
+            bright[y][x] = 1
 
-    seen = [[False] * w for _ in range(h)]
+    seen = [bytearray(w) for _ in range(h)]
     boxes = []
     for y in range(h):
+        brow = bright[y]
+        srow = seen[y]
         for x in range(w):
-            if not bright[y][x] or seen[y][x]:
+            if not brow[x] or srow[x]:
                 continue
             stack = [(x, y)]
-            seen[y][x] = True
+            srow[x] = 1
             xs = [x]
             ys = [y]
             n = 0
@@ -431,10 +436,13 @@ def _boxes_px(px: list, w: int, h: int) -> List[List[float]]:
                 xs.append(cx)
                 ys.append(cy)
                 for dx in (-1, 0, 1):
+                    nx = cx + dx
+                    if nx < 0 or nx >= w:
+                        continue
                     for dy in (-1, 0, 1):
-                        nx, ny = cx + dx, cy + dy
-                        if 0 <= nx < w and 0 <= ny < h and bright[ny][nx] and not seen[ny][nx]:
-                            seen[ny][nx] = True
+                        ny = cy + dy
+                        if 0 <= ny < h and bright[ny][nx] and not seen[ny][nx]:
+                            seen[ny][nx] = 1
                             stack.append((nx, ny))
             if n < 12:                        # 太小的噪点丢掉（细笔画在缩略图上只有几个像素）
                 continue
@@ -455,18 +463,21 @@ def _boxes_px(px: list, w: int, h: int) -> List[List[float]]:
     # 笔画比周围更暗，上面那套"比周围更亮"的判据一个像素都抓不到。
     # 所以再建一张"暗笔画"掩膜：像素比四邻更暗、且四邻本身是亮的（亮底），
     # 然后用同一套行投影判据（高度/跨度/笔画段数/中位游程）取框。
-    dark = [[False] * w for _ in range(h)]
+    dark = [bytearray(w) for _ in range(h)]
     for y in range(1, h - 1):
+        off = y * w
+        up = off - w
+        dn = off + w
         for x in range(1, w - 1):
-            v = at(x, y)
+            v = px[off + x]
             if v > 170:                      # 笔画本身得是暗的
                 continue
-            local = (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1)) * 0.25
+            local = (px[off + x - 1] + px[off + x + 1] + px[up + x] + px[dn + x]) * 0.25
             if local < 105:                  # 必须在亮底上（否则深色封面整体都算笔画）
                 continue
             if local - v < 10:               # 比周围更暗才算笔画（低对比的镂空字也收）
                 continue
-            dark[y][x] = True
+            dark[y][x] = 1
     bands += _row_bands(dark, w, h)
 
     # 同基线合并：高度相近、纵向重叠过半、横向间隙很小 → 视为同一行文字
@@ -547,7 +558,7 @@ def detect_text_boxes(path: str, w: int = 192, h: int = 192) -> List[List[float]
         if not raw or len(raw) < rw * rw:
             continue
         try:
-            boxes += _boxes_px(list(raw[: rw * rw]), rw, rw)
+            boxes += _boxes_px(raw[: rw * rw], rw, rw)
         except Exception:
             pass
     # 贴边的横带基本是曝光过渡/暗角，不是文字行

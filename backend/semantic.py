@@ -388,11 +388,14 @@ class _CMusicNNModel:
 
     def infer_patch(self, patch) -> List[float]:
         # 纯 Python 转置为 [96,187] 再展平，APK 不依赖 numpy；兼容 numpy array / 嵌套 list。
+        # zip(*patch) + chain 在 C 层完成转置展平并直接生成 array('f')，TFLite C 输入按块拷贝。
         if hasattr(patch, "tolist"):
             patch = patch.tolist()
-        t_frames = len(patch)
-        n_mels = len(patch[0]) if t_frames else 0
-        flat = [float(patch[t][m]) for m in range(n_mels) for t in range(t_frames)]
+        if not patch:
+            return []
+        from array import array
+        from itertools import chain
+        flat = array("f", chain.from_iterable(zip(*patch)))
         outs = self._c.invoke(flat)
         return outs[0] if outs else []
 
@@ -543,11 +546,16 @@ def analyze_windows(windows_samples, sample_rate: int = SAMPLE_RATE,
     }
 
 
-def analyze_file(path: str) -> Optional[Dict[str, Any]]:
+def analyze_file(path: str, pcm=None) -> Optional[Dict[str, Any]]:
+    """pcm 非空时复用调用方已解码的整曲 16kHz int16 PCM，避免重复解码。"""
     from . import audiodecode
     try:
-        samples_list, _wins, mode = audiodecode.decode_sample_windows(
-            path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
+        if pcm is not None:
+            samples_list, _wins, mode = audiodecode.sample_windows_from_pcm(
+                pcm, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
+        else:
+            samples_list, _wins, mode = audiodecode.decode_sample_windows(
+                path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
     except Exception as e:
         _capture_error("decode", e, path)
         logger.warning("semantic decode failed %s: %s", os.path.basename(path), e)

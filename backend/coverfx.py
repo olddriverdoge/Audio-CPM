@@ -81,11 +81,21 @@ CREATE TABLE IF NOT EXISTS cover_fx_skip (
 """
 
 
+_DB_INIT_LOCK = threading.Lock()
+_DB_SCHEMA_READY = False
+
+
 def _conn():
     os.makedirs(os.path.dirname(DB_FILE) or '.', exist_ok=True)
     c = sqlite3.connect(DB_FILE, timeout=5)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript(_SCHEMA)
+    global _DB_SCHEMA_READY
+    if not _DB_SCHEMA_READY:
+        with _DB_INIT_LOCK:
+            if not _DB_SCHEMA_READY:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.executescript(_SCHEMA)
+                c.commit()
+                _DB_SCHEMA_READY = True
     return c
 
 
@@ -231,6 +241,42 @@ def _probe_raw(src: str, dst: str = '') -> Optional[bytes]:
 
 _SCENE_CACHE: Dict[str, Optional[Dict]] = {}
 _CLIENT: Dict = {}
+_PATH_COVER_CACHE: Dict[str, tuple] = {}
+_PATH_COVER_CACHE_LIMIT = 512
+
+
+def _cover_identity(path: str, need_data: bool = False):
+    """返回 (hash, mime, bytes_len, data_or_None)。
+
+    同一个音频文件的嵌入封面在文件 mtime/size 不变时不会变化：缓存 (mtime, size) → hash，
+    避免每次切换曲目/预计算都重新用 mutagen 解析音频并整张封面 md5。需要原始字节时才读。
+    """
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    rec = _PATH_COVER_CACHE.get(path)
+    if sig is not None and rec and rec[0] == sig:
+        if need_data:
+            got = cover_bytes(path)
+            if not got:
+                return None
+            data, mime = got
+            h = hashlib.md5(data).hexdigest()
+            _PATH_COVER_CACHE[path] = (sig, h, mime, len(data))
+            return h, mime, len(data), data
+        return rec[1], rec[2], rec[3], None
+    got = cover_bytes(path)
+    if not got:
+        return None
+    data, mime = got
+    h = hashlib.md5(data).hexdigest()
+    if sig is not None:
+        if len(_PATH_COVER_CACHE) >= _PATH_COVER_CACHE_LIMIT:
+            _PATH_COVER_CACHE.clear()
+        _PATH_COVER_CACHE[path] = (sig, h, mime, len(data))
+    return h, mime, len(data), data
 
 
 def client_report(d: Optional[Dict] = None) -> Dict:
@@ -242,19 +288,41 @@ def client_report(d: Optional[Dict] = None) -> Dict:
     return dict(_CLIENT)
 
 
+def _scene_disk_path(subject_p: str) -> str:
+    return os.path.join(os.path.dirname(subject_p), 'scene_%s_%s.json' % (EFFECT_VER, scene_gen.SCENE_VER))
+
+
 def _scene_for(h: str, subject_p: str, st: Optional[Dict]) -> Optional[Dict]:
-    """封面 → scene.json（规则式，无模型）。同一封面只算一次。"""
+    """封面 → scene.json（规则式，无模型）。同一封面只算一次，并落盘复用。"""
     key = h + ':' + EFFECT_VER
     if key in _SCENE_CACHE:
         return _SCENE_CACHE[key]
     sc = None
+    disk_p = _scene_disk_path(subject_p)
     try:
-        scene_gen.set_runner(ffbin.cmd, ffbin.ENV)
-        sc = scene_gen.build_scene(subject_p, st)
-        if sc:
-            sc['layers'][0]['src'] = _url_for(h, 'subject.jpg')
+        if os.path.isfile(disk_p):
+            with open(disk_p, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get('layers'), list) and loaded.get('layers'):
+                sc = loaded
+                sc['layers'][0]['src'] = _url_for(h, 'subject.jpg')
     except Exception:
         sc = None
+    if sc is None:
+        try:
+            scene_gen.set_runner(ffbin.cmd, ffbin.ENV)
+            sc = scene_gen.build_scene(subject_p, st)
+            if sc:
+                sc['layers'][0]['src'] = _url_for(h, 'subject.jpg')
+                try:
+                    tmp_p = '%s.%d.%d.tmp' % (disk_p, os.getpid(), threading.get_ident())
+                    with open(tmp_p, 'w', encoding='utf-8') as f:
+                        json.dump(sc, f, ensure_ascii=False)
+                    os.replace(tmp_p, disk_p)
+                except Exception:
+                    pass
+        except Exception:
+            sc = None
     if len(_SCENE_CACHE) > 64:
         _SCENE_CACHE.clear()
     _SCENE_CACHE[key] = sc
@@ -270,11 +338,10 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
     if ref.kind != 'local':
         return {"ok": False, "error": "unsupported_source", "mode": "none"}
     path = ref.path
-    got = cover_bytes(path)
-    if not got:
+    ident = _cover_identity(path)
+    if not ident:
         return {"ok": False, "error": "no_cover", "mode": "none"}
-    data, mime = got
-    h = hashlib.md5(data).hexdigest()
+    h, _mime, _n, data = ident
     album = (album or '').strip()
 
     with LOCK:
@@ -309,6 +376,15 @@ def ensure(path: str, album: str = '', max_px=DEFAULT_PX, ver: str = EFFECT_VER,
                 "album": album, "cached": False, "peek": True, "max_px": max_px}
 
     # 未命中：落原图 → 统计 → 分类 → 生成资产
+    if data is None:
+        got = cover_bytes(path)
+        if got and hashlib.md5(got[0]).hexdigest() == h:
+            data = got[0]
+        else:
+            ident = _cover_identity(path, need_data=True)
+            if not ident or not ident[3]:
+                return {"ok": False, "error": "no_cover", "mode": "none"}
+            h, data = ident[0], ident[3]
     folder = os.path.dirname(_asset_path(h, 'subject.jpg'))
     os.makedirs(folder, exist_ok=True)
     src = os.path.join(folder, '.src')

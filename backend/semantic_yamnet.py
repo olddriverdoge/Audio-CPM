@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import threading
+from array import array
 from typing import Any, Dict, List, Optional
 
 from . import yamnet_meta
@@ -447,12 +448,15 @@ def analyze_windows(windows_samples, sample_rate: int = SAMPLE_RATE,
         for seg in windows_samples:
             if n_frames >= max_frames_total:
                 break
-            seq = list(seg)
             if sample_rate and int(sample_rate) != SAMPLE_RATE:
-                seq_f = _resample_linear(seq, int(sample_rate), SAMPLE_RATE)
+                seq = _resample_linear(list(seg), int(sample_rate), SAMPLE_RATE)
+            elif isinstance(seg, array) and seg.typecode == 'h':
+                # 解码链路返回 int16 array：值域 [-32768, 32767] 除 32768 必落在 [-1, 1)，
+                # 无需逐点 max/min/float；乘 2^-15 与除 32768 二进制结果一致。
+                seq_f = [x * (1.0 / 32768.0) for x in seg]
+                seq = seq_f
             else:
-                seq_f = [max(-1.0, min(1.0, float(x) / 32768.0)) for x in seq]
-            seq = seq_f
+                seq = [max(-1.0, min(1.0, float(x) / 32768.0)) for x in seg]
             n = len(seq)
             if n < FRAME_SAMPLES // 3:
                 continue
@@ -495,12 +499,19 @@ def analyze_windows(windows_samples, sample_rate: int = SAMPLE_RATE,
     }
 
 
-def analyze_file(path: str) -> Optional[Dict[str, Any]]:
-    """从文件分析精细听感特征（16kHz 逐窗口解码，不跨窗拼接）。失败返回 None。"""
+def analyze_file(path: str, pcm=None) -> Optional[Dict[str, Any]]:
+    """从文件分析精细听感特征（16kHz 逐窗口解码，不跨窗拼接）。失败返回 None。
+
+    pcm 非空时复用调用方已解码的整曲 16kHz int16 PCM，窗口切分规则与独立解码完全一致。
+    """
     from . import audiodecode
     try:
-        samples_list, _wins, mode = audiodecode.decode_sample_windows(
-            path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
+        if pcm is not None:
+            samples_list, _wins, mode = audiodecode.sample_windows_from_pcm(
+                pcm, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
+        else:
+            samples_list, _wins, mode = audiodecode.decode_sample_windows(
+                path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
     except Exception as e:
         _capture_error('decode', e, path)
         logger.warning('yamnet decode failed %s: %s', os.path.basename(path), e)

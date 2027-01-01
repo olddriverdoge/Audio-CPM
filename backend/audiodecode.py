@@ -162,11 +162,11 @@ def probe_decode(path: str, sample_rate: int = 16000, probe_secs: float = 1.0) -
                 "stderr": str(e)[:240]}
 
 
-def decode_sample_windows(path: str, sample_rate: int = 16000, sample_secs: float = 4.0,
-                          max_windows: int = 12, dense_max_sec: float = 45.0) -> Tuple[List[array], List[Tuple[float, float]], str]:
-    """解码整曲并切出互不重叠拼接的窗口列表；返回 (windows_samples, windows_times, mode)。"""
+def sample_windows_from_pcm(pcm: array, sample_rate: int = 16000, sample_secs: float = 4.0,
+                            max_windows: int = 12, dense_max_sec: float = 45.0
+                            ) -> Tuple[List[array], List[Tuple[float, float]], str]:
+    """把已解码的整曲 PCM 按同一规则切成抽样窗口；与 decode_sample_windows 输出逐值一致。"""
     sr = int(sample_rate or 16000)
-    pcm = decode_pcm_mono_16k(path, sr)
     n = len(pcm)
     dur = (n / float(sr)) if sr > 0 else 0.0
     wins = _make_windows(dur, sample_secs, max_windows, dense_max_sec)
@@ -188,3 +188,12 @@ def decode_sample_windows(path: str, sample_rate: int = 16000, sample_secs: floa
         raise RuntimeError('音频长度不足，无法提取特征')
     mode = 'dense' if dur <= dense_max_sec else 'sampled'
     return out, times, mode
+
+
+def decode_sample_windows(path: str, sample_rate: int = 16000, sample_secs: float = 4.0,
+                          max_windows: int = 12, dense_max_sec: float = 45.0) -> Tuple[List[array], List[Tuple[float, float]], str]:
+    """解码整曲并切出互不重叠拼接的窗口列表；返回 (windows_samples, windows_times, mode)。"""
+    sr = int(sample_rate or 16000)
+    pcm = decode_pcm_mono_16k(path, sr)
+    return sample_windows_from_pcm(pcm, sample_rate=sr, sample_secs=sample_secs,
+                                   max_windows=max_windows, dense_max_sec=dense_max_sec)

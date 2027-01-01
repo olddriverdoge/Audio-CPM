@@ -183,8 +183,14 @@ class TFLiteCInterpreter:
         n = self.input_bytes // 4
         if len(floats) != n:
             raise TFLiteCError('输入长度不符：期望 %d，收到 %d' % (n, len(floats)))
-        for i in range(n):
-            self._in_buf[i] = floats[i]
+        if isinstance(floats, array) and floats.typecode == 'f':
+            self._in_buf[:] = floats
+        else:
+            try:
+                self._in_buf[:] = array('f', floats)
+            except Exception:
+                for i in range(n):
+                    self._in_buf[i] = floats[i]
         st = self._lib.TfLiteTensorCopyFromBuffer(self._in_ptr, self._in_view, self.input_bytes)
         if st != _TF_OK:
             raise TFLiteCError('TfLiteTensorCopyFromBuffer 失败：%d' % st)

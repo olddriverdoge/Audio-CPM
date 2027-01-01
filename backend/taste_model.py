@@ -366,8 +366,21 @@ def _all_anchors(weights: Dict[str, Any], kind: str = 'like') -> List[Dict[str, 
     return out
 
 
+def _cached_dot(qv: Sequence[float], v: Sequence[float], cache: Optional[Dict[int, float]]) -> float:
+    """对同一 qv 反复计算与同一成员向量的内积时复用结果（不改数值，只省重复计算）。"""
+    if cache is None:
+        return _dot(qv, v)
+    key = id(v)
+    got = cache.get(key)
+    if got is None:
+        got = _dot(qv, v)
+        cache[key] = got
+    return got
+
+
 def _anchor_knn_sim(qv: Sequence[float], anchors: Sequence[Dict[str, Any]],
-                    exclude_fp: Optional[str] = None, knn_k: int = KNN_K) -> float:
+                    exclude_fp: Optional[str] = None, knn_k: int = KNN_K,
+                    sim_cache: Optional[Dict[int, float]] = None) -> float:
     if not qv or not anchors:
         return 0.0
     sims: List[Tuple[float, float]] = []
@@ -377,7 +390,7 @@ def _anchor_knn_sim(qv: Sequence[float], anchors: Sequence[Dict[str, Any]],
         v = m.get('v') or []
         if len(v) != len(qv):
             continue
-        sims.append((_dot(qv, v), float(m.get('w') or 1.0)))
+        sims.append((_cached_dot(qv, v, sim_cache), float(m.get('w') or 1.0)))
     if not sims:
         return 0.0
     sims.sort(key=lambda x: x[0], reverse=True)
@@ -392,7 +405,7 @@ def _anchor_knn_sim(qv: Sequence[float], anchors: Sequence[Dict[str, Any]],
 
 
 def _cluster_sim(cluster: Dict[str, Any], qv: Sequence[float], exclude_fp: Optional[str] = None,
-                 knn_k: int = KNN_K) -> float:
+                 knn_k: int = KNN_K, sim_cache: Optional[Dict[int, float]] = None) -> float:
     members = cluster.get('members') or []
     if not members or not qv:
         return 0.0
@@ -404,7 +417,7 @@ def _cluster_sim(cluster: Dict[str, Any], qv: Sequence[float], exclude_fp: Optio
         v = m.get('v') or []
         if len(v) != len(qv):
             continue
-        sims.append((_dot(qv, v), float(m.get('w') or 1.0)))
+        sims.append((_cached_dot(qv, v, sim_cache), float(m.get('w') or 1.0)))
     if not sims:
         return 0.0
     sims.sort(key=lambda x: x[0], reverse=True)
@@ -416,18 +429,21 @@ def _cluster_sim(cluster: Dict[str, Any], qv: Sequence[float], exclude_fp: Optio
         num += wk * s
         den += wk
     s_knn = num / den if den > 0 else s_max
-    return 0.62 * s_knn + 0.38 * _dot(qv, centroid)
+    return 0.62 * s_knn + 0.38 * _cached_dot(qv, centroid, sim_cache)
 
 
 def _evidence_prepared(qv: Sequence[float], clusters: Sequence[Dict[str, Any]],
                        anchors: Sequence[Dict[str, Any]], exclude_fp: Optional[str] = None,
                        knn_k: int = KNN_K) -> Tuple[float, float, float, Optional[Dict[str, Any]]]:
+    # 簇内成员本身就是 anchors 的子集：同一 qv 与同一成员向量的内积只算一次，
+    # 同时供各簇的 knn 相似度与 anchor_knn_sim 使用。排序、加权与数值运算顺序不变。
+    sim_cache: Dict[int, float] = {}
     best_c, theme = None, 0.0
     for c in clusters:
-        s = _cluster_sim(c, qv, exclude_fp=exclude_fp, knn_k=knn_k)
+        s = _cluster_sim(c, qv, exclude_fp=exclude_fp, knn_k=knn_k, sim_cache=sim_cache)
         if s > theme:
             theme, best_c = s, c
-    indiv = _anchor_knn_sim(qv, anchors, exclude_fp=exclude_fp, knn_k=knn_k)
+    indiv = _anchor_knn_sim(qv, anchors, exclude_fp=exclude_fp, knn_k=knn_k, sim_cache=sim_cache)
     combined = max(theme, indiv * INDIV_FACTOR)
     return theme, indiv, combined, best_c
 
@@ -712,30 +728,95 @@ def _calibrate(likes: List[Dict[str, Any]], dislikes: List[Dict[str, Any]],
     has_l = bool(pos_pairs)
     has_d = bool(neg_pairs)
 
-    def acc_for(tl: float, td: float, mg: float) -> Tuple[float, float, float, float]:
-        th = {'tLike': tl, 'tDislike': td, 'margin': mg}
-        lr = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'liked') / max(1, len(pos_pairs))
-        dr = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'disliked') / max(1, len(neg_pairs))
-        l_wrong = sum(1 for p in pos_pairs if _pair_vote(p, th, True, has_d) == 'disliked') / max(1, len(pos_pairs))
-        d_wrong = sum(1 for p in neg_pairs if _pair_vote(p, th, has_l, True) == 'liked') / max(1, len(neg_pairs))
-        recall_term = (lr if pos_pairs else 1.0) + (dr if neg_pairs else 1.0)
-        score = recall_term - 2.0 * (l_wrong + d_wrong)
-        if pos_pairs:
-            score -= 0.8 * max(0.0, 0.80 - lr)
-        if neg_pairs:
-            score -= 0.8 * max(0.0, 0.80 - dr)
-        bg_unc = sum(1 for p in bg_pairs if _pair_vote(p, th, True, True) == 'uncertain') / len(bg_pairs) if bg_pairs else 0.0
-        return score, lr, dr, bg_unc
+    # 原实现把每个候选阈值组合逐对调用 _pair_vote 3~4 次（117 首 + 背景池 × 上千组合
+    # ≈ 百万次 Python 调用）。这里把每一对 (ls, ds) 编码成位图，阈值比较和计数全部
+    # 交给 C 级 int 位运算 + bit_count；判定条件和优先级与原 _vote_from_scores 完全一致。
+    def _ge_mask(vals: Sequence[float], t: float) -> int:
+        m = 0
+        bit = 1
+        for v in vals:
+            if v >= t:
+                m |= bit
+            bit <<= 1
+        return m
+
+    def _popcount(x: int) -> int:
+        try:
+            return x.bit_count()
+        except AttributeError:  # pragma: no cover - Python < 3.8 兼容
+            return bin(x).count('1')
+
+    pos_l = [p[0] for p in pos_pairs]
+    pos_d = [p[1] for p in pos_pairs]
+    neg_l = [p[0] for p in neg_pairs]
+    neg_d = [p[1] for p in neg_pairs]
+    bg_l = [p[0] for p in bg_pairs]
+    bg_d = [p[1] for p in bg_pairs]
+    pos_like_t = {t: _ge_mask(pos_l, t) for t in t_l_cands}
+    pos_d_td = {t: _ge_mask(pos_d, t) for t in t_d_cands}
+    neg_l_t = {t: _ge_mask(neg_l, t) for t in t_l_cands} if has_l else {}
+    neg_d_td = {t: _ge_mask(neg_d, t) for t in t_d_cands}
+    bg_l_t = {t: _ge_mask(bg_l, t) for t in t_l_cands}
+    bg_d_td = {t: _ge_mask(bg_d, t) for t in t_d_cands}
+    if has_d:
+        pos_like_mg = {mg: _ge_mask([a - b for a, b in zip(pos_l, pos_d)], mg) for mg in margins}
+        pos_dis_mg = {mg: _ge_mask([b - a for a, b in zip(pos_l, pos_d)], mg) for mg in margins}
+        bg_like_mg = {mg: _ge_mask([a - b for a, b in zip(bg_l, bg_d)], mg) for mg in margins}
+        bg_dis_mg = {mg: _ge_mask([b - a for a, b in zip(bg_l, bg_d)], mg) for mg in margins}
+    else:
+        pos_like_mg = pos_dis_mg = {}
+        bg_like_mg = bg_dis_mg = {}
+    if has_l:
+        neg_like_mg = {mg: _ge_mask([a - b for a, b in zip(neg_l, neg_d)], mg) for mg in margins}
+        neg_dis_mg = {mg: _ge_mask([b - a for a, b in zip(neg_l, neg_d)], mg) for mg in margins}
+    else:
+        neg_like_mg = neg_dis_mg = {}
+    total_bg = len(bg_pairs)
+    pos_den = max(1, len(pos_pairs))
+    neg_den = max(1, len(neg_pairs))
 
     best = (DEFAULT_TLIKE, DEFAULT_TDISLIKE, DEFAULT_MARGIN)
     best_score = -1e9
     if pos_pairs or neg_pairs:
         for tl in t_l_cands:
+            pos_like_base = pos_like_t[tl]
+            neg_like_base = neg_l_t[tl] if has_l else 0
+            bg_like_base = bg_l_t[tl]
             for td in t_d_cands:
+                pos_d_mask = pos_d_td[td]
+                neg_d_mask = neg_d_td[td]
+                bg_d_mask = bg_d_td[td]
                 for mg in margins:
-                    sc, _lr, _dr, _bu = acc_for(tl, td, mg)
+                    if has_d:
+                        pos_dis = pos_d_mask & pos_dis_mg[mg]
+                        pos_like = pos_like_base & pos_like_mg[mg] & ~pos_dis
+                    else:
+                        pos_dis = 0
+                        pos_like = pos_like_base
+                    if has_l:
+                        neg_dis = neg_d_mask & neg_dis_mg[mg]
+                        neg_like = neg_like_base & neg_like_mg[mg] & ~neg_dis
+                    else:
+                        neg_dis = neg_d_mask
+                        neg_like = 0
+                    lr = _popcount(pos_like) / pos_den
+                    dr = _popcount(neg_dis) / neg_den
+                    l_wrong = _popcount(pos_dis) / pos_den
+                    d_wrong = _popcount(neg_like) / neg_den
+                    recall_term = (lr if pos_pairs else 1.0) + (dr if neg_pairs else 1.0)
+                    sc = recall_term - 2.0 * (l_wrong + d_wrong)
+                    if pos_pairs:
+                        sc -= 0.8 * max(0.0, 0.80 - lr)
+                    if neg_pairs:
+                        sc -= 0.8 * max(0.0, 0.80 - dr)
+                    if total_bg:
+                        bg_dis = bg_d_mask & bg_dis_mg[mg]
+                        bg_like = bg_like_base & bg_like_mg[mg] & ~bg_dis
+                        bg_unc = (total_bg - _popcount(bg_dis | bg_like)) / float(total_bg)
+                    else:
+                        bg_unc = 0.0
                     # 轻惩罚阈值漂移与过大 margin，避免只有少量样本时把门槛推到极端
-                    sel = sc - 0.004 * abs(tl - 0.66) - 0.004 * abs(td - 0.66) - 0.015 * mg
+                    sel = sc - 0.004 * abs(tl - 0.66) - 0.004 * abs(td - 0.66) - 0.015 * mg - 0.0 * bg_unc
                     if sel > best_score + 1e-9 or (abs(sel - best_score) <= 1e-9 and
                                                   (tl, td, -mg) < (best[0], best[1], -best[2])):
                         best_score, best = sel, (tl, td, mg)

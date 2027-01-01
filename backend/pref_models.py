@@ -556,18 +556,10 @@ def predict_mlp(weights: Dict[str, Any], x: Sequence[float],
     b1 = weights.get('b1') or [0.0] * len(W1)
     W2 = weights.get('W2') or []
     b2 = weights.get('b2') or [0.0] * len(W2)
-    h = []
-    for j, row in enumerate(W1):
-        s = float(b1[j]) if j < len(b1) else 0.0
-        for a, b in zip(row, x):
-            s += a * b
-        h.append(math.tanh(s))
-    z = []
-    for k in range(len(W2)):
-        s = float(b2[k]) if k < len(b2) else 0.0
-        for a, b in zip(W2[k], h):
-            s += a * b
-        z.append(s)
+    h = [math.tanh(sum(map(_MUL, row, x), float(b1[j]) if j < len(b1) else 0.0))
+         for j, row in enumerate(W1)]
+    z = [sum(map(_MUL, W2[k], h), float(b2[k]) if k < len(b2) else 0.0)
+         for k in range(len(W2))]
     while len(z) < 2:
         z.append(0.0)
     if c:
