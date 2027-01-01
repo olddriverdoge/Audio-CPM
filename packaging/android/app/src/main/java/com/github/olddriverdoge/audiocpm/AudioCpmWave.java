@@ -5,6 +5,7 @@ import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -38,7 +39,7 @@ public final class AudioCpmWave {
         return codecPeaks(srcPath, buckets, outPath);
     }
 
-    /** 用 libffmpegbin.so 解成 8kHz 单声道 s16le，边读边算 100ms 窗口峰值。 */
+    /** 用 libffmpegbin.so 解成 8kHz 单声道 WAV，剥离 data 块后算 100ms 窗口峰值。 */
     private static boolean ffmpegPeaks(String srcPath, int buckets, String outPath) {
         Process proc = null;
         try {
@@ -47,29 +48,34 @@ public final class AudioCpmWave {
             File bin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libffmpegbin.so");
             if (!bin.isFile()) return false;
             int rate = probeRate(srcPath);
-            ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "-v", "error",
-                    "-i", srcPath, "-f", "s16le", "-ac", "1", "-ar", "8000", "-");
+            ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "-v", "error", "-nostdin",
+                    "-i", srcPath, "-vn", "-f", "wav", "-ac", "1", "-ar", "8000", "-");
             pb.redirectError(new File(ctx.getCacheDir(), "wave_err.txt"));
             proc = pb.start();
             InputStream is = proc.getInputStream();
+            ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) rawOut.write(buf, 0, n);
+            proc.waitFor();
+            byte[] raw = rawOut.toByteArray();
+            int dataIdx = findWavDataOffset(raw);
+            if (dataIdx < 0) return false;
+            int base = dataIdx + 8;
             int windowFrames = 800;   // 8kHz * 100ms
             ArrayList<Double> windows = new ArrayList<>();
             double curMax = 0.0;
-            int inWin = 0, n;
-            while ((n = is.read(buf)) > 0) {
-                for (int i = 0; i + 1 < n; i += 2) {
-                    short v = (short) (((buf[i + 1] & 0xFF) << 8) | (buf[i] & 0xFF));
-                    double a = Math.abs(v) / 32768.0;
-                    if (a > curMax) curMax = a;
-                    if (++inWin >= windowFrames) {
-                        windows.add(curMax);
-                        curMax = 0.0;
-                        inWin = 0;
-                    }
+            int inWin = 0;
+            for (int i = base; i + 1 < raw.length; i += 2) {
+                short v = (short) (((raw[i + 1] & 0xFF) << 8) | (raw[i] & 0xFF));
+                double a = Math.abs(v) / 32768.0;
+                if (a > curMax) curMax = a;
+                if (++inWin >= windowFrames) {
+                    windows.add(curMax);
+                    curMax = 0.0;
+                    inWin = 0;
                 }
             }
-            proc.waitFor();
             if (windows.isEmpty()) return false;
             double[] peaks = downsample(windows, buckets);
             return writeJson(outPath, peaks, rate);
@@ -78,6 +84,17 @@ public final class AudioCpmWave {
         } finally {
             if (proc != null) proc.destroy();
         }
+    }
+
+    /** 定位 WAV 管道里的 data 块；返回 data 标记起始下标，找不到返回 -1。 */
+    private static int findWavDataOffset(byte[] raw) {
+        if (raw == null) return -1;
+        for (int i = 0; i + 4 <= raw.length; i++) {
+            if (raw[i] == 'd' && raw[i + 1] == 'a' && raw[i + 2] == 't' && raw[i + 3] == 'a') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /** 只用 MediaExtractor 读元数据，不解码。 */

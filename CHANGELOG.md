@@ -1,3 +1,11 @@
+## 0.16.3（versionCode 226）
+
+- **修复裁剪版 Android FFmpeg 缺少 raw PCM muxer 导致双引擎画像全部为空**：
+  - 真机探针返回 `Requested output format 's16le' is not known`，定位到共用解码路径使用了旧裁剪包未编入的 `s16le` 原始 PCM muxer；WAV muxer 在播放/波形链路保留可用。
+  - 后端 MusicNN / YAMNet 共用解码与只读探针改为输出 WAV 管道，Python 侧定位并剥离 RIFF `data` 块，不再依赖 `s16le` muxer。
+  - Android 原生波形 FFmpeg 路径同步改为 WAV 管道并剥离 `data` 块，避免波形峰值在同一裁剪包上回退慢路径。
+- **回归与测试**：云端回归 **API 99/99、RUNTIME-CAPI 7/7、UI 98/98**；解码命令断言必须使用 WAV 管道且不出现 `s16le`；继续保留双引擎强制门禁与 decode/inference/engine 分阶段诊断。
+
 ## 0.16.2（versionCode 225）
 
 - **双引擎画像失败的解码环境与阶段诊断修复**：

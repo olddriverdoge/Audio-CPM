@@ -4,7 +4,7 @@
 设计要点：
 - 返回「按窗口分开」的采样序列列表 List[array('h')]，绝不跨窗硬拼 WAV/PCM，杜绝跨窗接缝假瞬态；
 - 优先用 Python wave 直接读 16kHz 单声道 WAV；非 16kHz/单声道 WAV 或其它编码格式走 FFmpeg
-  一次性解码为 16kHz s16le 管道输出（无多线程 numpy 依赖，纯 Python array + wave + subprocess）；
+  一次性解码为 16kHz WAV 管道输出（无多线程 numpy 依赖，纯 Python array + wave + subprocess）；
 - 长音频按窗口均匀抽样，短视频/短音频从头截段；每个窗口记录真实 (startSec, endSec) 时间范围。
 """
 import math
@@ -51,6 +51,18 @@ def _make_windows(duration: float, sample_secs: float, max_windows: int, dense_m
     return [(round(st, 4), round(min(duration, st + seg), 4)) for st in starts]
 
 
+def _pcm_from_wav_bytes(raw: bytes, returncode: Any, stderr: str) -> array:
+    """从 FFmpeg WAV 管道里剥离 RIFF data 块；裁剪版 FFmpeg 不一定包含 s16le muxer。"""
+    idx = raw.find(b'data')
+    if idx < 0 or idx + 8 > len(raw):
+        raise DecodeError('WAV 管道缺少 data 块: %s' % (stderr or returncode), returncode, stderr)
+    pcm = raw[idx + 8:]
+    pcm = pcm[:len(pcm) - (len(pcm) % 2)]
+    a = array('h')
+    a.frombytes(pcm)
+    return a
+
+
 def decode_pcm_mono_16k(path: str, sample_rate: int = 16000) -> array:
     """整文件解码为 16kHz 单声道 16-bit array('h')；失败抛异常。"""
     ext = os.path.splitext(path)[1].lower()
@@ -94,17 +106,18 @@ def decode_pcm_mono_16k(path: str, sample_rate: int = 16000) -> array:
             pass
     if not ffbin.available():
         raise DecodeError('缺少 FFmpeg 解码依赖，无法解码非 WAV 音频；请到「依赖中心」下载 FFmpeg')
-    cmd = ffbin.cmd('-v', 'error', '-i', path, '-ac', '1', '-ar', str(sr), '-f', 's16le', '-')
+    # 裁剪版 Android FFmpeg 不一定编入 raw PCM s16le muxer；WAV muxer 是播放/波形链路
+    # 一直保留的组件。只多 44 字节头，Python 侧按 data 块剥离即可。
+    cmd = ffbin.cmd('-v', 'error', '-nostdin', '-i', path, '-vn',
+                    '-ac', '1', '-ar', str(sr), '-f', 'wav', '-')
     # Android 私有目录/linker64 模式下必须复用 ffbin.ENV；否则会丢掉 LD_LIBRARY_PATH，
     # 导致 -version 自检通过、真实解码子进程却加载不到依赖库。
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        timeout=180, env=ffbin.ENV)
+    err = (r.stderr or b'').decode('utf-8', 'ignore')[:240]
     if r.returncode != 0 or not r.stdout:
-        err = (r.stderr or b'').decode('utf-8', 'ignore')[:240]
         raise DecodeError('音频解码失败: %s' % (err or r.returncode), r.returncode, err)
-    a = array('h')
-    a.frombytes(r.stdout)
-    return a
+    return _pcm_from_wav_bytes(r.stdout, r.returncode, err)
 
 
 def probe_decode(path: str, sample_rate: int = 16000, probe_secs: float = 1.0) -> Dict[str, Any]:
@@ -127,15 +140,23 @@ def probe_decode(path: str, sample_rate: int = 16000, probe_secs: float = 1.0) -
     if not ffbin.available():
         return {"ok": False, "stage": "ffmpeg", "samples": 0, "returncode": None,
                 "stderr": "FFmpeg 不可用"}
-    cmd = ffbin.cmd('-v', 'error', '-t', str(secs), '-i', path, '-ac', '1', '-ar', str(sr),
-                    '-f', 's16le', '-')
+    cmd = ffbin.cmd('-v', 'error', '-nostdin', '-t', str(secs), '-i', path, '-vn',
+                    '-ac', '1', '-ar', str(sr), '-f', 'wav', '-')
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=30, env=ffbin.ENV)
         err = (r.stderr or b'').decode('utf-8', 'ignore')[:240]
-        return {"ok": r.returncode == 0 and bool(r.stdout), "stage": "ffmpeg",
-                "samples": len(r.stdout or b'') // 2, "returncode": r.returncode,
-                "stderr": err}
+        pcm_samples = 0
+        ok = r.returncode == 0 and bool(r.stdout)
+        if ok:
+            try:
+                pcm = _pcm_from_wav_bytes(r.stdout, r.returncode, err)
+                pcm_samples = len(pcm)
+            except DecodeError as e:
+                ok = False
+                err = str(e)[:240]
+        return {"ok": ok, "stage": "ffmpeg",
+                "samples": pcm_samples, "returncode": r.returncode, "stderr": err}
     except Exception as e:
         return {"ok": False, "stage": "ffmpeg", "samples": 0, "returncode": None,
                 "stderr": str(e)[:240]}

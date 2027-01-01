@@ -1115,12 +1115,16 @@ class ApiRegression:
             if not ffbin.available():
                 return "skipped: ffmpeg unavailable"
             captured: Dict[str, Any] = {}
+            pcm = b"\0" * 400
+            wav = (b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00"
+                   b"data" + len(pcm).to_bytes(4, "little") + pcm)
             class _Proc:
                 returncode = 0
-                stdout = b"\0" * 400
+                stdout = wav
                 stderr = b""
             old_run = audiodecode.subprocess.run
             def fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
                 captured.update(kwargs)
                 return _Proc()
             audiodecode.subprocess.run = fake_run
@@ -1130,7 +1134,10 @@ class ApiRegression:
                 audiodecode.subprocess.run = old_run
             self.require(captured.get("env") is ffbin.ENV,
                          f"decode subprocess must inherit ffbin.ENV: {list(captured.keys())}")
-            return "decode subprocess env passed through"
+            cmd = captured.get("cmd") or []
+            self.require("-f" in cmd and "wav" in cmd and "s16le" not in cmd,
+                         f"decode must use WAV pipe, not stripped raw PCM muxer: {cmd}")
+            return "decode subprocess env and WAV pipe passed through"
 
         self.check("audiodecode passes Android FFmpeg runtime environment", decode_env_passthrough)
 
