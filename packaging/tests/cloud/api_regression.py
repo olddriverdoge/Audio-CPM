@@ -1105,9 +1105,34 @@ class ApiRegression:
             self.require(int(labels.get("analysisFailed") or 0) == 0,
                          f"fixture should not mark analysis failure: {labels}")
             self.require(isinstance(d.get("items") or [], list), f"items should be list: {d}")
+            self.require(isinstance(d.get("probe") or {}, dict), f"probe should be dict: {d}")
             return f"diag: ready={labels.get('ready')}/{labels.get('total')}, cache={cache}"
 
         self.check("training diagnostic separates engine runtime, cache and missing-track reasons", training_diagnostic)
+
+        def decode_env_passthrough():
+            from backend import audiodecode, ffbin
+            if not ffbin.available():
+                return "skipped: ffmpeg unavailable"
+            captured: Dict[str, Any] = {}
+            class _Proc:
+                returncode = 0
+                stdout = b"\0" * 400
+                stderr = b""
+            old_run = audiodecode.subprocess.run
+            def fake_run(cmd, **kwargs):
+                captured.update(kwargs)
+                return _Proc()
+            audiodecode.subprocess.run = fake_run
+            try:
+                audiodecode.decode_pcm_mono_16k("/tmp/audio-cpm-env-probe.flac")
+            finally:
+                audiodecode.subprocess.run = old_run
+            self.require(captured.get("env") is ffbin.ENV,
+                         f"decode subprocess must inherit ffbin.ENV: {list(captured.keys())}")
+            return "decode subprocess env passed through"
+
+        self.check("audiodecode passes Android FFmpeg runtime environment", decode_env_passthrough)
 
         def summary_regenerates_for_old_model():
             import sqlite3 as _sqlite3, json as _json

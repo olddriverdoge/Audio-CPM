@@ -469,12 +469,27 @@ const PrefUI = (() => {
     lines.push(`- 标签：总 ${labels.total || 0}，就绪 ${labels.ready || 0}，缺声学 ${labels.missingEmbedding || 0}，` +
       `缺 MusicNN ${labels.missingMusicnn || 0}，缺 YAMNet ${labels.missingYamnet || 0}，` +
       `文件缺失 ${labels.blockedNoFile || 0}，引擎不可用 ${labels.engineUnavailable || 0}，分析失败 ${labels.analysisFailed || 0}`);
+    const probe = d.probe || {};
+    if (probe.pathTail) {
+      const probeStatus = probe.ok ? '成功' : '失败';
+      lines.push(`- 单轨解码探针：${probe.pathTail}；解码=${probeStatus}（${probe.stage || 'unknown'}，采样 ${probe.samples || 0}）` +
+        `${probe.stderr ? '：' + probe.stderr : ''}`);
+      for (const pid of ['musicnn', 'yamnet']) {
+        const p = probe[pid];
+        if (p) {
+          lines.push(`  · ${pid}：${p.ok ? '画像生成成功' : '失败'}` +
+            `${p.stage ? '（' + p.stage + '）' : ''}${p.error ? '：' + p.error : ''}`);
+        }
+      }
+    }
     const items = d.items || [];
     if (items.length) {
       lines.push('- 未就绪样例：');
       for (const it of items.slice(0, 5)) {
         const reasons = (it.reasons || []).map(x => reasonLabels[x] || x).join('、');
-        lines.push(`  · ${it.title || it.pathTail || '未命名'}（${it.kind || '?'}）：${reasons || '画像不完整'}`);
+        const errParts = Object.values(it.errors || {}).filter(Boolean);
+        lines.push(`  · ${it.title || it.pathTail || '未命名'}（${it.kind || '?'}）：${reasons || '画像不完整'}` +
+          (errParts.length ? `；${errParts.join('；')}` : ''));
       }
     } else {
       lines.push('- 未就绪样例：无');

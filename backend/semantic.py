@@ -50,6 +50,7 @@ _CONCEPT_DEFS_CACHE: Optional[List[Dict[str, Any]]] = None
 _ENGINE = None
 _ENGINE_KEY = ""
 _LAST_ERROR = ""
+_LAST_ERROR_DETAIL: Dict[str, str] = {"stage": "", "error": "", "path": ""}
 _INFER_LOCK = threading.RLock()
 
 
@@ -270,6 +271,24 @@ def _find_so() -> str:
     return ""
 
 
+def last_error_detail() -> Dict[str, str]:
+    return dict(_LAST_ERROR_DETAIL)
+
+
+def _capture_error(stage: str, exc: Exception, path: str = "") -> None:
+    global _LAST_ERROR, _LAST_ERROR_DETAIL
+    detail = str(exc or "")[:240]
+    _LAST_ERROR = "[%s] %s" % (stage, detail) if stage else detail
+    _LAST_ERROR_DETAIL = {"stage": stage, "error": detail,
+                          "path": os.path.basename(path or "")}
+
+
+def _clear_error() -> None:
+    global _LAST_ERROR, _LAST_ERROR_DETAIL
+    _LAST_ERROR = ""
+    _LAST_ERROR_DETAIL = {"stage": "", "error": "", "path": ""}
+
+
 def last_error() -> str:
     return _LAST_ERROR
 
@@ -305,12 +324,12 @@ def self_test() -> tuple:
 
 
 def refresh() -> None:
-    global _ENGINE, _ENGINE_KEY, _LAST_ERROR
+    global _ENGINE, _ENGINE_KEY, _LAST_ERROR, _LAST_ERROR_DETAIL
     with _INFER_LOCK:
         old = _ENGINE
         _ENGINE = None
         _ENGINE_KEY = ""
-        _LAST_ERROR = ""
+        _clear_error()
         if old is not None:
             try:
                 old.close()
@@ -429,12 +448,12 @@ def _get_engine():
     global _ENGINE, _ENGINE_KEY, _LAST_ERROR
     mtt_p, msd_p = _find_models()
     if not mtt_p or not msd_p:
-        _LAST_ERROR = "未安装 MusicNN 模型文件（请到「依赖中心」下载/修复「音乐语义识别引擎」）"
+        _capture_error("engine", RuntimeError("未安装 MusicNN 模型文件（请到「依赖中心」下载/修复「音乐语义识别引擎」）"))
         raise RuntimeError(_LAST_ERROR)
     if _is_android():
         so = _find_so()
         if not so:
-            _LAST_ERROR = "未安装 TFLite C 推理库 libtflite.so（请到「依赖中心」修复「音乐语义识别引擎」）"
+            _capture_error("engine", RuntimeError("未安装 TFLite C 推理库 libtflite.so（请到「依赖中心」修复「音乐语义识别引擎」）"))
             raise RuntimeError(_LAST_ERROR)
         key = ("android-capi", mtt_p, msd_p, so)
     else:
@@ -467,7 +486,7 @@ def _get_engine():
                     pass
             return _ENGINE
         except Exception as e:
-            _LAST_ERROR = str(e)[:240]
+            _capture_error("engine", e)
             logger.warning("MusicNN engine init failed: %s", _LAST_ERROR)
             raise
 
@@ -525,11 +544,19 @@ def analyze_windows(windows_samples, sample_rate: int = SAMPLE_RATE,
 
 
 def analyze_file(path: str) -> Optional[Dict[str, Any]]:
+    from . import audiodecode
     try:
-        from . import audiodecode
         samples_list, _wins, mode = audiodecode.decode_sample_windows(
             path, sample_rate=SAMPLE_RATE, sample_secs=4.0, max_windows=12, dense_max_sec=45.0)
-        return analyze_windows(samples_list, sample_rate=SAMPLE_RATE, mode=mode)
     except Exception as e:
-        logger.warning("semantic analyze failed %s: %s", os.path.basename(path), e)
+        _capture_error("decode", e, path)
+        logger.warning("semantic decode failed %s: %s", os.path.basename(path), e)
+        return None
+    try:
+        result = analyze_windows(samples_list, sample_rate=SAMPLE_RATE, mode=mode)
+        _clear_error()
+        return result
+    except Exception as e:
+        _capture_error("inference", e, path)
+        logger.warning("semantic inference failed %s: %s", os.path.basename(path), e)
         return None

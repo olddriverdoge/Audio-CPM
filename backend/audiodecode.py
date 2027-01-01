@@ -12,9 +12,18 @@ import os
 import subprocess
 import wave
 from array import array
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from . import ffbin
+
+
+class DecodeError(RuntimeError):
+    """音频解码失败；保留返回码与 FFmpeg stderr，供训练诊断区分解码/推理阶段。"""
+
+    def __init__(self, message: str, returncode: Any = None, stderr: str = ""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
 
 
 def _make_windows(duration: float, sample_secs: float, max_windows: int, dense_max_sec: float) -> List[Tuple[float, float]]:
@@ -84,15 +93,52 @@ def decode_pcm_mono_16k(path: str, sample_rate: int = 16000) -> array:
         except Exception:
             pass
     if not ffbin.available():
-        raise RuntimeError('缺少 FFmpeg 解码依赖，无法解码非 WAV 音频；请到「依赖中心」下载 FFmpeg')
+        raise DecodeError('缺少 FFmpeg 解码依赖，无法解码非 WAV 音频；请到「依赖中心」下载 FFmpeg')
     cmd = ffbin.cmd('-v', 'error', '-i', path, '-ac', '1', '-ar', str(sr), '-f', 's16le', '-')
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    # Android 私有目录/linker64 模式下必须复用 ffbin.ENV；否则会丢掉 LD_LIBRARY_PATH，
+    # 导致 -version 自检通过、真实解码子进程却加载不到依赖库。
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=180, env=ffbin.ENV)
     if r.returncode != 0 or not r.stdout:
-        err = (r.stderr or b'').decode('utf-8', 'ignore')[:160]
-        raise RuntimeError('音频解码失败: %s' % (err or r.returncode))
+        err = (r.stderr or b'').decode('utf-8', 'ignore')[:240]
+        raise DecodeError('音频解码失败: %s' % (err or r.returncode), r.returncode, err)
     a = array('h')
     a.frombytes(r.stdout)
     return a
+
+
+def probe_decode(path: str, sample_rate: int = 16000, probe_secs: float = 1.0) -> Dict[str, Any]:
+    """只读诊断：只解码前 probe_secs 秒，快速区分 FFmpeg 启动/解码失败与神经推理失败。"""
+    sr = int(sample_rate or 16000)
+    secs = max(0.2, min(5.0, float(probe_secs or 1.0)))
+    if not path or not os.path.isfile(path):
+        return {"ok": False, "stage": "file", "samples": 0, "returncode": None,
+                "stderr": "文件不存在或不可访问"}
+    if path.lower().endswith('.wav'):
+        try:
+            with wave.open(path, 'rb') as w:
+                frames = min(w.getnframes(), int(secs * w.getframerate()))
+                raw = w.readframes(frames)
+            return {"ok": True, "stage": "wav", "samples": len(raw) // 2,
+                    "returncode": 0, "stderr": ""}
+        except Exception as e:
+            return {"ok": False, "stage": "wav", "samples": 0, "returncode": None,
+                    "stderr": str(e)[:240]}
+    if not ffbin.available():
+        return {"ok": False, "stage": "ffmpeg", "samples": 0, "returncode": None,
+                "stderr": "FFmpeg 不可用"}
+    cmd = ffbin.cmd('-v', 'error', '-t', str(secs), '-i', path, '-ac', '1', '-ar', str(sr),
+                    '-f', 's16le', '-')
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=30, env=ffbin.ENV)
+        err = (r.stderr or b'').decode('utf-8', 'ignore')[:240]
+        return {"ok": r.returncode == 0 and bool(r.stdout), "stage": "ffmpeg",
+                "samples": len(r.stdout or b'') // 2, "returncode": r.returncode,
+                "stderr": err}
+    except Exception as e:
+        return {"ok": False, "stage": "ffmpeg", "samples": 0, "returncode": None,
+                "stderr": str(e)[:240]}
 
 
 def decode_sample_windows(path: str, sample_rate: int = 16000, sample_secs: float = 4.0,

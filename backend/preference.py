@@ -3383,7 +3383,10 @@ class PreferenceStore:
                                 c.commit()
                             sem = sem_new
                         else:
-                            errors["musicnn"] = "MusicNN 引擎未返回有效画像"
+                            detail = getattr(semantic_lib, "last_error_detail", lambda: {})()
+                            stage = detail.get("stage") or "analysis"
+                            detail_text = detail.get("error") or "MusicNN 引擎未返回有效画像"
+                            errors["musicnn"] = "MusicNN [%s] %s" % (stage, detail_text)
                     except Exception as e:
                         _log("semantic failed %s: %s" % (os.path.basename(p), e))
                         errors["musicnn"] = str(e)[:160]
@@ -3418,7 +3421,10 @@ class PreferenceStore:
                                     c.commit()
                                 sem_y = ynew
                             else:
-                                errors["yamnet"] = "YAMNet 引擎未返回有效画像"
+                                detail = getattr(yamnet_lib, "last_error_detail", lambda: {})()
+                                stage = detail.get("stage") or "analysis"
+                                detail_text = detail.get("error") or "YAMNet 引擎未返回有效画像"
+                                errors["yamnet"] = "YAMNet [%s] %s" % (stage, detail_text)
                         except Exception as e:
                             _log("yamnet failed %s: %s" % (os.path.basename(p), e))
                             errors["yamnet"] = str(e)[:160]
@@ -4657,7 +4663,8 @@ class PreferenceStore:
                              if pref_models.has_musicnn_profile(s.get("semantic")) and
                              pref_models.has_yamnet_profile(s.get("semantic_y"))]
                 if len(trainable) < MIN_TRAIN_SAMPLES:
-                    raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且双引擎画像不能缺失或无法解码）")
+                    self._train_state["errorCode"] = "TRAIN_INPUT_INCOMPLETE"
+                    raise RuntimeError(self._training_input_error(diag))
                 missing_y = int(diag.get("missingYamnet") or 0)
                 if semantic_missing or missing_y:
                     self._train_state["errorCode"] = "TRAIN_INPUT_INCOMPLETE"
@@ -5604,9 +5611,31 @@ class PreferenceStore:
                                         pref_models.has_musicnn_profile(sem),
                                         pref_models.has_yamnet_profile(sem_y),
                                         reasons, root_reasons, errors)
+        probe_item = next((x for x in stats["items"]
+                           if x.get("fileExists") and "analysisFailed" in (x.get("rootReasons") or [])),
+                          None)
+        decode_probe: Dict[str, Any] = {}
+        if probe_item:
+            probe_path = probe_item.get("path") or ""
+            decode_probe = audiodecode.probe_decode(probe_path)
+            decode_probe["pathTail"] = probe_item.get("pathTail") or os.path.basename(probe_path)
+            if decode_probe.get("ok"):
+                if engines["musicnn"].get("available"):
+                    mn_result = semantic_lib.analyze_file(probe_path)
+                    mn_detail = semantic_lib.last_error_detail()
+                    decode_probe["musicnn"] = {
+                        "ok": bool(mn_result), "stage": mn_detail.get("stage") or "",
+                        "error": mn_detail.get("error") or ""}
+                if engines["yamnet"].get("available"):
+                    yn_result = yamnet_lib.analyze_file(probe_path)
+                    yn_detail = yamnet_lib.last_error_detail()
+                    decode_probe["yamnet"] = {
+                        "ok": bool(yn_result), "stage": yn_detail.get("stage") or "",
+                        "error": yn_detail.get("error") or ""}
         items = list(stats["items"])[: int(sample_limit or 10)]
         return {"ok": True, "engines": engines, "cache": cache,
                 "labels": {k: v for k, v in stats.items() if k != "items"},
+                "probe": decode_probe,
                 "items": items, "totalItems": len(stats["items"])}
 
     def rollback_model(self) -> Dict[str, Any]:
