@@ -3264,13 +3264,71 @@ class PreferenceStore:
                 "album": r["album"] or "", "event_id": r["id"],
             } for r in rows]
 
+    def _record_train_diag(self, diag: Optional[Dict[str, Any]], stats: Dict[str, Any],
+                          lab: Dict[str, Any], exists: bool, has_emb: bool, has_mn: bool,
+                          has_yn: bool, reasons: List[str], root_reasons: List[str],
+                          errors: Dict[str, str]) -> None:
+        kind = str(lab.get("kind") or "like")
+        stats["byKind"][kind] = int(stats["byKind"].get(kind, 0)) + 1
+        stats["fileExists" if exists else "fileMissing"] += 1
+        if not has_emb:
+            stats["missingEmbedding"] += 1
+            stats["excludedNoCache"] += 1
+            return
+        stats["embeddingCached"] += 1
+        stats["musicnnCached" if has_mn else "missingMusicnn"] += 1
+        stats["yamnetCached" if has_yn else "missingYamnet"] += 1
+        if not reasons:
+            stats["ready"] += 1
+            return
+        if "fileMissing" in root_reasons:
+            stats["blockedNoFile"] += 1
+        if "engineUnavailable" in root_reasons:
+            stats["engineUnavailable"] += 1
+        if "analysisFailed" in root_reasons:
+            stats["analysisFailed"] += 1
+        p = _norm_local_file(lab.get("path") or "")
+        item = {
+            "kind": kind,
+            "title": lab.get("title") or os.path.basename(p or lab.get("path") or ""),
+            "artist": lab.get("artist") or "",
+            "path": p or str(lab.get("path") or ""),
+            "pathTail": os.path.basename(p or str(lab.get("path") or "")),
+            "fingerprint": str(lab.get("fingerprint") or "")[:10],
+            "fileExists": exists,
+            "hasEmbedding": has_emb,
+            "hasMusicnn": has_mn,
+            "hasYamnet": has_yn,
+            "reasons": reasons,
+            "rootReasons": root_reasons,
+            "errors": errors,
+        }
+        if isinstance(diag, dict):
+            diag["items"].append(item)
+
     def _build_train_samples(self, labels: List[Dict[str, Any]],
-                             with_yamnet: bool = False
+                             with_yamnet: bool = False,
+                             diag: Optional[Dict[str, Any]] = None
                              ) -> Tuple[List[Dict[str, Any]], int, int]:
         samples: List[Dict[str, Any]] = []
         unavailable = 0
         semantic_missing = 0
         rating_map = self._real_rating_map()
+        stats: Dict[str, Any] = {
+            "total": len(labels),
+            "byKind": {"like": 0, "dislike": 0},
+            "fileExists": 0, "fileMissing": 0,
+            "embeddingCached": 0, "musicnnCached": 0, "yamnetCached": 0,
+            "ready": 0, "missingEmbedding": 0, "excludedNoCache": 0,
+            "missingMusicnn": 0, "missingYamnet": 0,
+            "blockedNoFile": 0, "engineUnavailable": 0, "analysisFailed": 0,
+            "items": [],
+        }
+        if isinstance(diag, dict):
+            diag.clear()
+            diag.update(stats)
+        mn_avail = semantic_lib.available()
+        yn_avail = yamnet_lib.available()
         # 不在整段特征提取期间持有写事务，避免阻塞用户正在进行的打星/不喜欢保存。
         for idx, lab in enumerate(labels):
             self._train_state.update({"phase": "embedding", "done": idx,
@@ -3280,8 +3338,14 @@ class PreferenceStore:
             with _conn() as c:
                 got = self._get_embedding(c, fp)
             p = _norm_local_file(lab["path"])
+            exists = bool(p and os.path.isfile(p))
+            reasons: List[str] = []
+            root_reasons: List[str] = []
+            errors: Dict[str, str] = {}
+            if not exists:
+                root_reasons.append("fileMissing")
             if got is None:
-                if p and os.path.isfile(p):
+                if exists:
                     try:
                         vec, prof = extract_embedding(p)
                         with _conn() as c:
@@ -3290,61 +3354,184 @@ class PreferenceStore:
                         got = (vec, prof)
                     except Exception as e:
                         _log("embedding failed %s: %s" % (os.path.basename(p), e))
+                        errors["embedding"] = str(e)[:160]
                         got = None
                 else:
                     got = None
             if got is None:
                 unavailable += 1
+                reasons.append("embeddingMissing")
+                if not exists:
+                    root_reasons.append("analysisFailed" if errors.get("embedding") else "fileMissing")
+                else:
+                    root_reasons.append("analysisFailed")
+                self._record_train_diag(diag, stats, lab, exists, False, False, False,
+                                        reasons, root_reasons, errors)
                 continue
             vec, prof = got
-            # 预训练语义画像：16kHz YAMNet 1024 维嵌入 + 521 标签，按 fingerprint 缓存（文件删了也能用）。
+            # 预训练语义画像：MusicNN 乐器/人声/风格/情绪标签 + 753 维音色嵌入，按 fingerprint 缓存。
             with _conn() as c:
                 sem = self._get_semantic(c, fp)
-            if (sem is None or not sem.get("emb")) and p and os.path.isfile(p) and semantic_lib.available():
-                try:
-                    sem_new = semantic_lib.analyze_file(p)
-                    if sem_new:
-                        with _conn() as c:
-                            self._save_semantic(c, fp, sem_new)
-                            c.commit()
-                        sem = sem_new
-                except Exception as e:
-                    _log("semantic failed %s: %s" % (os.path.basename(p), e))
-            if sem is None or not sem.get("emb"):
-                semantic_missing += 1
+            has_mn = pref_models.has_musicnn_profile(sem)
+            if not has_mn:
+                if exists and mn_avail:
+                    try:
+                        sem_new = semantic_lib.analyze_file(p)
+                        if sem_new:
+                            with _conn() as c:
+                                self._save_semantic(c, fp, sem_new)
+                                c.commit()
+                            sem = sem_new
+                        else:
+                            errors["musicnn"] = "MusicNN 引擎未返回有效画像"
+                    except Exception as e:
+                        _log("semantic failed %s: %s" % (os.path.basename(p), e))
+                        errors["musicnn"] = str(e)[:160]
+                elif not exists:
+                    errors["musicnn"] = "原音频文件已移动或删除，无法回补 MusicNN 画像"
+                else:
+                    errors["musicnn"] = semantic_lib.last_error() or "MusicNN 引擎当前不可用"
+                has_mn = pref_models.has_musicnn_profile(sem)
+                if not has_mn:
+                    semantic_missing += 1
+                    reasons.append("musicnnMissing")
+                    if not exists:
+                        root_reasons.append("fileMissing")
+                    elif not mn_avail:
+                        root_reasons.append("engineUnavailable")
+                    else:
+                        root_reasons.append("analysisFailed")
             sem_y = None
+            has_yn = False
             if with_yamnet:
                 with _conn() as c:
                     sem_y = self._get_yamnet(c, fp)
-                # 主品味模型与风格模型都需要 YAMNet；按 fingerprint 缓存，缺缓存时按需分析
-                if (sem_y is None or not sem_y.get("emb")) and p and os.path.isfile(p) and yamnet_lib.available():
-                    try:
-                        ynew = yamnet_lib.analyze_file(p)
-                        if ynew:
-                            with _conn() as c:
-                                self._save_yamnet(c, fp, ynew)
-                                c.commit()
-                            sem_y = ynew
-                    except Exception as e:
-                        _log("yamnet failed %s: %s" % (os.path.basename(p), e))
+                has_yn = pref_models.has_yamnet_profile(sem_y)
+                # 主品味模型与风格模型都需要 YAMNet；按 fingerprint 缓存，缺缓存时按需分析。
+                if not has_yn:
+                    if exists and yn_avail:
+                        try:
+                            ynew = yamnet_lib.analyze_file(p)
+                            if ynew:
+                                with _conn() as c:
+                                    self._save_yamnet(c, fp, ynew)
+                                    c.commit()
+                                sem_y = ynew
+                            else:
+                                errors["yamnet"] = "YAMNet 引擎未返回有效画像"
+                        except Exception as e:
+                            _log("yamnet failed %s: %s" % (os.path.basename(p), e))
+                            errors["yamnet"] = str(e)[:160]
+                    elif not exists:
+                        errors["yamnet"] = "原音频文件已移动或删除，无法回补 YAMNet 画像"
+                    else:
+                        errors["yamnet"] = yamnet_lib.last_error() or "YAMNet 引擎当前不可用"
+                    has_yn = pref_models.has_yamnet_profile(sem_y)
+                    if not has_yn:
+                        reasons.append("yamnetMissing")
+                        if not exists:
+                            root_reasons.append("fileMissing")
+                        elif not yn_avail:
+                            root_reasons.append("engineUnavailable")
+                        else:
+                            root_reasons.append("analysisFailed")
             eff_rating = int(lab.get("rating") or 0) or int(rating_map.get(fp, 0) or 0)
             enriched = dict(lab, rating=eff_rating, vec=vec, profile=prof, semantic=sem,
                             semantic_y=sem_y,
                             concepts=semantic_lib.model_concepts_from_profile(sem))
             enriched["rep"] = pref_models.build_rep(vec, prof, sem)
             samples.append(enriched)
+            self._record_train_diag(diag, stats, lab, exists, True, has_mn, has_yn,
+                                    reasons, root_reasons, errors)
+        if isinstance(diag, dict):
+            diag.update(stats)
         return samples, unavailable, semantic_missing
 
     # ---------- 模型算法辅助、依赖门禁、投票上下文 ----------
+    def _engine_diagnostic(self, pid: str, lib: Any) -> Dict[str, Any]:
+        """区分依赖包清单状态与推理运行时状态，避免“包已安装但引擎不可用”被误判为就绪。"""
+        dep = deps_lib.verify_package(pid, do_hash=False)
+        available = bool(lib.available())
+        last_error = str(lib.last_error() or "")
+        self_ok = False
+        self_msg = ""
+        if available:
+            try:
+                self_ok, self_msg = lib.self_test()
+            except Exception as e:
+                self_ok, self_msg = False, str(e)[:160]
+        else:
+            self_msg = last_error
+        return {
+            "id": pid,
+            "name": dep.get("name") or pid,
+            "installed": bool(dep.get("installed")),
+            "integrity": dep.get("integrity") or "",
+            "runtimeReady": bool(dep.get("runtimeReady", True)),
+            "runtimeNote": dep.get("runtimeNote") or "",
+            "missingFiles": list(dep.get("missingFiles") or []),
+            "corruptFiles": list(dep.get("corruptFiles") or []),
+            "available": available,
+            "selfTest": bool(self_ok),
+            "selfTestMessage": str(self_msg or last_error or "")[:200],
+            "lastError": last_error[:200],
+        }
+
+    def _training_input_error(self, diag: Optional[Dict[str, Any]]) -> str:
+        diag = diag or {}
+        parts: List[str] = []
+        if int(diag.get("missingMusicnn") or 0):
+            parts.append("MusicNN 画像缺 %d 首" % int(diag["missingMusicnn"]))
+        if int(diag.get("missingYamnet") or 0):
+            parts.append("YAMNet 画像缺 %d 首" % int(diag["missingYamnet"]))
+        roots: List[str] = []
+        if int(diag.get("blockedNoFile") or 0):
+            roots.append("文件已移动/删除 %d 首" % int(diag["blockedNoFile"]))
+        if int(diag.get("engineUnavailable") or 0):
+            roots.append("引擎运行时不可用 %d 首" % int(diag["engineUnavailable"]))
+        if int(diag.get("analysisFailed") or 0):
+            roots.append("解码或引擎分析失败 %d 首" % int(diag["analysisFailed"]))
+        all_items = list(diag.get("items") or [])
+        blocked_items = [x for x in all_items
+                         if "musicnnMissing" in (x.get("reasons") or []) or
+                         "yamnetMissing" in (x.get("reasons") or [])]
+        excluded_count = len(all_items) - len(blocked_items)
+        titles = [str(x.get("title") or x.get("pathTail") or "未命名") for x in blocked_items[:5]]
+        msg = "本轮有 %d 首曲目画像不完整，不能进入双引擎训练：%s。" % (
+            len(blocked_items), "；".join(parts) or "画像不完整")
+        if roots:
+            msg += "原因分类：%s。" % "，".join(roots)
+        if titles:
+            msg += "样例：%s。" % "、".join(titles)
+        if excluded_count:
+            msg += "另有 %d 首无可用缓存或文件已不可解码，本轮未参与训练。" % excluded_count
+        msg += "这些打星/不喜欢记录仍保留，但不会污染本次训练；请确认音频路径与听感引擎后重试。"
+        return msg
+
     def _require_model_deps(self, feature_label: str = "模型功能", require_yamnet: bool = False) -> Dict[str, Any]:
         ids = []
+        engine_problems: List[Dict[str, str]] = []
         vy = deps_lib.verify_package("musicnn", do_hash=False)
         if not vy.get("installed") or not vy.get("runtimeReady", True):
             ids.append("musicnn")
+        else:
+            mn = self._engine_diagnostic("musicnn", semantic_lib)
+            if not mn["available"] or not mn["selfTest"]:
+                engine_problems.append({
+                    "id": "musicnn",
+                    "message": mn["selfTestMessage"] or mn["lastError"] or "MusicNN 引擎运行时不可用",
+                })
         if require_yamnet:
             yy = deps_lib.verify_package("yamnet", do_hash=False)
             if not yy.get("installed") or not yy.get("runtimeReady", True):
                 ids.append("yamnet")
+            else:
+                yn = self._engine_diagnostic("yamnet", yamnet_lib)
+                if not yn["available"] or not yn["selfTest"]:
+                    engine_problems.append({
+                        "id": "yamnet",
+                        "message": yn["selfTestMessage"] or yn["lastError"] or "YAMNet 引擎运行时不可用",
+                    })
         if deps_lib.is_android():
             if not ffbin.available():
                 ids.append("ffmpeg")
@@ -3354,6 +3541,16 @@ class PreferenceStore:
         ids = list(dict.fromkeys(ids))
         if ids:
             return deps_lib.require_or_error(ids, feature_label)
+        if engine_problems:
+            return {
+                "ok": False,
+                "code": "ENGINE_RUNTIME_UNAVAILABLE",
+                "missingDeps": [x["id"] for x in engine_problems],
+                "engineDiagnostics": engine_problems,
+                "error": "%s依赖包已安装，但听感引擎运行时自检未通过：%s。请到依赖中心修复对应引擎后再试。" % (
+                    feature_label, "；".join("%s：%s" % (x["id"], x["message"]) for x in engine_problems)),
+                "depsAction": {"module": "deps", "highlightIds": [x["id"] for x in engine_problems]},
+            }
         return {}
 
     @staticmethod
@@ -4453,24 +4650,26 @@ class PreferenceStore:
 
             if is_main:
                 labels = liked + disliked
-                samples, unavailable, semantic_missing = self._build_train_samples(labels, with_yamnet=True)
-                if len(samples) < MIN_TRAIN_SAMPLES:
-                    raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且文件不能已被删除或无法解码）")
-                missing_y = sum(1 for s in samples
-                                if not pref_models.has_yamnet_profile(s.get("semantic_y")))
+                diag: Dict[str, Any] = {}
+                samples, unavailable, semantic_missing = self._build_train_samples(
+                    labels, with_yamnet=True, diag=diag)
+                trainable = [s for s in samples
+                             if pref_models.has_musicnn_profile(s.get("semantic")) and
+                             pref_models.has_yamnet_profile(s.get("semantic_y"))]
+                if len(trainable) < MIN_TRAIN_SAMPLES:
+                    raise RuntimeError("可用于训练的音频不足（需要至少 2 首，且双引擎画像不能缺失或无法解码）")
+                missing_y = int(diag.get("missingYamnet") or 0)
                 if semantic_missing or missing_y:
-                    raise RuntimeError(
-                        "有 %d 首曲目还没完成 MusicNN 与 YAMNet 双引擎听感分析（缺失 %d 首），"
-                        "请确认两个听感引擎已安装、音频可正常解码后重试" %
-                        (max(semantic_missing, missing_y), max(semantic_missing, missing_y)))
+                    self._train_state["errorCode"] = "TRAIN_INPUT_INCOMPLETE"
+                    raise RuntimeError(self._training_input_error(diag))
                 self._train_state.update({"phase": "train",
                                           "message": "用 MusicNN + YAMNet 双引擎整理「%s」的多风格簇记忆…" % (name or "品味模型"),
-                                          "done": len(samples), "total": len(labels)})
+                                          "done": len(trainable), "total": len(labels)})
                 vtag = "v%d" % int(started)
                 bg_samples = self._background_taste_samples(
-                    {str(s.get("fingerprint") or "") for s in samples})
+                    {str(s.get("fingerprint") or "") for s in trainable})
                 weights, meta_extra = taste_model.train_taste_map(
-                    samples, prev_weights=(model.get("weights") or {}), vtag=vtag,
+                    trainable, prev_weights=(model.get("weights") or {}), vtag=vtag,
                     background=bg_samples, require_fused=True)
                 meta = {
                     "encoder": MODEL_VERSION,
@@ -4487,21 +4686,38 @@ class PreferenceStore:
                     "modelName": name, "kind": "main",
                     "unavailable": unavailable,
                     "semanticMissing": semantic_missing,
+                    "yamnetMissing": int(diag.get("missingYamnet") or 0),
+                    "trainingDiagnostic": {
+                        "ready": int(diag.get("ready") or 0),
+                        "missingEmbedding": int(diag.get("missingEmbedding") or 0),
+                        "missingMusicnn": int(diag.get("missingMusicnn") or 0),
+                        "missingYamnet": int(diag.get("missingYamnet") or 0),
+                        "blockedNoFile": int(diag.get("blockedNoFile") or 0),
+                        "engineUnavailable": int(diag.get("engineUnavailable") or 0),
+                        "analysisFailed": int(diag.get("analysisFailed") or 0),
+                    },
                     "source": ("model:" + str(mid)) if source == "model" else str(source),
                     "summaryVersion": SUMMARY_REPORT_VERSION,
                 }
                 meta.update(meta_extra)
-                summary = self._build_taste_summary(weights, meta, samples)
-                done_units = len(samples)
+                summary = self._build_taste_summary(weights, meta, trainable)
+                done_units = len(trainable)
             else:
                 if not yamnet_lib.available():
                     raise RuntimeError("风格模型训练需要「精细听感引擎」，请先到依赖中心下载安装后再试")
                 pos_labels = [s for s in liked]
                 # 风格模型强制双引擎：同时补齐每首参考曲目的 MusicNN 与 YAMNet 画像
+                sub_diag: Dict[str, Any] = {}
                 pos_samples, unavailable, semantic_missing = self._build_train_samples(
-                    pos_labels, with_yamnet=True)
+                    pos_labels, with_yamnet=True, diag=sub_diag)
+                pos_ready = [s for s in pos_samples
+                             if pref_models.has_musicnn_profile(s.get("semantic")) and
+                             pref_models.has_yamnet_profile(s.get("semantic_y"))]
                 # 进一步剔除被标不喜欢的冲突正样本（train_submodel 内亦做双保险）
-                pos_clean = [s for s in pos_samples if s["fingerprint"] not in disliked_fps]
+                pos_clean = [s for s in pos_ready if s["fingerprint"] not in disliked_fps]
+                if semantic_missing or int(sub_diag.get("missingYamnet") or 0):
+                    self._train_state["errorCode"] = "TRAIN_INPUT_INCOMPLETE"
+                    raise RuntimeError(self._training_input_error(sub_diag))
                 if not pos_clean:
                     raise RuntimeError("所选风格曲目均与全局「不喜欢」冲突，已无法构成参考集，请重新挑选曲目")
                 if len(pos_clean) + len(disliked) < MIN_TRAIN_SAMPLES:
@@ -5324,6 +5540,75 @@ class PreferenceStore:
             "logs": logs,
         }
 
+    def training_diagnostic(self, sample_limit: int = 10) -> Dict[str, Any]:
+        """只读诊断：区分依赖包状态、引擎运行时、缓存画像与逐首缺失原因，不触发重训/回填。"""
+        rating_map = self._real_rating_map()
+        liked = self._label_entries(self._liked_entries(), "like", rating_map, set())
+        with _conn() as c:
+            rows = self._latest_labels(c)
+        disliked = [{
+            "fingerprint": r["fingerprint"], "kind": r["action"],
+            "rating": int(r["rating"] or 0), "path": r["path"] or "",
+            "title": r["title"] or "", "artist": r["artist"] or "",
+            "album": r["album"] or "", "event_id": r["id"],
+        } for r in rows if r["action"] == "dislike"]
+        labels = liked + disliked
+
+        stats: Dict[str, Any] = {
+            "total": len(labels),
+            "byKind": {"like": 0, "dislike": 0},
+            "fileExists": 0, "fileMissing": 0,
+            "embeddingCached": 0, "musicnnCached": 0, "yamnetCached": 0,
+            "ready": 0, "missingEmbedding": 0, "excludedNoCache": 0,
+            "missingMusicnn": 0, "missingYamnet": 0,
+            "blockedNoFile": 0, "engineUnavailable": 0, "analysisFailed": 0,
+            "items": [],
+        }
+        engines = {
+            "musicnn": self._engine_diagnostic("musicnn", semantic_lib),
+            "yamnet": self._engine_diagnostic("yamnet", yamnet_lib),
+        }
+        cache: Dict[str, int] = {}
+        with _conn() as c:
+            cache["embedding"] = int(c.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE encoder=?", (ENCODER_VERSION,)).fetchone()[0])
+            cache["musicnn"] = int(c.execute(
+                "SELECT COUNT(*) FROM semantic_profiles WHERE model=? AND version=?",
+                (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION)).fetchone()[0])
+            cache["yamnet"] = int(c.execute(
+                "SELECT COUNT(*) FROM yamnet_profiles WHERE model=? AND version=?",
+                (yamnet_lib.SEMANTIC_MODEL, yamnet_lib.SEMANTIC_VERSION)).fetchone()[0])
+            for lab in labels:
+                p = _norm_local_file(lab["path"])
+                exists = bool(p and os.path.isfile(p))
+                got = self._get_embedding(c, lab["fingerprint"])
+                sem = self._get_semantic(c, lab["fingerprint"])
+                sem_y = self._get_yamnet(c, lab["fingerprint"])
+                reasons: List[str] = []
+                root_reasons: List[str] = []
+                errors: Dict[str, str] = {}
+                if got is None:
+                    reasons.append("embeddingMissing")
+                    root_reasons.append("fileMissing" if not exists else "analysisFailed")
+                if not pref_models.has_musicnn_profile(sem):
+                    reasons.append("musicnnMissing")
+                    root_reasons.append("fileMissing" if not exists else
+                                        "engineUnavailable" if not engines["musicnn"]["available"] else
+                                        "analysisFailed")
+                if not pref_models.has_yamnet_profile(sem_y):
+                    reasons.append("yamnetMissing")
+                    root_reasons.append("fileMissing" if not exists else
+                                        "engineUnavailable" if not engines["yamnet"]["available"] else
+                                        "analysisFailed")
+                self._record_train_diag(stats, stats, lab, exists, got is not None,
+                                        pref_models.has_musicnn_profile(sem),
+                                        pref_models.has_yamnet_profile(sem_y),
+                                        reasons, root_reasons, errors)
+        items = list(stats["items"])[: int(sample_limit or 10)]
+        return {"ok": True, "engines": engines, "cache": cache,
+                "labels": {k: v for k, v in stats.items() if k != "items"},
+                "items": items, "totalItems": len(stats["items"])}
+
     def rollback_model(self) -> Dict[str, Any]:
         """回滚到上一个模型版本（不删除较新的模型记录）。"""
         active = self.active_model()
@@ -5383,6 +5668,10 @@ class PreferenceStore:
                 "SELECT COUNT(*) FROM semantic_profiles WHERE model=? AND version=?",
                 (semantic_lib.SEMANTIC_MODEL, semantic_lib.SEMANTIC_VERSION),
             ).fetchone()[0])
+            yamnet_embedded = int(c.execute(
+                "SELECT COUNT(*) FROM yamnet_profiles WHERE model=? AND version=?",
+                (yamnet_lib.SEMANTIC_MODEL, yamnet_lib.SEMANTIC_VERSION),
+            ).fetchone()[0])
             offline_counts = {"waiting": 0, "running": 0, "done": 0, "error": 0}
             for r in c.execute("SELECT status, COUNT(*) AS n FROM offline_tasks GROUP BY status").fetchall():
                 if r["status"] in offline_counts:
@@ -5417,6 +5706,7 @@ class PreferenceStore:
                 "embedded": embedded, "pendingEmbedding": pending,
                 "unavailable": unavailable, "archiveCount": archive_count,
                 "semanticEmbedded": semantic_embedded,
+                "yamnetEmbedded": yamnet_embedded,
                 "newSinceTrain": new_since,
                 "pendingTrain": pending_train,
             },

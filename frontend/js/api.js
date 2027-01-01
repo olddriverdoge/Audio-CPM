@@ -104,6 +104,7 @@ const Api = (() => {
     spacePrune: () => jpost('/api/space/prune', {}),
     spacePolicySave: (payload) => jpost('/api/space/policy', payload || {}),
     prefSemanticDebug: () => jfetch('/api/preference/semantic_debug'),
+    prefTrainingDiagnostic: () => jfetch('/api/preference/training_diagnostic'),
     prefFeedback: (path, action, rating, source) => jpost('/api/preference/feedback', {path, action, rating: Number(rating) || 0, source: source || ''}),
     prefBatch: (paths, action, rating, source) => jpost('/api/preference/feedback', {paths: paths || [], action, rating: Number(rating) || 0, source: source || 'batch'}),
     prefSettings: data => jpost('/api/preference/settings', data || {}),

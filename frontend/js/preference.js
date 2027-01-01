@@ -446,13 +446,53 @@ const PrefUI = (() => {
     }
   }
 
+  function formatTrainingDiagnostic(d) {
+    if (!d || d.ok === false) return '训练输入诊断失败：' + ((d && d.error) || '无返回');
+    const engines = d.engines || {};
+    const cache = d.cache || {};
+    const labels = d.labels || {};
+    const reasonLabels = {
+      embeddingMissing: '缺声学特征', musicnnMissing: '缺 MusicNN 画像', yamnetMissing: '缺 YAMNet 画像',
+      fileMissing: '文件缺失/已移动', engineUnavailable: '引擎运行时不可用', analysisFailed: '解码或分析失败'
+    };
+    const lines = ['训练输入诊断（只读，未触发重训）'];
+    for (const pid of ['musicnn', 'yamnet']) {
+      const e = engines[pid] || {};
+      const status = [
+        '依赖包=' + (e.installed ? '已安装' : '未安装'),
+        '运行时=' + (e.available ? '可用' : '不可用'),
+        '自检=' + (e.selfTest ? '通过' : '未通过')
+      ].join('，');
+      lines.push(`- ${pid}: ${status}${e.selfTestMessage ? '；' + e.selfTestMessage : ''}`);
+    }
+    lines.push(`- 缓存：声学 ${cache.embedding || 0}，MusicNN ${cache.musicnn || 0}，YAMNet ${cache.yamnet || 0}`);
+    lines.push(`- 标签：总 ${labels.total || 0}，就绪 ${labels.ready || 0}，缺声学 ${labels.missingEmbedding || 0}，` +
+      `缺 MusicNN ${labels.missingMusicnn || 0}，缺 YAMNet ${labels.missingYamnet || 0}，` +
+      `文件缺失 ${labels.blockedNoFile || 0}，引擎不可用 ${labels.engineUnavailable || 0}，分析失败 ${labels.analysisFailed || 0}`);
+    const items = d.items || [];
+    if (items.length) {
+      lines.push('- 未就绪样例：');
+      for (const it of items.slice(0, 5)) {
+        const reasons = (it.reasons || []).map(x => reasonLabels[x] || x).join('、');
+        lines.push(`  · ${it.title || it.pathTail || '未命名'}（${it.kind || '?'}）：${reasons || '画像不完整'}`);
+      }
+    } else {
+      lines.push('- 未就绪样例：无');
+    }
+    return lines.join('\n');
+  }
+
   async function loadSemanticDebug() {
     const box = document.getElementById('pref-semantic-debug');
     if (!box) return;
     box.textContent = '正在读取语义诊断…';
     try {
-      const r = await Api.prefSemanticDebug();
-      box.textContent = (r && r.ok && r.text) ? r.text : ('语义诊断失败：' + ((r && r.error) || '无返回'));
+      const [r, diag] = await Promise.all([
+        Api.prefSemanticDebug(),
+        Api.prefTrainingDiagnostic().catch(e => ({ok: false, error: e.message || String(e)}))
+      ]);
+      const semanticText = (r && r.ok && r.text) ? r.text : ('语义诊断失败：' + ((r && r.error) || '无返回'));
+      box.textContent = semanticText + '\n\n' + formatTrainingDiagnostic(diag);
     } catch (e) {
       box.textContent = '读取语义诊断失败：' + (e.message || e);
     }
@@ -591,7 +631,8 @@ const PrefUI = (() => {
   }
 
   function isDepMissing(x) {
-    return !!((x && x.code === 'DEPENDENCY_MISSING') || (x && x.data && x.data.code === 'DEPENDENCY_MISSING'));
+    const code = (x && (x.code || (x.data && x.data.code))) || '';
+    return code === 'DEPENDENCY_MISSING' || code === 'ENGINE_RUNTIME_UNAVAILABLE';
   }
 
   function openDepsMissing(x) {

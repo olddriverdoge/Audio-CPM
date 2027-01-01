@@ -262,6 +262,11 @@ async def pref_semantic_debug(request: Request):
     return _json(out)
 
 
+async def pref_training_diagnostic(request: Request):
+    out = await run_in_threadpool(preference.training_diagnostic)
+    return _json(out)
+
+
 async def pref_analysis_cache(request: Request):
     inc_raw = qs(request, "includeSubdirs", "1")
     include = str(inc_raw).lower() not in ("0", "false", "no")
@@ -404,6 +409,7 @@ routes = [
     Route('/api/preference/offline/stop', pref_offline_stop, methods=['POST']),
     Route('/api/preference/offline/resume', pref_offline_resume, methods=['POST']),
     Route('/api/preference/semantic_debug', pref_semantic_debug, methods=['GET']),
+    Route('/api/preference/training_diagnostic', pref_training_diagnostic, methods=['GET']),
     Route('/api/preference/taste/clusters', pref_taste_clusters, methods=['GET']),
     Route('/api/preference/taste/clusters/op', pref_taste_cluster_op, methods=['POST']),
 ]

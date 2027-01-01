@@ -1086,6 +1086,29 @@ class ApiRegression:
 
         self.check("semantic diagnostic endpoint reports cache and concepts", semantic_debug)
 
+        def training_diagnostic():
+            d = self.jget("/api/preference/training_diagnostic")
+            self.require(d.get("ok") is True, f"training diagnostic failed: {d}")
+            engines = d.get("engines") or {}
+            for pid in ("musicnn", "yamnet"):
+                e = engines.get(pid) or {}
+                self.require("installed" in e and "available" in e and "selfTest" in e,
+                             f"{pid} engine diagnostic missing fields: {e}")
+            cache = d.get("cache") or {}
+            for key in ("embedding", "musicnn", "yamnet"):
+                self.require(int(cache.get(key) or 0) >= 0, f"cache count {key}: {cache}")
+            labels = d.get("labels") or {}
+            self.require(int(labels.get("total") or 0) >= 8, f"label count: {labels}")
+            self.require(int(labels.get("ready") or 0) >= 8, f"ready label count: {labels}")
+            self.require(int(labels.get("engineUnavailable") or 0) == 0,
+                         f"fixture should not mark engine unavailable: {labels}")
+            self.require(int(labels.get("analysisFailed") or 0) == 0,
+                         f"fixture should not mark analysis failure: {labels}")
+            self.require(isinstance(d.get("items") or [], list), f"items should be list: {d}")
+            return f"diag: ready={labels.get('ready')}/{labels.get('total')}, cache={cache}"
+
+        self.check("training diagnostic separates engine runtime, cache and missing-track reasons", training_diagnostic)
+
         def summary_regenerates_for_old_model():
             import sqlite3 as _sqlite3, json as _json
             st0 = self.jget("/api/preference/state")
